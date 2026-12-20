@@ -2813,8 +2813,10 @@ fn finish_unknown_temperature_lease(broker: &Broker, lease_id: &str, reason: &st
 }
 
 fn ordinary_apply_fallback(broker: &Broker, target: &str, args: &Value) -> Reply {
-    broker.wait_channel_ready("apply-settings")?;
-    broker.request(json!({"kind":"invoke","target":target,"channel":"apply-settings","args":args}))
+    arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
+        broker.wait_channel_ready("apply-settings")?;
+        broker.request(json!({"kind":"invoke","target":target,"channel":"apply-settings","args":args}))
+    })
 }
 
 fn compatibility_service_available(broker: &Broker) -> bool {
@@ -3032,6 +3034,15 @@ enum LeaseRun {
 /// renderer lease, the profile lease and the host executor share one risky
 /// path.
 fn run_leased_native_apply(broker: &Broker, begin: LeaseBegin<'_>) -> LeaseRun {
+    match arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
+        Ok(run_leased_native_apply_admitted(broker, begin))
+    }) {
+        Ok(result) => result,
+        Err(error) => LeaseRun::Failed(error),
+    }
+}
+
+fn run_leased_native_apply_admitted(broker: &Broker, begin: LeaseBegin<'_>) -> LeaseRun {
     let mut bytes = [0_u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     let request_id = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -3335,9 +3346,24 @@ fn native_apply_shutdown(deadline: Duration) -> bool {
 /// the guard. Used when the worker thread calls back in (a nested submit would
 /// wait on itself) or when the worker could not be started.
 fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) -> NativeApplyRun {
+    match arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
+        Ok(run_native_apply_inline_admitted(broker, channel, args))
+    }) {
+        Ok(result) => result,
+        Err(error) => NativeApplyRun::Failed(error),
+    }
+}
+
+fn run_native_apply_inline_admitted(broker: &Arc<Broker>, channel: &str, args: &Value) -> NativeApplyRun {
     let transaction = match broker.apply_transactions.acquire_internal(channel, None) {
         Ok(transaction) => transaction,
         Err(error) => return NativeApplyRun::Failed(error),
+    };
+    let leases = broker.stability.as_ref().map(|stability| stability.leases()).unwrap_or_default();
+    let mediation = match native_checkpoint::MediationTicket::begin(
+        broker.native_store.tuning_checkpoint(), &leases, channel, args, wall_clock_ms() as u64) {
+        Ok(ticket) => ticket,
+        Err(error) => return NativeApplyRun::Failed(format!("the GPU write could not be mediated: {error}")),
     };
     let store = broker.native_store.clone();
     let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3347,7 +3373,7 @@ fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) ->
             })
     }));
     drop(transaction);
-    match native {
+    let outcome = match native {
         Ok(Some(Ok(reply))) => NativeApplyRun::Replied(reply),
         Ok(Some(Err(error))) => {
             if is_device_lost_error(&error) {
@@ -3357,7 +3383,17 @@ fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) ->
         }
         Ok(None) => NativeApplyRun::Declined,
         Err(_) => NativeApplyRun::Failed("Native apply panicked before completion".into()),
+    };
+    if let Some(ticket) = mediation {
+        use arc_power_tauri::backend::tuning_checkpoint::WriteOutcome;
+        let (write_outcome, observed) = match &outcome {
+            NativeApplyRun::Replied(reply) => (WriteOutcome::Completed, native_checkpoint::observed_from_reply(reply)),
+            NativeApplyRun::Declined => (WriteOutcome::Abandoned, None),
+            NativeApplyRun::Failed(_) => (WriteOutcome::Failed, None),
+        };
+        ticket.complete(write_outcome, observed.as_ref(), wall_clock_ms() as u64);
     }
+    outcome
 }
 
 /// Run one native `apply-settings` on the single apply thread. This is the only
@@ -4999,8 +5035,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     // Native preflight declined before a setter. Release the
                     // logical turn before the compatibility operation acquires
                     // it through the same native FIFO adapter.
-                    broker.wait_channel_ready(&channel)?;
-                    broker.request(json!({"kind":"invoke","target":target,"channel":channel,"args":args}))
+                    ordinary_apply_fallback(&broker, &target, &args)
                 }
                 NativeApplyRun::Failed(error) => Err(error),
             }
@@ -5208,6 +5243,8 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             // settings file. Hold the shared queue across that round trip;
             // nested native-store callbacks deliberately do not acquire it.
             arc_power_tauri::backend::settings_patch::with_save_queue(invoke)
+        } else if channel == "apply-settings" {
+            arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, invoke)
         } else {
             invoke()
         }

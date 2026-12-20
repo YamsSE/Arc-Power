@@ -46,6 +46,13 @@ pub fn process_tuning_admissions() -> &'static WriteAdmissions {
     ADMISSIONS.get_or_init(WriteAdmissions::new)
 }
 
+/// Keep an admitted writer visible until its whole operation really returns.
+pub fn with_tuning_writer<T>(admissions: &WriteAdmissions,
+    operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _admission = admissions.admit().map_err(|_| "GPU tuning is blocked by recovery".to_owned())?;
+    operation()
+}
+
 pub fn note_device_lost_during_apply() {
     DEVICE_LOST_DURING_APPLY.fetch_add(1, Ordering::SeqCst);
 }
@@ -8460,6 +8467,23 @@ mod tests {
             Ok(_) => panic!("the recovery was admitted while the gate was already owned"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn writer_admission_blocks_dispatch_and_counts_until_return() {
+        let admissions = WriteAdmissions::new();
+        let mut writes = 0;
+        with_tuning_writer(&admissions, || {
+            assert_eq!(admissions.admitted(), 1);
+            assert!(admissions.begin_drain());
+            assert!(with_tuning_writer(&admissions, || { writes += 1; Ok(()) }).is_err());
+            assert_eq!(writes, 0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(admissions.admitted(), 0);
+        admissions.cancel_drain().unwrap();
+        with_tuning_writer(&admissions, || { writes += 1; Ok(()) }).unwrap();
+        assert_eq!(writes, 1);
     }
 
     impl TdrSource for Arc<RacingTdrSource> {
