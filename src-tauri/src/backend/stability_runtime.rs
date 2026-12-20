@@ -1939,6 +1939,13 @@ impl RuntimeInner {
         let workload_probe_bands = workload_count_opt(&workload, "workloadProbeBandsPerCheck")
             .unwrap_or(PROBE_BANDS_PER_CHECK as u64);
         let workload_probe_targets = workload_count(&workload, "workloadProbeVerificationTargets");
+        // One full (target, band) cycle: the coverage unit a rung must read.
+        let workload_probe_cycle = workload_count(&workload, "workloadProbeCycleSubmissions");
+        let workload_probe_cycle_checks = workload_count(&workload, "workloadProbeCycleChecks");
+        // Attribution of the first render-integrity failure (band probe vs
+        // exact-ALU oracle, target/band/tick). Absent on a clean run.
+        let workload_artifact_failure = workload.get("workloadArtifactFailure")
+            .filter(|value| value.is_object()).cloned();
         // Whether this allocation built the exact-ALU oracle. Absent on an idle
         // or legacy seam, which must read as "not measured", never as a pass.
         let workload_probe_compute_oracle = workload.get("workloadProbeComputeOracle")
@@ -2024,6 +2031,11 @@ impl RuntimeInner {
         status["workloadProbeBandsPerCheck"] = json!(workload_probe_bands);
         status["workloadProbeVerificationTargets"] = json!(workload_probe_targets);
         status["workloadProbeComputeOracle"] = json!(workload_probe_compute_oracle);
+        status["workloadProbeCycleSubmissions"] = json!(workload_probe_cycle);
+        status["workloadProbeCycleChecks"] = json!(workload_probe_cycle_checks);
+        if let Some(failure) = &workload_artifact_failure {
+            status["workloadArtifactFailure"] = failure.clone();
+        }
         // Publish Sysman and Display evidence; WHEA read failures warn separately.
         status["sysman"] = state.sysman.clone();
         status["driverFaultCount"] = json!(state.whea.get("displayFaultCount")
@@ -3099,6 +3111,16 @@ impl RuntimeInner {
                     json!(workload_count(&workload_snapshot, "workloadProbeInterval")));
                 map.insert("workloadProbeWaitMsMax".into(),
                     json!(workload_count(&workload_snapshot, "workloadProbeWaitMsMax")));
+                map.insert("workloadProbeCycleSubmissions".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeCycleSubmissions")));
+                map.insert("workloadProbeCycleChecks".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeCycleChecks")));
+                // First render-integrity failure attribution: band probe vs
+                // exact-ALU oracle, with target/band/tick for a band failure.
+                if let Some(failure) = workload_snapshot.get("workloadArtifactFailure")
+                    .filter(|value| value.is_object()) {
+                    map.insert("workloadArtifactFailure".into(), failure.clone());
+                }
                 // The submit thread's own explanation of why it stopped (a
                 // failed device creation, an HLSL compile, a lost query).
                 // Without it a persisted report carried `workloadErrors: 1` and
@@ -3157,6 +3179,11 @@ impl RuntimeInner {
                         .unwrap_or(PROBE_BANDS_PER_CHECK as u64),
                     "verificationTargets": workload_count_opt(&workload_snapshot, "workloadProbeVerificationTargets")
                         .unwrap_or(0),
+                    // One full (target, band) cycle: submissions and the
+                    // checks that read every pair once. A rung window below
+                    // this is low coverage, not a pass.
+                    "cycleSubmissions": workload_count(&workload_snapshot, "workloadProbeCycleSubmissions"),
+                    "cycleChecks": workload_count(&workload_snapshot, "workloadProbeCycleChecks"),
                     // The compute-side contract, additive next to the memory
                     // side: "exact-alu" says the integer oracle ran and matched
                     // byte-exactly, "not-measured" says it did not run and a

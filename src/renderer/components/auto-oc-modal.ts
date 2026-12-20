@@ -60,7 +60,7 @@ import {
 import { planVramStage } from '../pure/auto-oc.ts';
 import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
 import { vfDerivedVoltageDeltaMv, vfUndervoltAnchor } from '../pure/vf-voltage.ts';
-import { runVfUndervolt, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
+import { runVfUndervolt, type VfArtifactFailure, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
 import { tuningFinishedCore, tuningFinishedUndervolt, TUNING_FINISHED_CAVEAT, UNDERVOLT_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
 import {
   autoTuningRecoveryAction, tuningIsStock,
@@ -2917,7 +2917,7 @@ export function showAutoOcModal(
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
         const base = Number(latest.whea?.baselineErrorCount ?? 0);
-        const sweep = latest as typeof latest & { loadProfile?: string | null; curveCoverage?: VfCurveCoverage | null; curveSamples?: VfCurveSample[] | null; workloadPlanIntensity?: number | null; metrics?: typeof latest.metrics & { gpuVoltageV?: number | null; throttle?: Record<string, unknown> | number | null } };
+        const sweep = latest as typeof latest & { loadProfile?: string | null; curveCoverage?: VfCurveCoverage | null; curveSamples?: VfCurveSample[] | null; workloadPlanIntensity?: number | null; workloadProbeBandsPerCheck?: number | null; workloadProbeCycleSubmissions?: number | null; workloadProbeComputeOracle?: string | null; workloadArtifactFailure?: VfArtifactFailure | null; metrics?: typeof latest.metrics & { gpuVoltageV?: number | null; throttle?: Record<string, unknown> | number | null } };
         return {
           ...toWindowStatus(latest),
           ...autoOcHostTaxonomyFields(latest),
@@ -2965,6 +2965,12 @@ export function showAutoOcModal(
           workloadSubmits: latest.workloadSubmits ?? null,
           workloadUniqueBytes: latest.workloadUniqueBytes ?? null,
           workloadUniqueBytesPerSec: latest.workloadUniqueBytesPerSec ?? null,
+          workloadProbeBandsPerCheck: sweep.workloadProbeBandsPerCheck ?? null,
+          workloadProbeCycleSubmissions: sweep.workloadProbeCycleSubmissions ?? null,
+          workloadProbeComputeOracle: sweep.workloadProbeComputeOracle ?? null,
+          workloadArtifactFailure: sweep.workloadArtifactFailure ?? null,
+          renderFaults: latest.renderFaults ?? null,
+          abortDetails: latest.abortDetails ?? null,
         };
       },
       cancelSession: async (id) => { await runnerActions.cancel(id); },
