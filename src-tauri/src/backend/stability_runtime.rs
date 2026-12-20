@@ -8484,6 +8484,10 @@ mod tests {
         admissions.cancel_drain().unwrap();
         with_tuning_writer(&admissions, || { writes += 1; Ok(()) }).unwrap();
         assert_eq!(writes, 1);
+        let _ = std::panic::catch_unwind(|| {
+            let _: Result<(), String> = with_tuning_writer(&admissions, || panic!("writer panic"));
+        });
+        assert_eq!(admissions.admitted(), 0, "a panicking writer cannot strand the drain count");
     }
 
     impl TdrSource for Arc<RacingTdrSource> {

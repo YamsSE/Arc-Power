@@ -3034,15 +3034,6 @@ enum LeaseRun {
 /// renderer lease, the profile lease and the host executor share one risky
 /// path.
 fn run_leased_native_apply(broker: &Broker, begin: LeaseBegin<'_>) -> LeaseRun {
-    match arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
-        Ok(run_leased_native_apply_admitted(broker, begin))
-    }) {
-        Ok(result) => result,
-        Err(error) => LeaseRun::Failed(error),
-    }
-}
-
-fn run_leased_native_apply_admitted(broker: &Broker, begin: LeaseBegin<'_>) -> LeaseRun {
     let mut bytes = [0_u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     let request_id = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -3133,6 +3124,7 @@ fn leased_renderer_reply(
     panic_reason: &'static str,
     shape_finish: fn(&Value) -> Result<Value, (&'static str, String)>,
 ) -> Reply {
+    arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
     match run_leased_native_apply(broker, begin) {
         LeaseRun::Failed(error) => Err(error),
         LeaseRun::Declined => ordinary_apply_fallback(broker, target, args),
@@ -3147,6 +3139,7 @@ fn leased_renderer_reply(
             shape_finish,
         ),
     }
+    })
 }
 
 fn execute_native_temperature_apply(
@@ -3701,6 +3694,7 @@ fn run_host_profile_plan(
     dispatch_host_profile_plan(
         plan,
         |request| {
+            arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
             let requested_temperature = request.requested_temperature
                 .filter(|value| value.is_finite())
                 .ok_or("Native profile apply requires a finite temperature")?;
@@ -3730,6 +3724,7 @@ fn run_host_profile_plan(
                     }
                 }
             }
+            })
         },
         |args| match run_native_apply_fifo(broker, "apply-settings", args) {
             NativeApplyRun::Replied(encoded) => decode_host_apply_reply(encoded),
