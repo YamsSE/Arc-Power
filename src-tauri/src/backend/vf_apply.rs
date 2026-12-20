@@ -5,7 +5,11 @@
 //! the request and rollback snapshot are rebuilt from that capture. The
 //! original offsets must still match. Equal STOCK/LIVE origin shifts and
 //! the 1 mV shape residual remain required; live evidence is insufficient
-//! to relax either rule.
+//! to relax either rule. This is bounded recovery of a transient mismatch,
+//! not an atomic compare-and-set; an external writer can still race it.
+//! The retry checks the physical binding again under the existing apply lock,
+//! revalidates the request and captures, and rebuilds target and rollback state.
+//! With the renderer's single retry, at most four native brackets are attempted.
 use super::diagnostics::{VfDiagnostic, VfDiagnosticPoint, VfRollbackDiagnostic};
 use super::gpu_apply::igcl_error_code;
 use super::vf_curve::{
@@ -507,6 +511,45 @@ fn native_top(curve: &[(u32, u32)]) -> Value {
     curve.last().map(|(voltage, frequency)| json!({"voltageMv": voltage, "frequencyMhz": frequency})).unwrap_or(Value::Null)
 }
 
+fn curve_read_info(read: Result<&Vec<(u32, u32)>, &u32>) -> Value {
+    match read {
+        Ok(curve) => json!({"status": "ok", "error": null, "count": curve.len(),
+            "firstVoltageMv": curve.first().map(|point| point.0), "top": native_top(curve)}),
+        Err(code) => json!({"status": "error", "error": code, "count": null,
+            "firstVoltageMv": null, "top": null}),
+    }
+}
+
+fn curve_compare(initial: &[(u32, u32)], recheck: Result<&Vec<(u32, u32)>, &u32>) -> Value {
+    let mut output = json!({"initial": curve_read_info(Ok(&initial.to_vec())),
+        "recheck": curve_read_info(recheck), "rawShiftMv": null,
+        "worstFrequencyDeltaMhz": null, "worstFrequencyIndex": null,
+        "worstResidualMv": null, "worstResidualIndex": null});
+    if let Ok(actual) = recheck {
+        if let (Some(first), Some(next)) = (initial.first(), actual.first()) {
+            let shift = i64::from(next.0) - i64::from(first.0);
+            output["rawShiftMv"] = json!(shift);
+            let pairs = initial.iter().zip(actual).enumerate();
+            if let Some((index, delta)) = pairs.clone().map(|(i, (a, b))| (i, i64::from(b.1) - i64::from(a.1))).max_by_key(|(_, d)| d.abs()) {
+                output["worstFrequencyDeltaMhz"] = json!(delta);
+                output["worstFrequencyIndex"] = json!(index);
+            }
+            if let Some((index, delta)) = pairs.map(|(i, (a, b))| (i, i64::from(b.0) - i64::from(a.0) - shift)).max_by_key(|(_, d)| d.abs()) {
+                output["worstResidualMv"] = json!(delta);
+                output["worstResidualIndex"] = json!(index);
+            }
+        }
+    }
+    output
+}
+
+fn offset_read_info(read: Result<(f64, f64), u32>) -> Value {
+    match read {
+        Ok((frequency, voltage)) => json!({"status":"ok", "error":null, "frequencyMhz":frequency, "voltageV":voltage}),
+        Err(code) => json!({"status":"error", "error":code, "frequencyMhz":null, "voltageV":null}),
+    }
+}
+
 fn curve_top(curve: &Value) -> Value {
     curve.as_array().and_then(|points| points.last()).map(|point| json!({
         "voltageV": point.get("voltageV").and_then(Value::as_f64),
@@ -537,6 +580,9 @@ pub(crate) fn apply_diagnostic(settings: &Value, result: &Value, search_admissio
         "captureOffsets": trace["captureOffsets"],
         "bracketAttempts": attempts,
         "recaptureFailure": trace["recaptureFailure"],
+        "postBracketFailure": trace["postBracketFailure"],
+        "forwardSetter": trace["forwardSetter"],
+        "rollback": trace["rollback"],
     })
 }
 
@@ -1289,6 +1335,8 @@ pub trait VfBackend {
     fn write_curve(&mut self, points: &[(u32, u32)]) -> u32;
     /// Canonical core offsets (MHz, V).
     fn read_offsets(&mut self) -> Result<(f64, f64), u32>;
+    /// Retry requires an independent physical-target check; unknown is denied.
+    fn retry_binding_valid(&mut self) -> bool { false }
 }
 
 fn fail(error_code: &str, message: impl Into<String>) -> Value {
@@ -1403,6 +1451,7 @@ fn apply_vf_curve_with_offsets_inner(
                 "ok": false, "errorCode": "cleanup-pending",
                 "stateMayHaveChanged": true, "silentNoop": false,
                 "residualState": {"vfCurve": "applied", "coreOffsets": "unverified"},
+                "applyTrace": curve["perControl"]["vfCurve"]["applyTrace"],
                 "message": "The legacy VF curve was written and verified, but the stored core offsets did not read back. The curve stays applied and the core offsets are unverified; re-apply the offsets or reset the GPU before another write.",
             },
             "gpuFreqOffsetMhz": applied["perControl"]["gpuFreqOffsetMhz"].clone(),
@@ -1670,6 +1719,16 @@ pub fn apply_vf_curve(
     let device_key = device_key_for(caps);
     let mut trace = json!({"attempts": []});
     let mut result = apply_vf_curve_inner(settings, caps, backend, options, None, &mut trace);
+    let entry = &result["perControl"]["vfCurve"];
+    trace["rollback"] = if entry["rollback"].is_object() {
+        json!({"attempted": entry["rollback"]["attempted"], "status": entry["rollback"]["setResult"], "verified": entry["rollback"]["ok"]})
+    } else { Value::Null };
+    if let Some(attempt) = trace["attempts"].as_array_mut().and_then(|items| items.last_mut()) {
+        if attempt["verdict"].is_null() {
+            attempt["verdict"] = json!("refuse");
+            if attempt["failure"].is_null() { attempt["failure"] = entry["errorCode"].clone(); }
+        }
+    }
     if let Some(entry) = result["perControl"]["vfCurve"].as_object_mut() {
         entry.insert("applyTrace".into(), trace);
     }
@@ -1741,29 +1800,44 @@ fn apply_vf_curve_inner(
         return fail("out-of-range", "VF curve voltages must match the driver voltage step, and frequencies must be whole MHz values within the supported range");
     };
 
-    let offsets = match backend.read_offsets() {
+    trace["attempts"].as_array_mut().unwrap().push(json!({
+        "phase":"capture", "verdict":null, "failure":null,
+        "stock":{"initial":null,"recheck":null}, "live":{"initial":null,"recheck":null},
+        "offsets":{"initial":null,"recheck":null}
+    }));
+    let attempt_index = trace["attempts"].as_array().unwrap().len() - 1;
+    let offsets_read = backend.read_offsets();
+    trace["attempts"][attempt_index]["offsets"]["initial"] = offset_read_info(offsets_read);
+    let offsets = match offsets_read {
         Ok((frequency, voltage)) if frequency.abs() < OFFSET_ACTIVE_EPSILON && voltage.abs() < OFFSET_ACTIVE_EPSILON => (frequency, voltage),
-        Ok(_) => return fail("dependency-failed", "Reset the GPU core frequency and voltage offsets to zero before applying a custom VF curve. The driver uses both controls on the same tuning surface."),
-        Err(_) => return fail("dependency-failed", "The active GPU core offsets could not be read, so the VF curve was not written. Verify both core offsets before applying a curve."),
+        Ok(_) => { trace["attempts"][attempt_index]["failure"] = json!("active_offsets"); return fail("dependency-failed", "Reset the GPU core frequency and voltage offsets to zero before applying a custom VF curve. The driver uses both controls on the same tuning surface."); },
+        Err(_) => { trace["attempts"][attempt_index]["failure"] = json!("offsets_read_error"); return fail("dependency-failed", "The active GPU core offsets could not be read, so the VF curve was not written. Verify both core offsets before applying a curve."); },
     };
     if previous_offsets.is_some_and(|previous| !offsets_unchanged(previous, Ok(offsets))) {
         trace["recaptureFailure"] = json!("offsets_changed");
+        trace["attempts"][attempt_index]["failure"] = json!("offsets_changed");
         return fail("readback-unstable", "The VF capture or core offsets changed; no curve write was sent.");
     }
     let device_key = device_key_for(&caps);
     let scalar_key = scalar_key_for(settings, offsets);
-    let stock = match backend.read_stock() {
+    let stock_read = backend.read_stock();
+    trace["attempts"][attempt_index]["stock"]["initial"] = curve_read_info(stock_read.as_ref());
+    let stock = match stock_read {
         Ok(points) => points,
         Err(result) => {
+            trace["attempts"][attempt_index]["failure"] = json!("stock_read_error");
             return fail(
                 igcl_error_code(result).unwrap_or("readback-unverified"),
                 "the driver STOCK VF curve could not be read",
             )
         }
     };
-    let live = match backend.read_live() {
+    let live_read = backend.read_live();
+    trace["attempts"][attempt_index]["live"]["initial"] = curve_read_info(live_read.as_ref());
+    let live = match live_read {
         Ok(points) => points,
         Err(result) => {
+            trace["attempts"][attempt_index]["failure"] = json!("live_read_error");
             return fail(
                 igcl_error_code(result).unwrap_or("readback-unverified"),
                 "the driver LIVE VF curve could not be read",
@@ -1774,6 +1848,7 @@ fn apply_vf_curve_inner(
     trace["captureStockTop"] = native_top(&stock);
     trace["captureOffsets"] = json!({"frequencyMhz": offsets.0, "voltageV": offsets.1});
     if stock.len() != prepared.len() {
+        trace["attempts"][attempt_index]["failure"] = json!("stock_point_count");
         return fail("out-of-range", format!(
             "Battlemage requires the driver's current {}-point simplified VF table; point count cannot be changed",
             stock.len()));
@@ -1783,12 +1858,14 @@ fn apply_vf_curve_inner(
     if !is_valid_native_vf_curve(Some(&stock_canonical), &range)
         || !is_valid_native_vf_curve(Some(&live_canonical), &range)
     {
+        trace["attempts"][attempt_index]["failure"] = json!("invalid_capture_curve");
         return fail(
             "io-failed",
             "the driver returned an invalid simplified VF curve shape; no change was written",
         );
     }
     if live.len() != prepared.len() {
+        trace["attempts"][attempt_index]["failure"] = json!("live_point_count");
         return fail("readback-unverified", "the current LIVE VF curve does not match the requested point count; no curve write was sent");
     }
     let mut voltage_only_shift = false;
@@ -1820,6 +1897,7 @@ fn apply_vf_curve_inner(
         if !is_valid_native_vf_curve(Some(&reference), &range)
             || !matches_vf_curve_reference(&reference, &live_canonical)
         {
+            trace["attempts"][attempt_index]["failure"] = json!("baseline_mismatch");
             return fail(
                 "readback-unstable",
                 "the VF baseline no longer matches the current LIVE curve; no write was sent",
@@ -1828,6 +1906,7 @@ fn apply_vf_curve_inner(
         let Some(rebased) =
             rebase_vf_curve_to_reference(&curve, &reference, &live_canonical, &range)
         else {
+            trace["attempts"][attempt_index]["failure"] = json!("rebase_out_of_range_or_grid");
             return fail(
                 "out-of-range",
                 "the rebased VF curve is outside the driver range or grid",
@@ -1848,6 +1927,29 @@ fn apply_vf_curve_inner(
         && !reset
         && settings.get("vfCurveBaseline").is_some()
         && normalized_points_match(&prepared, &live_canonical);
+    let mut latched_reset_pending_clear = false;
+    if cleanup_latched(&device_key) {
+        if reset {
+            if verify_stock_recovery(backend, &range) {
+                clear_cleanup_latch_and_proofs(&device_key);
+            } else {
+                // Non-stock LIVE needs the stock write itself to recover;
+                // allow this one reset-intent setter and clear only after
+                // post-write verification plus the double-bracket proof.
+                latched_reset_pending_clear = true;
+            }
+        } else {
+            let mut diagnostic = VfDiagnostic::new("VF_CLEANUP_PENDING");
+            diagnostic.set_verify_reason("cleanup latch active");
+            return json!({"ok": false, "perControl": {"vfCurve": {
+                "ok": false, "errorCode": "cleanup-pending",
+                "message": "VF cleanup latch is active; verified STOCK recovery is required before further VF writes.",
+                "readBackEqual": false, "silentNoop": false,
+                "readBackCurve": curve_json(&live_canonical),
+                "vfDiagnostic": diagnostic,
+            }}});
+        }
+    }
     // The driver re-solves the VF table's common voltage origin between reads
     // (the documented B580 drift, up to 150 mV), so the pre-write bracket is
     // judged in normalized shape exactly like the rollback quorum - never by
@@ -1865,7 +1967,12 @@ fn apply_vf_curve_inner(
         else if (live_shift.unwrap() - stock_shift.unwrap()).abs() > 1 { Some("unequal_shifts") }
         else if !offsets_ok { Some("offsets_changed") }
         else { None };
-    trace["attempts"].as_array_mut().unwrap().push(json!({
+    let attempt = &mut trace["attempts"][attempt_index];
+    attempt["phase"] = json!("prewrite_bracket");
+    attempt["stock"] = curve_compare(&stock, recheck_stock.as_ref());
+    attempt["live"] = curve_compare(&live, recheck_live.as_ref());
+    attempt["offsets"]["recheck"] = offset_read_info(recheck_offsets);
+    let bracket = json!({
         "captureLiveTop": native_top(&live), "captureStockTop": native_top(&stock),
         "captureOffsets": {"frequencyMhz": offsets.0, "voltageV": offsets.1},
         "liveTop": recheck_live.as_ref().ok().map(|curve| native_top(curve)),
@@ -1878,9 +1985,16 @@ fn apply_vf_curve_inner(
         "offsets": recheck_offsets.ok().map(|(frequency, voltage)| json!({"frequencyMhz": frequency, "voltageV": voltage})),
         "verdict": if failure.is_none() { "pass" } else { "refuse" },
         "failure": failure,
-    }));
+    });
+    for (key, value) in bracket.as_object().unwrap() {
+        if key != "offsets" { attempt[key] = value.clone(); }
+    }
     if failure.is_some() {
         if previous_offsets.is_none() {
+            if !backend.retry_binding_valid() {
+                trace["recaptureFailure"] = json!("device_binding");
+                return fail("readback-unstable", "The GPU identity could not be revalidated; no curve write was sent.");
+            }
             return apply_vf_curve_inner(settings, caps, backend, options, Some(offsets), trace);
         }
         return fail(
@@ -1906,6 +2020,7 @@ fn apply_vf_curve_inner(
         match prepare_vf_curve_for_driver(&shifted, &range) {
             Some(next) => prepared = next,
             None => {
+                trace["postBracketFailure"] = json!("reanchored_target_off_grid");
                 return fail(
                     "out-of-range",
                     "The driver moved the VF table origin and the requested curve is no longer on its voltage grid; no curve write was sent.",
@@ -1919,29 +2034,6 @@ fn apply_vf_curve_inner(
         offsets,
         range: &range,
     };
-    let mut latched_reset_pending_clear = false;
-    if cleanup_latched(&device_key) {
-        if reset {
-            if verify_stock_recovery(backend, &range) {
-                clear_cleanup_latch_and_proofs(&device_key);
-            } else {
-                // Non-stock LIVE needs the stock write itself to recover;
-                // allow this one reset-intent setter and clear only after
-                // post-write verification plus the double-bracket proof.
-                latched_reset_pending_clear = true;
-            }
-        } else {
-            let mut diagnostic = VfDiagnostic::new("VF_CLEANUP_PENDING");
-            diagnostic.set_verify_reason("cleanup latch active");
-            return json!({"ok": false, "perControl": {"vfCurve": {
-                "ok": false, "errorCode": "cleanup-pending",
-                "message": "VF cleanup latch is active; verified STOCK recovery is required before further VF writes.",
-                "readBackEqual": false, "silentNoop": false,
-                "readBackCurve": curve_json(&live_canonical),
-                "vfDiagnostic": diagnostic,
-            }}});
-        }
-    }
     let exact_noop = same_vf_curve(Some(&prepared), Some(&live_canonical), 0.0, 0.0);
     let reset_noop = reset && uniform_voltage_shift_mv(&prepared, &live_canonical).is_some();
     let normalized_noop = search_already_live && !exact_noop && !reset_noop;
@@ -2035,6 +2127,7 @@ fn apply_vf_curve_inner(
         })
         .collect();
     let set_result = backend.write_curve(&native);
+    trace["forwardSetter"] = json!({"attempted": true, "status": set_result});
     if set_result != 0 {
         return fail(
             igcl_error_code(set_result).unwrap_or("io-failed"),
@@ -3877,6 +3970,9 @@ mod tests {
         faults: Vec<(usize, usize, usize)>,
         /// Injected read ERRORS as (write phase, kind 0=stock 1=live, read number).
         read_errors: Vec<(usize, usize, usize)>,
+        point_faults: Vec<(usize, usize, usize, i64)>,
+        truncate_reads: Vec<(usize, usize)>,
+        binding_valid: bool,
         /// Voltage origin shift a faulted curve read reports, in mV.
         voltage_drift: i64,
         /// Frequency shift a faulted curve read reports, in MHz.
@@ -3910,6 +4006,9 @@ mod tests {
                 live: [b580(a, true), rejected, b580(c, true)],
                 faults: Vec::new(),
                 read_errors: Vec::new(),
+                point_faults: Vec::new(),
+                truncate_reads: Vec::new(),
+                binding_valid: true,
                 voltage_drift: 1,
                 frequency_drift: 0,
                 offsets_drift: 0.0005,
@@ -3955,6 +4054,7 @@ mod tests {
     }
 
     impl VfBackend for Script {
+        fn retry_binding_valid(&mut self) -> bool { self.binding_valid }
         fn read_stock(&mut self) -> Result<Grid, u32> {
             let phase = self.writes.len();
             let drifted = self.faulted(0);
@@ -3967,6 +4067,12 @@ mod tests {
                     point.0 = (i64::from(point.0) + self.voltage_drift) as u32;
                     point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
                 }
+            }
+            if phase == 0 {
+                for &(_, _, index, delta) in self.point_faults.iter().filter(|(kind, read, _, _)| *kind == 0 && *read == self.reads[phase][0]) {
+                    grid[index].0 = (i64::from(grid[index].0) + delta) as u32;
+                }
+                if self.truncate_reads.contains(&(0, self.reads[phase][0])) { grid.pop(); }
             }
             if grid.is_empty() {
                 Err(77)
@@ -3987,6 +4093,12 @@ mod tests {
                     point.1 = (i64::from(point.1) + self.frequency_drift) as u32;
                 }
             }
+            if phase == 0 {
+                for &(_, _, index, delta) in self.point_faults.iter().filter(|(kind, read, _, _)| *kind == 1 && *read == self.reads[phase][1]) {
+                    grid[index].0 = (i64::from(grid[index].0) + delta) as u32;
+                }
+                if self.truncate_reads.contains(&(1, self.reads[phase][1])) { grid.pop(); }
+            }
             if grid.is_empty() {
                 Err(78)
             } else {
@@ -3994,7 +4106,10 @@ mod tests {
             }
         }
         fn read_offsets(&mut self) -> Result<(f64, f64), u32> {
-            Ok((0.0, if self.faulted(2) { self.offsets_drift } else { 0.0 }))
+            let phase = self.writes.len();
+            let faulted = self.faulted(2);
+            if self.read_errors.contains(&(phase, 2, self.reads[phase][2])) { return Err(80); }
+            Ok((0.0, if faulted { self.offsets_drift } else { 0.0 }))
         }
         fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 {
             assert!(self.writes.len() < 2);
@@ -4075,6 +4190,140 @@ mod tests {
         s.faults = vec![(0, 2, 2)];
         s.reject();
         assert!(!s.writes.is_empty());
+    }
+
+    #[test]
+    fn retry_rebases_reference_and_reports_both_brackets() {
+        let mut s = Script::new(670, 710, 710);
+        s.faults = vec![(0, 1, 2), (0, 0, 3), (0, 1, 3), (0, 0, 4), (0, 1, 4)];
+        s.voltage_drift = 40;
+        let baseline = b580(670, true);
+        let mut target = baseline.clone();
+        target[9].1 += 10;
+        let mut expected = b580(710, true);
+        expected[9].1 += 10;
+        s.live[1] = expected.clone();
+        let settings = json!({"vfCurve":curve_json(&canonical(&target)), "vfCurveBaseline":curve_json(&canonical(&baseline))});
+        let result = apply_vf_curve(&settings, &caps(), &mut s, &opts(false));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(s.writes, vec![expected]);
+        let diagnostic = apply_diagnostic(&settings, &result, false);
+        assert_eq!(diagnostic["bracketAttempts"][0]["phase"], "prewrite_bracket");
+        assert_eq!(diagnostic["bracketAttempts"][0]["live"]["initial"]["firstVoltageMv"], 670);
+        assert_eq!(diagnostic["bracketAttempts"][0]["live"]["recheck"]["firstVoltageMv"], 710);
+        assert_eq!(diagnostic["bracketAttempts"][0]["live"]["rawShiftMv"], 40);
+        assert_eq!(diagnostic["forwardSetter"]["status"], 0);
+    }
+
+    #[test]
+    fn retry_revalidates_inputs_and_read_errors_without_writes() {
+        let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false))),
+            "vfCurveBaseline":curve_json(&canonical(&b580(670,true)))});
+        for case in 0..5 {
+            let mut s = Script::new(670, 710, 710);
+            match case {
+                0 => { s.read_errors = vec![(0, 1, 2), (0, 1, 4)]; },
+                1 => { s.faults = vec![(0, 1, 2), (0, 2, 3)]; s.voltage_drift = 40; s.offsets_drift = 0.001; },
+                2 => { s.faults = vec![(0, 1, 2), (0, 1, 3), (0, 1, 4)]; s.frequency_drift = 10; },
+                3 => { s.faults = vec![(0, 1, 2)]; s.voltage_drift = 40; s.truncate_reads = vec![(1, 3)]; },
+                _ => { s.faults = vec![(0, 1, 2)]; s.voltage_drift = 40; s.binding_valid = false; },
+            }
+            let result = apply_vf_curve(&settings, &caps(), &mut s, &opts(false));
+            assert_eq!(result["ok"], false, "case {case}: {result}");
+            assert!(s.writes.is_empty(), "case {case}: {result}");
+            let trace = &result["perControl"]["vfCurve"]["applyTrace"];
+            assert!(trace["attempts"].as_array().unwrap().len() <= 2);
+            if case == 0 {
+                assert_eq!(trace["attempts"][0]["live"]["recheck"]["error"], 78);
+                assert_eq!(trace["attempts"][1]["live"]["recheck"]["error"], 78);
+            }
+            if case == 4 { assert_eq!(trace["recaptureFailure"], "device_binding"); }
+        }
+    }
+
+    #[test]
+    fn bracket_origin_residual_and_equal_shift_boundaries() {
+        let base = b580(670, true);
+        for (shift, allowed) in [(150, true), (151, false)] {
+            let shifted: Grid = base.iter().map(|(v, f)| (v + shift, *f)).collect();
+            assert_eq!(normalized_native_shift_mv(&base, &shifted).is_some(), allowed);
+            let mut s = Script::new(670, 807, 807);
+            s.faults = vec![(0, 0, 2), (0, 1, 2), (0, 0, 4), (0, 1, 4)];
+            s.voltage_drift = i64::from(shift);
+            let entry = s.reject();
+            assert_eq!(!s.writes.is_empty(), allowed, "{entry}");
+        }
+        for (residual, allowed) in [(1, true), (2, false)] {
+            let mut shifted = base.clone();
+            shifted[3].0 += residual;
+            assert_eq!(normalized_native_shift_mv(&base, &shifted).is_some(), allowed);
+            let mut s = Script::new(670, 807, 807);
+            s.point_faults = vec![(1, 2, 3, i64::from(residual)), (1, 4, 3, i64::from(residual))];
+            let entry = s.reject();
+            assert_eq!(!s.writes.is_empty(), allowed, "{entry}");
+            if !allowed {
+                assert_eq!(entry["applyTrace"]["attempts"][0]["live"]["worstResidualMv"], 2);
+                assert_eq!(entry["applyTrace"]["attempts"][0]["live"]["worstResidualIndex"], 3);
+            }
+        }
+        for (shift, allowed) in [(1, true), (2, false)] {
+            let mut s = Script::new(670, 807, 807);
+            s.faults = vec![(0, 1, 2), (0, 1, 4)];
+            s.voltage_drift = shift;
+            let entry = s.reject();
+            assert_eq!(!s.writes.is_empty(), allowed, "{entry}");
+        }
+    }
+
+    #[test]
+    fn retry_preserves_absolute_reset_noop_and_rollback_semantics() {
+        let retry_faults = vec![(0, 1, 2), (0, 0, 3), (0, 1, 3), (0, 0, 4), (0, 1, 4)];
+        for case in 0..5 {
+            let mut s = Script::new(670, 710, 710);
+            s.faults = retry_faults.clone();
+            s.voltage_drift = 40;
+            let baseline = b580(670, true);
+            let mut settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false)))});
+            let mut caps = caps();
+            match case {
+                0 => { s.live[1] = b580(670, false); }, // absolute coordinates
+                1 => { caps["deviceName"] = json!("Intel Arc B580"); settings["vfCurveResetToDefault"] = json!(true); s.live[1] = b580(710, false); },
+                2 => { settings["vfCurve"] = curve_json(&canonical(&baseline)); settings["vfCurveBaseline"] = curve_json(&canonical(&baseline)); },
+                _ => {
+                    settings["vfCurveBaseline"] = curve_json(&canonical(&baseline));
+                    if case == 4 { s.restore_status = 1; }
+                },
+            }
+            let result = apply_vf_curve(&settings, &caps, &mut s, &opts(case == 3));
+            match case {
+                0 => { assert_eq!(result["ok"], true, "{result}"); assert_eq!(s.writes, vec![b580(670,false)]); },
+                1 => { assert_eq!(result["ok"], true, "{result}"); assert_eq!(s.writes, vec![b580(710,false)]); },
+                2 => { assert_eq!(result["ok"], true, "{result}"); assert!(s.writes.is_empty()); },
+                3 => { assert_eq!(result["ok"], false, "{result}"); assert_eq!(result["perControl"]["vfCurve"]["restored"], true, "{result}"); assert_eq!(s.writes[1], b580(710,true)); },
+                _ => { assert_eq!(result["ok"], false, "{result}"); assert_eq!(result["perControl"]["vfCurve"]["cleanupPending"], true, "{result}"); assert_eq!(s.writes[1], b580(710,true)); },
+            }
+            if case >= 3 {
+                let diagnostic = apply_diagnostic(&settings, &result, false);
+                assert_eq!(diagnostic["forwardSetter"]["status"], 0);
+                assert_eq!(diagnostic["rollback"]["status"], if case == 3 { 0 } else { 1 });
+                assert_eq!(diagnostic["rollback"]["verified"], case == 3);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_rejects_rebased_target_off_the_driver_grid() {
+        let mut s = Script::new(670, 710, 710);
+        s.faults = vec![(0, 1, 2), (0, 0, 3), (0, 1, 3), (0, 0, 4), (0, 1, 4)];
+        s.voltage_drift = 1;
+        s.point_faults = vec![(1, 2, 3, 2)];
+        let baseline = b580(670, true);
+        let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false))), "vfCurveBaseline":curve_json(&canonical(&baseline))});
+        let mut caps = caps(); caps["vfCurveRange"]["voltageStepV"] = json!(0.01);
+        let result = apply_vf_curve(&settings, &caps, &mut s, &opts(false));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["errorCode"], "out-of-range");
+        assert!(s.writes.is_empty());
     }
 
     #[test]
@@ -5938,8 +6187,8 @@ mod tests {
         backend.stock_queue = vec![
             stock10(748),
             stock10(748),
-            stock10(885),
-            stock10(885),
+            stock10(748),
+            stock10(748),
             stock10(885),
             stock10(885),
         ];
