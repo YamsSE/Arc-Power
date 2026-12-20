@@ -679,8 +679,8 @@ export interface AutoOcFacts {
 
 export interface AutoOcRefusal { code: string; message: string }
 
-/** Mirrors the native preflight; returns the first refusal or null. */
-export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
+/** Mirrors the native preflight; preview exempts the fan check only. */
+export function autoOcPreflight(facts: AutoOcFacts, preview = false): AutoOcRefusal | null {
   if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning needs an Intel Arc B-series GPU.' };
   if (facts.autoTuningModel === null) {
     return { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
@@ -690,7 +690,7 @@ export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
     return { code: 'no-frequency-offset', message: 'This GPU has no writable frequency offset.' };
   }
   if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
-  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
+  if (!preview && facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
   if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
   if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
   if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test run to finish.' };

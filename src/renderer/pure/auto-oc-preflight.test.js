@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, } from './auto-oc.ts';
+import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, autoOcPreflight, composeAutoOcAdmissionRefusal, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, } from './auto-oc.ts';
+import { autoOcLiveRunAllowed } from './auto-oc-gate.ts';
 import { evaluateVfCurveTables, vfCurveRangeValid, vfRestoreMatches, } from './vf-scan.ts';
 import { matchesVfCurveReference } from './vf-curve.ts';
 const RANGE = {
@@ -160,6 +161,34 @@ test('preview exempts only Fan Auto, Elevated host and Live gate', () => {
     const badCurve = baseInput({ preview: true, liveCurve: null });
     assert.equal(row(badCurve, 'live-curve').state, 'unknown');
     assert.equal(evaluateAutoOcSharedPreflight(badCurve).refusal?.code, 'invalid-live');
+});
+test('effective admission honors only the preview fan exemption', () => {
+    const coreFacts = {
+        battlemage: true, autoTuningModel: 'B580', integrated: false, mobile: false,
+        offsetSupported: true, offsetRange: { min: -100, max: 200 }, liveOffsetMhz: 0,
+        fanControl: true, fanMode: 'manual', activeProfile: false,
+        arcSleepActive: false, stabilityRunning: false,
+    };
+    const evaluate = (preview, core = coreFacts, sharedOverrides = {}) => {
+        const shared = evaluateAutoOcSharedPreflight(baseInput({ preview, fanMode: 'manual', ...sharedOverrides }));
+        const refusal = composeAutoOcAdmissionRefusal(autoOcPreflight(core, preview), shared.refusal, false);
+        return { shared, refusal, allowed: autoOcLiveRunAllowed({ preview, refusal, gateEnabled: true, hasTarget: true }) };
+    };
+    const preview = evaluate(true);
+    assert.equal(preview.shared.rows.find((entry) => entry.id === 'fan-auto').state, 'skipped');
+    assert.equal(preview.refusal, null);
+    assert.equal(preview.allowed, true);
+    const live = evaluate(false);
+    assert.equal(live.shared.rows.find((entry) => entry.id === 'fan-auto').state, 'not-ready');
+    assert.equal(live.refusal?.code, 'fan-not-auto');
+    assert.equal(live.allowed, false);
+    const profile = evaluate(true, { ...coreFacts, activeProfile: true }, { activeProfile: true });
+    assert.equal(profile.refusal?.code, 'manual-profile-active');
+    assert.equal(profile.allowed, false);
+    const missingCurve = evaluate(true, coreFacts, { liveCurve: null });
+    assert.equal(missingCurve.refusal?.code, 'invalid-live');
+    assert.equal(missingCurve.allowed, false);
+    assert.equal(autoOcPreflight(coreFacts)?.code, 'fan-not-auto', 'default callers remain live-safe');
 });
 test('the cleanup latch refuses before the table checks', () => {
     assert.equal(evaluateAutoOcSharedPreflight(baseInput({ cleanupPending: true })).refusal?.code, 'vf-cleanup-pending');

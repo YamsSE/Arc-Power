@@ -1294,7 +1294,7 @@ export function showAutoOcModal(
     };
     refusal = !expectedTarget && !preview
       ? { code: 'identity', message: 'GPU could not be identified for a native write.' }
-      : autoOcPreflight(facts);
+      : autoOcPreflight(facts, preview);
     // Unreadable is not unsupported, and it is not a start: the tri-state
     // blocks admission (Run and VF) instead of letting stale cached caps
     // claim a working control the dial already calls unavailable.
