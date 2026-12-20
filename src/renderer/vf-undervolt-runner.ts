@@ -1818,6 +1818,9 @@ export async function runVfUndervolt(
     /** A fatal TDR during a rung was followed by a verified recovery and the
      *  prior tuple is being re-validated. The failed rung is never retried. */
     let tdrSalvage: { failed: number; capped: number; detail: string } | null = null;
+    // Read through a function: the value is assigned inside a closure, which
+    // the compiler's flow analysis cannot see.
+    const tdrSalvageEvidence = (): { failed: number; capped: number; detail: string } | null => tdrSalvage;
     let closedVram: { index: number; step: number; prior: number; snapshot: VfUndervoltWindow } | null = null;
     /**
      * Write one VRAM value and require the driver to READ IT BACK. A setter
@@ -2266,6 +2269,14 @@ export async function runVfUndervolt(
     if (cancelled) throw new Error('cancelled');
     if (fatal) throw new Error(fatal);
 
+    if (tdrSalvageEvidence()) {
+      // A TDR, not the walk bound, ended this run: never report the bound.
+      status.boundReached = false;
+      status.limitFound = true;
+      status.winnerNote = [status.winnerNote, tdrSalvageCapNote({
+        failedMhz: tdrSalvageEvidence()!.failed, cappedMhz: tdrSalvageEvidence()!.capped,
+      })].filter((note): note is string => !!note).join(' ');
+    }
     // One 60 s validation per DISTINCT tuple. A failure steps down to a new
     // tuple; the new tuple gets its own single 60 s row. An unchanged tuple is
     // never confirmed twice.
@@ -2292,7 +2303,7 @@ export async function runVfUndervolt(
     }
     // After a TDR salvage ONLY the prior verified tuple is retested: a failure
     // must abort with the fatal reason, never step down the ladder.
-    const tupleList = tdrSalvage ? tuples.slice(0, 1) : tuples.slice(0, 4);
+    const tupleList = tdrSalvageEvidence() ? tuples.slice(0, 1) : tuples.slice(0, 4);
     let validationIndex = vramRowStart + vramSteps.length;
     /** A validation window's hard flag is not automatically fatal: a soft
      *  reason (WHEA/driver-fault/Sysman/artifact) fails THIS tuple and steps
@@ -2317,9 +2328,9 @@ export async function runVfUndervolt(
       rowState(validationIndex, {
         state: 'running', vramMhz: tuple.vram, curve: tuple.curve,
         voltageDeltaMv: tuple.best.deltaMv,
-        ...(tdrSalvage && attempt === 0
+        ...(tdrSalvageEvidence() && attempt === 0
           ? { label: 'Retest 60 s · recovery · VRAM ' + tuple.vram + ' MHz' } : {}),
-        detail: (tdrSalvage && attempt === 0 ? 'Recovery retest 60 s on ' : 'Validation 60 s on ')
+        detail: (tdrSalvageEvidence() && attempt === 0 ? 'Recovery retest 60 s on ' : 'Validation 60 s on ')
           + tuple.vram + ' MHz VRAM…',
       });
       const live = await api.readCurve().catch(() => null);
@@ -2564,8 +2575,9 @@ export async function runVfUndervolt(
           : 'the tuple did not hold the stock clock');
     }
     if (!validated) {
-      throw new Error(tdrSalvage
-        ? tdrSalvage.detail + ' The recovery retest at the last verified tuple did not pass'
+      const salvage = tdrSalvageEvidence();
+      throw new Error(salvage
+        ? salvage.detail + ' The recovery retest at the last verified tuple did not pass'
           + (lastFailure ? ': ' + lastFailure : '.')
         : 'No tuning tuple held 60 s' + (lastFailure ? ': ' + lastFailure : '.'));
     }
@@ -2609,8 +2621,9 @@ export async function runVfUndervolt(
       // status.voltageDeltaMv above stays faithful to the saved curve.
       status.claim = tuningFinishedUndervolt(
         vramExcluded ? null : validated.vram, claimDeltaMv <= 0 ? null : claimDeltaMv,
-      ) + (tdrSalvage ? ' · recovered, capped at ' + tdrSalvage.capped + ' MHz' : '');
-      if (vramStopReason) {
+      ) + (tdrSalvageEvidence() ? ' · recovered, capped at ' + tdrSalvageEvidence()!.capped + ' MHz' : '');
+      // The TDR cap note is already on winnerNote; do not repeat it.
+      if (vramStopReason && !tdrSalvageEvidence()) {
         status.winnerNote = [status.winnerNote, vramStopReason].filter((note): note is string => !!note).join(' ');
       }
       if (vramPlan.note) {
@@ -2639,7 +2652,7 @@ export async function runVfUndervolt(
       status.activationMessage = null;
       status.message = 'Tuning validated: the tuned curve is live but not saved. '
         + 'Review the result to apply or discard it.'
-        + (tdrSalvage ? ' ' + tdrSalvageCapNote({ failedMhz: tdrSalvage.failed, cappedMhz: tdrSalvage.capped }) : '');
+        + (tdrSalvageEvidence() ? ' ' + tdrSalvageCapNote({ failedMhz: tdrSalvageEvidence()!.failed, cappedMhz: tdrSalvageEvidence()!.capped }) : '');
       status.phase = 'completed';
       status.rows = status.rows.filter((row) => row.state !== 'pending');
       keptLive = true;
