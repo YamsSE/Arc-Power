@@ -1030,14 +1030,24 @@ fail-closed status surface, not an enabled recovery path.
   `offerId`/`revision` are opaque, bounded, host-generated correlation
   values - never authorization credentials - and a request cannot supply the
   device or the tuple.
-- **Production never offers the CTA.** On a real host the status is always
-  `unavailable/not_supported`, and every start is rejected before any
-  setter. No recovered-retest button is rendered: `phaseOneRetest()` returns
-  null, so the restart notice is only a refresh trigger and the legacy
-  notice-derived retest is disabled. The unsupported-status toast is
-  suppressed on ordinary startup without a notice. The isolated mock fixture
-  can exercise the union (including `available`), but its starts are
-  rejected too; production ignores the fixture.
+- **Host-owned offer and admission.** The host derives the status from the
+  durable schema-2 checkpoint, not from a renderer hint. It re-resolves the
+  checkpoint device key against the merged inventory, then maps live facts -
+  device identity, capability fingerprint, fan mode (only `auto`), recorded
+  versus live VRAM and LKG validity - to eligible or blocked. When every gate
+  is proven the host issues the one-shot offer itself; a consumed offer is
+  reported as `consumed` and never re-issued. Start revalidates the request
+  against that offer, consumes it atomically together with a fresh pre-retest
+  tuple read, takes the single recovery admission and runs one background
+  worker: gated apply and read-back, a fresh window, a bounded status poll,
+  then either a durable success marker or a verified restore. A failed or
+  unverified restore keeps ownership and blocks tuning. No retest resumes
+  automatically after a restart.
+- **No CTA is rendered yet.** The renderer still hides the button:
+  `phaseOneRetest()` returns null, so the restart notice is only a refresh
+  trigger and the legacy notice-derived retest is disabled. The isolated mock
+  fixture can exercise the union (including `available`), but its starts are
+  rejected; production ignores the fixture.
 - **Feasibility conclusion.** Live-window checkpoint proof is NOT
   established: WHEA has no proven live watermark, and the other producers
   cannot prove that a cut-off event belongs to the window under test. Without

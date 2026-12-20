@@ -201,6 +201,9 @@ pub enum RecoveryOwner {
     /// A finished run's revert, carrying the run id that owns the lease.
     RunRevert(String),
     InteractiveReset,
+    /// The host-owned retest of a proven LKG tuple, started from the recovered
+    /// settings surface. It owns the card from offer consumption to settlement.
+    RecoveredRetest,
 }
 
 impl RecoveryOwner {
@@ -216,6 +219,7 @@ impl RecoveryOwner {
                 "the host is restoring GPU tuning after a renderer fault".into(),
             RecoveryOwner::RunRevert(_) => REVERT_REFUSAL.into(),
             RecoveryOwner::InteractiveReset => "a tuning reset is still completing".into(),
+            RecoveryOwner::RecoveredRetest => "a recovered-settings retest is still completing".into(),
         }
     }
 }

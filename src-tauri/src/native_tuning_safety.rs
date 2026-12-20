@@ -210,6 +210,7 @@ pub(crate) fn recovery_owner_label(owner: &RecoveryOwner) -> &'static str {
         RecoveryOwner::ShutdownRecovery => "shutdown",
         RecoveryOwner::WebViewFaultRecovery => "webview2-process-failed",
         RecoveryOwner::InteractiveReset => "interactive-reset",
+        RecoveryOwner::RecoveredRetest => "recovered-retest",
         RecoveryOwner::RunRevert(_) => "run-revert",
     }
 }

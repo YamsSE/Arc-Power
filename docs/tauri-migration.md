@@ -257,16 +257,22 @@ status union is `available` with `offerId` and `revision`, `blocked` with
 with a status. Correlation values are opaque, bounded, host-generated, and
 never authorization credentials. Requests cannot supply the device or tuple.
 
-Phase 1 production always reports `unavailable/not_supported`; every start is
-rejected before any setter. Malformed identifiers and mock offers with a stale
-association return `stale`. The renderer reads status on reload and on both
-takeover and interrupted-run notices; a notice is only a refresh trigger. The
-unsupported-status toast is suppressed on ordinary startup without a notice.
-No recovered-retest button is rendered and the old notice-derived retest is
+The host now owns the offer and the attempt. Status is derived from the
+durable schema-2 checkpoint: the checkpoint device key is re-resolved against
+the merged inventory and a pure eligibility mapper compares the live
+capability fingerprint, fan mode (only `auto`), recorded versus live VRAM and
+LKG validity. When every gate is proven the host issues the one-shot offer
+itself; a consumed offer is reported as `consumed`, never re-issued. Start
+revalidates `{offerId, revision}`, consumes the offer atomically with a fresh
+pre-retest tuple read, takes the single recovery admission and runs one
+background worker (gated apply and read-back, fresh window, bounded status
+poll, durable commit or verified restore). Malformed identifiers and stale
+associations return `stale`. The renderer reads status on reload and on both
+takeover and interrupted-run notices; a notice is only a refresh trigger. No
+recovered-retest button is rendered yet and the old notice-derived retest is
 disabled. The isolated mock store's fixed `recovered-retest-fixture.txt`
 values exercise the union only; even its `available` status cannot start a
-run. A later phase must establish host-side candidate ownership, identity,
-admission and single-use semantics before enabling any retest action.
+run. No live hardware run has been performed.
 
 The retest action also stays unavailable by design: live-window checkpoint
 proof is not established - WHEA has no proven live watermark and the other

@@ -128,12 +128,319 @@ pub fn with_takeover_gates<T>(
     })
 }
 
+/// Resolve one LKG candidate against the live inventory and read the facts a
+/// retest admission needs. The capability read is the probe-free one: a
+/// reversible fan-table write is never part of an eligibility check.
+fn retest_eligibility_for(broker: &std::sync::Arc<crate::Broker>,
+    candidate: &arc_power_tauri::backend::tuning_checkpoint::TuningCheckpoint)
+    -> Result<arc_power_tauri::backend::tuning_checkpoint::RetestEligibility, String> {
+    use arc_power_tauri::backend::{gpu_devices, tuning_checkpoint::{CheckpointIdentity, RetestEligibility}};
+    let inventory = gpu_devices::list_devices_merged();
+    let rows = inventory.as_array().ok_or("the native GPU inventory is unavailable")?;
+    let target = RecoveryTarget::resolve_in(rows, &candidate.identity.device_key)?;
+    let physical = target.physical_target();
+    let capabilities = services::recovery_capabilities_for_target(&physical, &broker.native_store)?;
+    let identity = CheckpointIdentity::from_capabilities(target.device_key(), &capabilities)?;
+    let state = services::recovery_state_for_target(&physical)?;
+    Ok(RetestEligibility {
+        device_match: identity.device_key == candidate.identity.device_key,
+        cap_fingerprint_match: identity.capability_fingerprint == candidate.identity.capability_fingerprint,
+        fan_mode: state.get("fanMode").and_then(Value::as_str).map(str::to_owned),
+        recorded_vram: candidate.tuple.vram_freq_raw,
+        live_vram: state.get("vramFreqOffsetGts").and_then(Value::as_f64)
+            .filter(|value| value.is_finite()),
+        lkg_valid: candidate.tuple.validate().is_ok(),
+    })
+}
+
+/// Status for both retest channels: durable gates plus the live facts, and the
+/// host-owned one-shot offer. A consumed offer stays consumed, so the same
+/// proven tuple is never retested twice by re-issuing an identical offer.
+fn retest_status_with_live_gates(broker: &std::sync::Arc<crate::Broker>) -> Value {
+    use arc_power_tauri::backend::tuning_checkpoint::{
+        self, RetestOffer, RetestOfferGates, CHECKPOINT_SCHEMA_VERSION,
+    };
+    let store = broker.native_store.tuning_checkpoint();
+    let mut checkpoint = store.read();
+    let document = checkpoint.as_ref().ok().and_then(Option::as_ref);
+    let mut gates = document.map(RetestOfferGates::from_checkpoint).unwrap_or_default();
+    // Read from the live runtime: an unknown or absent runtime is not free.
+    gates.flight_free = broker.stability.as_ref()
+        .is_some_and(|stability| stability.retest_ownership_free());
+    if let Some(candidate) = document.and_then(|document| document.last_passing.as_ref()) {
+        let no_transaction = document.is_some_and(|document|
+            document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()).is_none());
+        if no_transaction {
+            gates.candidate_eligible = retest_eligibility_for(broker, candidate)
+                .map(|facts| tuning_checkpoint::retest_candidate_eligibility(&facts).is_ok())
+                .unwrap_or(false);
+        }
+    }
+    // The offer is host-owned: the renderer never supplies it. Issue it once
+    // every gate is proven, and report a consumed id instead of re-offering it.
+    let pending = document.and_then(|document| {
+        let candidate = document.last_passing.as_ref()?;
+        let journal = document.retest.as_ref().filter(|journal|
+            journal.transaction.is_none() && journal.offer.is_none())?;
+        let offer_id = RetestOffer::id_for(candidate);
+        Some(journal.consumed_offers.iter().any(|offer| offer.offer_id == offer_id))
+    });
+    if pending == Some(true) { return serde_json::json!({"state":"consumed"}); }
+    if pending.is_some() && gates.all_proven() {
+        if let Ok(inspected) = store.inspect_retest_document() {
+            let inspected = if inspected.document.schema_version == CHECKPOINT_SCHEMA_VERSION {
+                store.migrate_retest_schema(&inspected).unwrap_or(inspected)
+            } else { inspected };
+            if store.issue_retest_offer(&inspected, gates).is_ok() {
+                // Report the record that now exists, not the pre-issue read.
+                checkpoint = store.read();
+            }
+        }
+    }
+    tuning_checkpoint::retest_offer_status(checkpoint, gates)
+}
+
+/// Cadence the retest window samples at. The original window's cadence is not
+/// part of the checkpoint, so the retest uses one documented value instead of
+/// guessing from the duration.
+const RETEST_CADENCE_MS: u32 = 1000;
+/// How often the worker polls the runtime status while the window runs.
+const RETEST_WINDOW_POLL_MS: u64 = 500;
+
+/// The Stability request for a retest: the candidate's own adapter and a fresh
+/// window no shorter than the one the tuple was proved in. Everything else is
+/// the host default; the renderer supplies nothing.
+fn retest_window_payload(candidate: &arc_power_tauri::backend::tuning_checkpoint::TuningCheckpoint) -> Value {
+    use arc_power_tauri::backend::stability_contract::{STABILITY_DURATION_MAX_SEC, STABILITY_DURATION_MIN_SEC};
+    let proved_ms = candidate.stability.duration_ms.max(candidate.stability.required_duration_ms);
+    let duration_sec = ((proved_ms / 1000).max(1) as u32)
+        .clamp(STABILITY_DURATION_MIN_SEC, STABILITY_DURATION_MAX_SEC);
+    serde_json::json!({
+        "deviceKey": candidate.identity.device_key,
+        "cadenceMs": RETEST_CADENCE_MS,
+        "durationSec": duration_sec,
+        "onAbort": "none",
+        "loadProfile": "soak",
+        "probeInterval": 8,
+        // Assess the TDR policy exactly like a validation start: a window that
+        // may reset the driver mid-retest is not a safe retest.
+        "validation": true,
+    })
+}
+
+/// One host-owned retest attempt. Every step is a production piece; the worker
+/// in \`recovery_transaction\` only decides the order and the failure path.
+struct HostRetestIo {
+    broker: std::sync::Arc<crate::Broker>,
+    runtime: std::sync::Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>,
+    owner: arc_power_tauri::backend::stability_runtime::RecoveryOwner,
+    run_id: String,
+    device_key: String,
+    lease: arc_power_tauri::backend::tuning_takeover::RunnerLease,
+    target: RecoveryTarget,
+    payload: Value,
+    flight: Option<arc_power_tauri::backend::stability_runtime::RecoveryFlight>,
+}
+
+impl HostRetestIo {
+    /// Abort an intent that never reached the apply: verify the unchanged
+    /// pre-tuple and clear the durable record. No GPU write is issued.
+    fn abort_before_apply(&self) -> Result<(), String> {
+        use arc_power_tauri::backend::tuning_checkpoint::RetestPhase;
+        let store = self.broker.native_store.tuning_checkpoint();
+        let inspected = store.inspect_retest_document()?;
+        let Some(transaction) = inspected.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref()) else { return Ok(()); };
+        if transaction.phase != RetestPhase::Intent {
+            return Err(format!("retest advanced to {:?} without a window", transaction.phase));
+        }
+        let restoring = store.transition_retest(&inspected, RetestPhase::Restoring)?;
+        let mut reader = NativeTupleReader {
+            broker: &self.broker, physical_target: self.target.physical_target(),
+        };
+        store.settle_retest_restore(&restoring, &mut reader, crate::wall_clock_ms() as u64).map(|_| ())
+    }
+}
+
+impl Drop for HostRetestIo {
+    fn drop(&mut self) {
+        // The flight was never installed in a run: give the admission back.
+        // (An installed flight belongs to the run and is settled there.)
+        if self.flight.is_some() {
+            let _ = arc_power_tauri::backend::stability_runtime::process_tuning_admissions().cancel_drain();
+            self.flight = None;
+        }
+    }
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RetestWorkerIo for HostRetestIo {
+    fn retain_flight(&mut self) -> Result<(), String> {
+        if self.flight.is_none() { return Err("retest flight is missing".into()); }
+        let admitted = arc_power_tauri::backend::recovery_transaction::admit_retest_stability(
+            &self.runtime, &self.payload, &mut self.flight, &self.owner,
+            &self.device_key, &self.run_id, &self.lease);
+        match admitted {
+            Ok(_) => Ok(()),
+            Err(error) => match self.abort_before_apply() {
+                Ok(()) => Err(error),
+                Err(abort) => {
+                    // An unresolved intent deliberately keeps the flight and
+                    // the drained admission: tuning stays blocked rather than
+                    // reopening over a record nobody settled.
+                    if let Some(flight) = self.flight.take() { std::mem::forget(flight); }
+                    Err(format!("retest could not start ({error}); its recorded intent is unresolved: {abort}"))
+                }
+            },
+        }
+    }
+
+    fn apply_candidate(&mut self) -> Result<(), String> {
+        let inspected = self.broker.native_store.tuning_checkpoint().inspect_retest_document()?;
+        apply_reserved_retest_candidate(&self.broker, &self.runtime, &self.run_id,
+            &self.device_key, &self.owner, &self.lease, self.target.clone(), &inspected)
+    }
+
+    fn start_window(&mut self) -> Result<(), String> {
+        self.runtime.start_reserved_retest_window(&self.run_id, &self.device_key,
+            &self.owner, &self.lease).map(|_| ())
+    }
+
+    fn await_window(&mut self) -> Result<bool, String> {
+        let duration = self.payload.get("durationSec").and_then(Value::as_u64).unwrap_or(0);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs((duration + 120).clamp(60, 1200));
+        loop {
+            let status = self.runtime.status(Some(&self.run_id))
+                .ok_or("the retest window status is unavailable")?;
+            let state = status.get("state").and_then(Value::as_str).unwrap_or("");
+            if matches!(state, "completed" | "aborted" | "cancelled" | "unavailable" | "failed") {
+                return Ok(status.get("verdictClass").and_then(Value::as_str) == Some("pass"));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("the retest window did not finish in time".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(RETEST_WINDOW_POLL_MS));
+        }
+    }
+
+    fn commit_success(&mut self) -> Result<(), String> {
+        settle_reserved_retest_candidate(&self.broker, &self.runtime, &self.run_id,
+            &self.device_key, &self.owner, &self.lease, self.target.clone()).map(|_| ())
+    }
+
+    fn finalize_restore(&mut self) -> Result<(), String> {
+        let store = self.broker.native_store.tuning_checkpoint();
+        let inspected = store.inspect_retest_document()?;
+        if inspected.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()).is_none() {
+            // A commit or a verified restore already settled the record.
+            return Ok(());
+        }
+        settle_reserved_retest_candidate(&self.broker, &self.runtime, &self.run_id,
+            &self.device_key, &self.owner, &self.lease, self.target.clone()).map(|_| ())
+    }
+}
+
+/// Start one host-owned retest. The durable offer is consumed and the intent
+/// recorded before this returns; the apply, window and settlement run in the
+/// background worker. The synchronous half never writes the GPU.
+fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
+    request: &Map<String, Value>) -> Result<Value, String> {
+    use arc_power_tauri::backend::{
+        recovery_transaction,
+        stability_runtime::{self, RecoveryOwner},
+        tuning_checkpoint::{
+            self, RecoveryKind, RecoveryOutcome, RetestPhase, RetestRecoveryProvenance,
+        },
+    };
+    let rejected = |status: Value| serde_json::json!({"outcome":"rejected","status":status});
+    let offer_id = request.get("offerId").and_then(Value::as_str).ok_or("stale retest offer")?;
+    let revision = request.get("revision").and_then(Value::as_str).ok_or("stale retest offer")?;
+    let store = broker.native_store.tuning_checkpoint();
+    let document = store.read()?.ok_or("stale retest offer")?;
+    let candidate = document.last_passing.clone().ok_or("no retest candidate")?;
+    let offer = document.retest.as_ref().and_then(|journal| journal.offer.as_ref())
+        .cloned().ok_or("stale retest offer")?;
+    if offer.offer_id != offer_id || offer.revision != revision
+        || document.retest.as_ref().is_some_and(|journal| journal.transaction.is_some()) {
+        return Ok(rejected(serde_json::json!({"state":"stale"})));
+    }
+    if document.takeover.is_some() {
+        return Ok(rejected(serde_json::json!({"state":"blocked","reason":"recovery_pending"})));
+    }
+    let target = RecoveryTarget::resolve(&candidate.identity.device_key)
+        .map_err(|error| format!("recovered-retest-start: {error}"))?;
+    let facts = retest_eligibility_for(broker, &candidate)
+        .map_err(|error| format!("recovered-retest-start: {error}"))?;
+    if let Err(block) = tuning_checkpoint::retest_candidate_eligibility(&facts) {
+        return Ok(rejected(serde_json::json!({"state":"blocked","reason":block.reason()})));
+    }
+    let stability = broker.stability.clone().ok_or("Stability test is unavailable")?;
+    if !stability.retest_ownership_free() {
+        return Ok(rejected(serde_json::json!({"state":"blocked","reason":"recovery_pending"})));
+    }
+    let owner = RecoveryOwner::RecoveredRetest;
+    // The offer id is host-generated and bounded; the run reuses it so the
+    // durable run binding, the lease and the runtime run all name one id.
+    let run_id = offer.offer_id.clone();
+    let lease = stability.leases().issue(&run_id).map_err(|error| error.to_string())?;
+    let admissions = stability_runtime::process_tuning_admissions();
+    let mut flight = match stability.begin_retest_recovery_using(owner.clone(), admissions) {
+        Ok(flight) => Some(flight),
+        Err(error) => { let _ = stability.leases().retire(&run_id); return Err(error); }
+    };
+    let prepared = (|| -> Result<(), String> {
+        let session = tuning_checkpoint::host_session()?;
+        let inspected = store.inspect_retest_document()?;
+        let inspected = if inspected.document.schema_version == tuning_checkpoint::CHECKPOINT_SCHEMA_VERSION {
+            store.migrate_retest_schema(&inspected)?
+        } else { inspected };
+        let generation = inspected.document.ledger.generation;
+        let binding = session.binding(&run_id, generation);
+        let provenance = RetestRecoveryProvenance {
+            recovery_kind: RecoveryKind::Journal,
+            recovery_run_id: inspected.document.journal_run_id.clone(),
+            recovery_outcome: RecoveryOutcome::Restored,
+            // The recovery target is the tuple proved for this adapter; the
+            // pre-tuple read in \`begin_retest\` is the live witness.
+            verified_target_digest: candidate.tuple.digest(),
+            device_key: candidate.identity.device_key.clone(),
+            host_session_id: session.session_id.clone(),
+            host_session_epoch: session.session_epoch,
+            write_generation: generation,
+        };
+        let mut reader = NativeTupleReader {
+            broker, physical_target: target.physical_target(),
+        };
+        store.begin_retest(&inspected, &run_id, offer_id, revision, &binding,
+            &provenance, &mut reader, crate::wall_clock_ms() as u64).map(|_| ())
+    })();
+    if let Err(error) = prepared {
+        let _ = admissions.cancel_drain();
+        drop(flight.take());
+        let _ = stability.leases().retire(&run_id);
+        return Err(error);
+    }
+    let payload = retest_window_payload(&candidate);
+    let io = HostRetestIo {
+        broker: broker.clone(), runtime: stability.clone(), owner,
+        run_id, device_key: candidate.identity.device_key.clone(), lease, target, payload, flight,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut io = io;
+        // The durable checkpoint phase is the report; the worker's own result
+        // is only the final witness and never a bridge claim.
+        let _ = recovery_transaction::run_retest_worker(&mut io);
+    });
+    Ok(serde_json::json!({"outcome":"started","status":
+        tuning_checkpoint::retest_phase_status(RetestPhase::Intent, false)}))
+}
+
 /// Host-only recovered-retest channels. Intercepted in the binary so the
 /// Broker owns the decision; the status computation matches the former
 /// service-layer one byte for byte for the same inputs.
 pub(crate) fn recovered_retest_host(broker: &std::sync::Arc<crate::Broker>,
     channel: &str, args: &Value) -> Result<Value, String> {
-    use arc_power_tauri::backend::{tuning_checkpoint::{self, RetestOfferGates}, wire};
+    use arc_power_tauri::backend::wire;
     let status = || {
         if broker.mock_mode {
             let fixture = std::fs::read(broker.native_store.root().join("recovered-retest-fixture.txt"))
@@ -147,13 +454,7 @@ pub(crate) fn recovered_retest_host(broker: &std::sync::Arc<crate::Broker>,
                 _ => {}
             }
         }
-        let checkpoint = broker.native_store.tuning_checkpoint().read();
-        let mut gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
-            .map(RetestOfferGates::from_checkpoint).unwrap_or_default();
-        // Read from the live runtime: an unknown or absent runtime is not free.
-        gates.flight_free = broker.stability.as_ref()
-            .is_some_and(|stability| stability.retest_ownership_free());
-        tuning_checkpoint::retest_offer_status(checkpoint, gates)
+        retest_status_with_live_gates(broker)
     };
     let decoded = wire::decode(args)?.into_json()?;
     if channel == "recovered-retest-status" {
@@ -172,8 +473,15 @@ pub(crate) fn recovered_retest_host(broker: &std::sync::Arc<crate::Broker>,
     let associated = current["state"] != "available" || request.is_some_and(|object|
         object.get("offerId") == current.get("offerId")
             && object.get("revision") == current.get("revision"));
-    let status = if valid && associated { current } else { serde_json::json!({"state":"stale"}) };
-    wire::encode_json(&serde_json::json!({"outcome":"rejected","status":status}))
+    if !valid || !associated {
+        return wire::encode_json(&serde_json::json!({"outcome":"rejected","status":{"state":"stale"}}));
+    }
+    if broker.mock_mode || current["state"] != "available" {
+        // The mock fixture exercises the union only; it never starts a run.
+        return wire::encode_json(&serde_json::json!({"outcome":"rejected","status":current}));
+    }
+    let object = request.ok_or("stale retest offer")?;
+    wire::encode_json(&start_recovered_retest(broker, object)?)
 }
 
 /// The tuple IO that runs INSIDE the held gates: the write is the ordinary

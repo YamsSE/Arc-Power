@@ -917,6 +917,12 @@ pub struct RetestOffer {
 }
 
 impl RetestOffer {
+    /// The host-generated id for one candidate's offer. Stable for one tuple,
+    /// so a consumed id is recognizable without re-reading the offer.
+    pub fn id_for(candidate: &TuningCheckpoint) -> String {
+        format!("retest-{}", &candidate.tuple.digest()[..16])
+    }
+
     fn validate(&self) -> Result<(), String> {
         validate_identity_text(&self.offer_id, "offer id")?;
         validate_identity_text(&self.revision, "offer revision")?;
@@ -1396,6 +1402,9 @@ impl RetestOfferGates {
         }
     }
 
+    /// True only when every gate is proven; issuing an offer requires it.
+    pub fn all_proven(self) -> bool { self.first_unproven().is_none() }
+
     fn first_unproven(self) -> Option<&'static str> {
         if !self.recovery_settled_verified { return Some("recoverySettledVerified"); }
         if !self.pre_tuple_complete { return Some("preTupleComplete"); }
@@ -1403,6 +1412,84 @@ impl RetestOfferGates {
         if !self.admission_proven { return Some("admissionProven"); }
         if !self.candidate_eligible { return Some("candidateEligible"); }
         None
+    }
+}
+
+/// Native facts one retest candidate must prove at click time. Every field is
+/// a host read or a host-derived comparison; the renderer supplies none of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RetestEligibility {
+    /// The checkpoint device key still resolves to exactly one physical row.
+    pub device_match: bool,
+    /// The live capability fingerprint equals the one the candidate recorded.
+    pub cap_fingerprint_match: bool,
+    /// The live fan mode; only `auto` is a safe retest baseline.
+    pub fan_mode: Option<String>,
+    /// The VRAM value recorded in the LKG tuple.
+    pub recorded_vram: Option<f64>,
+    /// The live VRAM value read for the same identity.
+    pub live_vram: Option<f64>,
+    /// The LKG tuple is structurally valid.
+    pub lkg_valid: bool,
+}
+
+/// Why a retest candidate is not eligible. This is a fixed host vocabulary,
+/// never renderer text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetestBlock {
+    NoProvenCandidate,
+    DeviceUnavailable,
+    CapabilityChanged,
+    FanNotAuto,
+    VramUnreadable,
+    VramChanged,
+}
+
+impl RetestBlock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoProvenCandidate => "no-proven-candidate",
+            Self::DeviceUnavailable => "device-unavailable",
+            Self::CapabilityChanged => "capability-changed",
+            Self::FanNotAuto => "fan-not-auto",
+            Self::VramUnreadable => "vram-unreadable",
+            Self::VramChanged => "vram-changed",
+        }
+    }
+
+    /// The typed bridge status reason for this refusal.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoProvenCandidate => "no_proven_candidate",
+            Self::DeviceUnavailable => "device_unavailable",
+            Self::CapabilityChanged | Self::FanNotAuto
+                | Self::VramUnreadable | Self::VramChanged => "authority_unproven",
+        }
+    }
+}
+
+/// The VRAM comparison retest uses. The recorded tuple and the live state are
+/// the same driver value in the same unit, so they compare with the tiny float
+/// tolerance every other tuple read uses.
+pub const RETEST_VRAM_TOLERANCE: f64 = 1e-6;
+
+/// Decide whether one LKG candidate may be retested on the card that is
+/// present now. Every fact is separate so a refusal names the one that failed;
+/// the order is the order the host proves them.
+pub fn retest_candidate_eligibility(facts: &RetestEligibility) -> Result<(), RetestBlock> {
+    if !facts.lkg_valid { return Err(RetestBlock::NoProvenCandidate); }
+    if !facts.device_match { return Err(RetestBlock::DeviceUnavailable); }
+    if !facts.cap_fingerprint_match { return Err(RetestBlock::CapabilityChanged); }
+    if facts.fan_mode.as_deref() != Some("auto") { return Err(RetestBlock::FanNotAuto); }
+    match (facts.recorded_vram, facts.live_vram) {
+        // No VRAM control on either side: nothing to compare, nothing to write.
+        (None, None) => Ok(()),
+        (Some(recorded), Some(live)) => {
+            if !recorded.is_finite() || !live.is_finite() { return Err(RetestBlock::VramUnreadable); }
+            if (recorded - live).abs() <= RETEST_VRAM_TOLERANCE { Ok(()) } else { Err(RetestBlock::VramChanged) }
+        }
+        // One side missing cannot prove equality.
+        _ => Err(RetestBlock::VramUnreadable),
     }
 }
 
@@ -1692,7 +1779,7 @@ impl TuningCheckpointStore {
             let candidate = document.last_passing.as_ref().ok_or("no retest candidate")?;
             let digest = candidate.tuple.digest();
             let offer = RetestOffer {
-                offer_id: format!("retest-{}", &digest[..16]),
+                offer_id: RetestOffer::id_for(candidate),
                 revision: format!("generation-{}", document.ledger.generation),
                 device_key: candidate.identity.device_key.clone(),
                 candidate_digest: digest,
@@ -2578,6 +2665,59 @@ mod tests {
             json!({"state":"recovery_blocked","reason":"recovery_pending"}));
         assert_eq!(retest_phase_status(RetestPhase::Restoring, true),
             json!({"state":"recovery_blocked","reason":"restore_verified_pending_clear"}));
+    }
+
+    fn eligible_facts() -> RetestEligibility {
+        RetestEligibility {
+            device_match: true, cap_fingerprint_match: true, fan_mode: Some("auto".into()),
+            recorded_vram: Some(125.0), live_vram: Some(125.0), lkg_valid: true,
+        }
+    }
+
+    #[test]
+    fn retest_eligibility_accepts_only_the_fully_proven_candidate() {
+        assert_eq!(retest_candidate_eligibility(&eligible_facts()), Ok(()));
+        // The float tolerance every tuple read uses: a driver read-back equal
+        // to the recorded value is eligible, a real change is not.
+        assert_eq!(retest_candidate_eligibility(&RetestEligibility {
+            live_vram: Some(125.0 + RETEST_VRAM_TOLERANCE / 2.0), ..eligible_facts() }), Ok(()));
+        assert_eq!(retest_candidate_eligibility(&RetestEligibility {
+            live_vram: Some(125.5), ..eligible_facts() }), Err(RetestBlock::VramChanged));
+        // No VRAM control on either side compares nothing and writes nothing.
+        assert_eq!(retest_candidate_eligibility(&RetestEligibility {
+            recorded_vram: None, live_vram: None, ..eligible_facts() }), Ok(()));
+    }
+
+    #[test]
+    fn retest_eligibility_refuses_each_unproven_fact_in_proof_order() {
+        // The first failing fact names itself, and no later fact can mask it.
+        let cases = [
+            (RetestEligibility { lkg_valid: false, device_match: false, ..eligible_facts() },
+                RetestBlock::NoProvenCandidate),
+            (RetestEligibility { device_match: false, cap_fingerprint_match: false, ..eligible_facts() },
+                RetestBlock::DeviceUnavailable),
+            (RetestEligibility { cap_fingerprint_match: false, fan_mode: None, ..eligible_facts() },
+                RetestBlock::CapabilityChanged),
+            (RetestEligibility { fan_mode: Some("fixed".into()), ..eligible_facts() },
+                RetestBlock::FanNotAuto),
+            (RetestEligibility { fan_mode: None, ..eligible_facts() },
+                RetestBlock::FanNotAuto),
+            (RetestEligibility { recorded_vram: Some(125.0), live_vram: None, ..eligible_facts() },
+                RetestBlock::VramUnreadable),
+            (RetestEligibility { recorded_vram: None, live_vram: Some(125.0), ..eligible_facts() },
+                RetestBlock::VramUnreadable),
+            (RetestEligibility { recorded_vram: Some(f64::NAN), live_vram: Some(125.0), ..eligible_facts() },
+                RetestBlock::VramUnreadable),
+        ];
+        for (facts, expected) in cases {
+            assert_eq!(retest_candidate_eligibility(&facts), Err(expected), "{expected:?}");
+        }
+        assert_eq!(RetestBlock::DeviceUnavailable.reason(), "device_unavailable");
+        assert_eq!(RetestBlock::NoProvenCandidate.reason(), "no_proven_candidate");
+        for block in [RetestBlock::CapabilityChanged, RetestBlock::FanNotAuto,
+            RetestBlock::VramUnreadable, RetestBlock::VramChanged] {
+            assert_eq!(block.reason(), "authority_unproven", "{block:?}");
+        }
     }
 
     #[test]

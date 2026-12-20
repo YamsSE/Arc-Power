@@ -1258,15 +1258,22 @@ mod tests {
         let fake = |apply, window, commit, restore| Fake { log: Vec::new(), apply, window, commit, restore };
         let mut success = fake(Ok(()), Ok(true), Ok(()), Ok(()));
         assert_eq!(run_retest_worker(&mut success).unwrap(), RetestWorkerOutcome::Committed);
+        // A committed retest never restores: the marker is the final step.
         assert_eq!(success.log, ["retain", "apply", "start", "await", "commit"]);
-        for (mut fake, expected) in [
-            (fake(Err("setter"), Ok(true), Ok(()), Ok(())), "retest apply failed"),
-            (fake(Ok(()), Ok(false), Ok(()), Ok(())), "did not qualify"),
-            (fake(Ok(()), Err("timeout"), Ok(()), Ok(())), "window failed"),
-            (fake(Ok(()), Ok(true), Err("commit"), Ok(())), "commit failed"),
+        for (mut fake, expected_log, expected) in [
+            (fake(Err("setter"), Ok(true), Ok(()), Ok(())),
+                &["retain", "apply", "restore"][..], "retest apply failed"),
+            (fake(Ok(()), Ok(false), Ok(()), Ok(())),
+                &["retain", "apply", "start", "await", "restore"][..], "did not qualify"),
+            (fake(Ok(()), Err("timeout"), Ok(()), Ok(())),
+                &["retain", "apply", "start", "await", "restore"][..], "window failed"),
+            (fake(Ok(()), Ok(true), Err("commit"), Ok(())),
+                &["retain", "apply", "start", "await", "commit", "restore"][..], "commit failed"),
         ] {
             assert_eq!(run_retest_worker(&mut fake).unwrap(), RetestWorkerOutcome::Restored);
-            assert_eq!(fake.log.last(), Some(&"restore"), "{expected}");
+            // Every failure after retain takes the restore exactly once, after
+            // the step that failed.
+            assert_eq!(fake.log, expected_log, "{expected}");
         }
         let mut uncertain = fake(Ok(()), Ok(true), Err("commit"), Err("mismatch"));
         let error = run_retest_worker(&mut uncertain).unwrap_err();
