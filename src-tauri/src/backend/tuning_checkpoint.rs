@@ -897,6 +897,36 @@ pub struct CheckpointDocument {
 pub struct RetestJournal {
     pub transaction: Option<RetestTransaction>,
     pub consumed_offers: Vec<ConsumedOffer>,
+    /// The host-issued offer bound to one candidate, device, recovery
+    /// evidence and write generation. Consumed atomically by `begin_retest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<RetestOffer>,
+}
+
+/// One durable retest offer. Its id derives from host evidence, never from a
+/// renderer request, and its generation makes an old offer stale after a write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetestOffer {
+    pub offer_id: String,
+    pub revision: String,
+    pub device_key: String,
+    pub candidate_digest: String,
+    pub recovery_digest: String,
+    pub write_generation: u64,
+}
+
+impl RetestOffer {
+    fn validate(&self) -> Result<(), String> {
+        validate_identity_text(&self.offer_id, "offer id")?;
+        validate_identity_text(&self.revision, "offer revision")?;
+        validate_identity_text(&self.device_key, "offer device key")?;
+        if self.candidate_digest.len() != 64
+            || !self.candidate_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("the offer candidate digest is invalid".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1078,18 @@ impl CheckpointDocument {
                     }
                     if transaction.recovery_provenance.write_generation > self.ledger.generation {
                         return Err("recovery provenance is ahead of the checkpoint ledger".into());
+                    }
+                }
+                if let Some(offer) = &journal.offer {
+                    offer.validate()?;
+                    if journal.transaction.is_some() {
+                        return Err("a pending retest offer cannot coexist with a transaction".into());
+                    }
+                    let candidate = self.last_passing.as_ref()
+                        .ok_or("a retest offer needs a candidate checkpoint")?;
+                    if offer.candidate_digest != candidate.tuple.digest()
+                        || offer.device_key != candidate.identity.device_key {
+                        return Err("the retest offer does not match the checkpoint candidate".into());
                     }
                 }
             },
@@ -1269,9 +1311,10 @@ impl TuningCheckpoint {
     }
 }
 
-/// Host eligibility for a retest offer. Fail-closed: an unreadable or
-/// unresolved record blocks, and nothing here can return `available` without
-/// a valid transaction whose recovery and gates were proven elsewhere.
+/// Host eligibility for an explicitly requested UNVERIFIED-LKG retest.
+/// Unlike the recovered-checkpoint contract this does NOT require a
+/// live-window proof: the candidate is historical and the retest runs its own
+/// fresh validation window. Unreadable or unresolved records block first.
 pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String>,
     gates: RetestOfferGates) -> Value {
     let document = match checkpoint {
@@ -1287,36 +1330,43 @@ pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String
         Some(_) => return serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
         None => {}
     }
-    if document.last_passing.is_none() {
+    let Some(candidate) = document.last_passing.as_ref() else {
         return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
-    }
+    };
     if let Some(gate) = gates.first_unproven() {
         return serde_json::json!({"state":"blocked","reason":format!("gate_{gate}_unproven")});
     }
-    // Even with every gate proven this host issues no retest offer yet: the
-    // live-window proof and the offer record are not implemented, so there is
-    // nothing a renderer could legitimately consume.
-    serde_json::json!({"state":"unavailable","reason":"not_supported"})
+    let Some(offer) = document.retest.as_ref().and_then(|journal| journal.offer.as_ref()) else {
+        return serde_json::json!({"state":"blocked","reason":"offer_missing"});
+    };
+    if offer.write_generation != document.ledger.generation
+        || offer.candidate_digest != candidate.tuple.digest()
+        || offer.device_key != candidate.identity.device_key {
+        return serde_json::json!({"state":"stale"});
+    }
+    serde_json::json!({"state":"available","offerId":offer.offer_id,"revision":offer.revision})
 }
 
-/// Safety gates a retest offer must satisfy before it may ever be
-/// `available`. Every field defaults to false; no caller may infer one.
+/// Gates a retest offer must satisfy. `candidate_eligible` covers the host LKG
+/// and device proof (device match, recorded VRAM equals live, fan Auto and
+/// unrecorded, supported capabilities, no conflicting record). Every field
+/// defaults to false.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RetestOfferGates {
-    pub recovery_settled: bool,
+    pub recovery_settled_verified: bool,
     pub pre_tuple_complete: bool,
     pub flight_free: bool,
     pub admission_proven: bool,
-    pub live_window_proven: bool,
+    pub candidate_eligible: bool,
 }
 
 impl RetestOfferGates {
     fn first_unproven(self) -> Option<&'static str> {
-        if !self.recovery_settled { return Some("recovery_settled"); }
-        if !self.pre_tuple_complete { return Some("pre_tuple_complete"); }
-        if !self.flight_free { return Some("flight_free"); }
-        if !self.admission_proven { return Some("admission_proven"); }
-        if !self.live_window_proven { return Some("live_window_proven"); }
+        if !self.recovery_settled_verified { return Some("recoverySettledVerified"); }
+        if !self.pre_tuple_complete { return Some("preTupleComplete"); }
+        if !self.flight_free { return Some("flightFree"); }
+        if !self.admission_proven { return Some("admissionProven"); }
+        if !self.candidate_eligible { return Some("candidateEligible"); }
         None
     }
 }
@@ -1566,7 +1616,7 @@ impl TuningCheckpointStore {
                 return Err("checkpoint is not schema 1".into());
             }
             document.schema_version = RETEST_CHECKPOINT_SCHEMA_VERSION;
-            document.retest = Some(RetestJournal { transaction: None, consumed_offers: Vec::new() });
+            document.retest = Some(RetestJournal { transaction: None, consumed_offers: Vec::new(), offer: None });
             document.validate()?;
             let raw = serde_json::to_value(&document).map_err(|error| error.to_string())?;
             Ok((raw.clone(), InspectedCheckpoint { raw, document }))
@@ -1591,6 +1641,38 @@ impl TuningCheckpointStore {
         })
     }
 
+    /// Persist a host-generated offer bound to the candidate, device,
+    /// recovery evidence and write generation. Re-issuing the same offer is a
+    /// no-op that returns the identical record; a different one is refused
+    /// until it is reconciled or consumed.
+    pub fn issue_retest_offer(&self, inspected: &InspectedCheckpoint, gates: RetestOfferGates)
+        -> Result<InspectedCheckpoint, String> {
+        if let Some(gate) = gates.first_unproven() {
+            return Err(format!("gate_{gate}_unproven"));
+        }
+        self.update_retest(inspected, |document| {
+            if document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()).is_some() {
+                return Err("a retest transaction is pending".into());
+            }
+            let candidate = document.last_passing.as_ref().ok_or("no retest candidate")?;
+            let digest = candidate.tuple.digest();
+            let offer = RetestOffer {
+                offer_id: format!("retest-{}", &digest[..16]),
+                revision: format!("generation-{}", document.ledger.generation),
+                device_key: candidate.identity.device_key.clone(),
+                candidate_digest: digest,
+                recovery_digest: candidate.pre_sweep_digest.clone(),
+                write_generation: document.ledger.generation,
+            };
+            let journal = document.retest.as_mut().ok_or("missing retest journal")?;
+            match &journal.offer {
+                Some(existing) if existing == &offer => Ok(()),
+                Some(_) => Err("a different retest offer already exists; reconcile it".into()),
+                None => { journal.offer = Some(offer); Ok(()) }
+            }
+        })
+    }
+
     /// Persist the one-shot intent, including a fresh complete native read,
     /// before the caller may start retest work. This storage API alone does
     /// not grant admission or establish live-window proof.
@@ -1609,6 +1691,12 @@ impl TuningCheckpointStore {
             if document.takeover.as_ref().is_some_and(|takeover| takeover.blocks_tuning()) {
                 return Err("a takeover blocks retest".into());
             }
+            if let Some(pending) = document.retest.as_ref().and_then(|journal| journal.offer.as_ref()) {
+                if pending.offer_id != offer_id || pending.revision != revision
+                    || pending.write_generation != document.ledger.generation {
+                    return Err("retest offer is stale; refresh status".into());
+                }
+            }
             let candidate = document.last_passing.clone().ok_or("no retest candidate")?;
             let journal = document.retest.as_mut().ok_or("missing retest journal")?;
             let offer = ConsumedOffer { offer_id: offer_id.into(), revision: revision.into() };
@@ -1617,6 +1705,9 @@ impl TuningCheckpointStore {
             }
             if journal.consumed_offers.len() >= 1024 { return Err("retest offer history is full".into()); }
             journal.consumed_offers.push(offer.clone());
+            // The offer is consumed in the same atomic replacement that records
+            // the intent; a duplicate request can never consume it twice.
+            journal.offer = None;
             journal.transaction = Some(RetestTransaction {
                 transaction_id: transaction_id.into(), consumed_offer: offer, candidate,
                 recovery_provenance: recovery_provenance.clone(),
@@ -2397,49 +2488,82 @@ mod tests {
         assert_eq!(kept.document.retest.unwrap().transaction.unwrap().phase, RetestPhase::Restoring);
     }
 
-    #[test]
-    fn no_retest_offer_is_available_without_a_valid_transaction() {
-        let gates = RetestOfferGates::default();
-        assert_eq!(retest_offer_status(Err("unreadable".into()), gates)["state"], json!("blocked"));
-        assert_eq!(retest_offer_status(Ok(None), gates)["state"], json!("unavailable"));
-        let mut document = CheckpointDocument::default();
-        assert_eq!(retest_offer_status(Ok(Some(document.clone())), gates)["state"], json!("unavailable"));
-        document.retest = Some(RetestJournal { consumed_offers: Vec::new(),
-            transaction: Some(RetestTransaction {
-                transaction_id: "txn".into(), consumed_offer: ConsumedOffer { offer_id: "offer".into(), revision: "rev".into() },
-                candidate: TuningCheckpoint {
-                    checkpoint_id: "checkpoint".into(), rung: 1, identity: identity(), binding: binding(1),
-                    tuple: tuple(), pre_sweep_digest: "digest".into(), stability: window(&binding(1), &identity()),
-                    read_before: ReadProvenance::host(&tuple(), &binding(1), 1000),
-                    read_after: ReadProvenance::host(&tuple(), &binding(1), 1000), created_at_ms: 1000,
-                },
-                recovery_provenance: recovery_provenance(RecoveryKind::Journal),
-                run_binding: binding(1), pre_tuple: tuple(),
-                pre_read: ReadProvenance::host(&tuple(), &binding(1), 1000),
-                phase: RetestPhase::Running, committed_success: false,
-                restored_tuple: None, restored_read: None,
-            }) });
-        assert_eq!(retest_offer_status(Ok(Some(document)), gates)["state"], json!("blocked"));
+    fn proven_gates() -> RetestOfferGates {
+        RetestOfferGates { recovery_settled_verified: true, pre_tuple_complete: true,
+            flight_free: true, admission_proven: true, candidate_eligible: true }
+    }
 
-        // Every gate must be proven; even then no offer is issued yet.
+    #[test]
+    fn retest_offer_requires_every_retest_gate_and_never_the_live_window_proof() {
         let (_temp, store, _) = published_store();
         let settled = store.read().unwrap().unwrap();
-        let all_unproven = [
-            ("recovery_settled", RetestOfferGates::default()),
-            ("pre_tuple_complete", RetestOfferGates { recovery_settled: true, ..Default::default() }),
-            ("flight_free", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, ..Default::default() }),
-            ("admission_proven", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, flight_free: true, ..Default::default() }),
-            ("live_window_proven", RetestOfferGates { recovery_settled: true, pre_tuple_complete: true, flight_free: true, admission_proven: true, ..Default::default() }),
-        ];
-        for (next_gate, gates) in all_unproven {
+        let mut gates = RetestOfferGates::default();
+        for name in ["recoverySettledVerified", "preTupleComplete", "flightFree", "admissionProven", "candidateEligible"] {
             assert_eq!(retest_offer_status(Ok(Some(settled.clone())), gates),
-                json!({"state":"blocked","reason":format!("gate_{next_gate}_unproven")}));
+                json!({"state":"blocked","reason":format!("gate_{name}_unproven")}));
+            match name {
+                "recoverySettledVerified" => gates.recovery_settled_verified = true,
+                "preTupleComplete" => gates.pre_tuple_complete = true,
+                "flightFree" => gates.flight_free = true,
+                "admissionProven" => gates.admission_proven = true,
+                _ => gates.candidate_eligible = true,
+            }
         }
-        let proven = RetestOfferGates { recovery_settled: true, pre_tuple_complete: true,
-            flight_free: true, admission_proven: true, live_window_proven: true };
-        assert_eq!(retest_offer_status(Ok(Some(settled)), proven),
-            json!({"state":"unavailable","reason":"not_supported"}),
-            "no host-issued offer exists, so the offer is never available");
+        // The unverified-LKG retest contract has no live-window gate.
+        assert_eq!(gates, proven_gates());
+        assert_eq!(retest_offer_status(Ok(Some(settled)), gates),
+            json!({"state":"blocked","reason":"offer_missing"}));
+    }
+
+    #[test]
+    fn host_offer_is_durable_identical_on_reread_and_stale_after_a_write() {
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        assert!(store.issue_retest_offer(&migrated, RetestOfferGates::default()).is_err());
+        assert!(store.inspect_retest_document().unwrap().document.retest.unwrap().offer.is_none(),
+            "an unproven gate writes no offer");
+        let issued = store.issue_retest_offer(&migrated, proven_gates()).unwrap();
+        let status = retest_offer_status(Ok(Some(store.read().unwrap().unwrap())), proven_gates());
+        assert_eq!(status["state"], json!("available"));
+        assert_eq!(status["offerId"], json!(format!("retest-{}", &tuple().digest()[..16])));
+        let again = store.issue_retest_offer(&issued, proven_gates()).unwrap();
+        assert_eq!(again.raw, issued.raw, "a re-read returns the same offer");
+        let generation = issued.document.ledger.generation;
+        let write = store.begin_write(begin_request(generation)).unwrap();
+        store.complete_write(&write, WriteOutcome::Completed, Some(&tuple()), 300).unwrap();
+        assert_eq!(retest_offer_status(Ok(Some(store.read().unwrap().unwrap())), proven_gates()),
+            json!({"state":"stale"}));
+    }
+
+    #[test]
+    fn dispatch_consumes_the_offer_once_and_rejects_duplicates_and_stale_requests() {
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let issued = store.issue_retest_offer(&migrated, proven_gates()).unwrap();
+        let offer = issued.document.retest.as_ref().unwrap().offer.clone().unwrap();
+        let recovery = recovery_provenance(RecoveryKind::Journal);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&issued, "txn-1", &offer.offer_id, &offer.revision,
+            &binding(offer.write_generation), &recovery, &mut reader, 1000).unwrap();
+        let journal = intent.document.retest.clone().unwrap();
+        assert!(journal.offer.is_none());
+        assert!(journal.consumed_offers.contains(&ConsumedOffer { offer_id: offer.offer_id.clone(), revision: offer.revision.clone() }));
+        // Duplicate: the offer is gone and the pair is already consumed.
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        assert!(store.begin_retest(&intent, "txn-2", &offer.offer_id, &offer.revision,
+            &binding(offer.write_generation), &recovery, &mut reader, 1001).is_err());
+
+        // Stale: a generation change after issuance refuses the old offer.
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let issued = store.issue_retest_offer(&migrated, proven_gates()).unwrap();
+        let offer = issued.document.retest.as_ref().unwrap().offer.clone().unwrap();
+        let generation = issued.document.ledger.generation;
+        let write = store.begin_write(begin_request(generation)).unwrap();
+        store.complete_write(&write, WriteOutcome::Completed, Some(&tuple()), 300).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        assert!(store.begin_retest(&store.inspect_retest_document().unwrap(), "txn-3",
+            &offer.offer_id, &offer.revision, &binding(offer.write_generation), &recovery, &mut reader, 1002).is_err());
     }
 
     #[test]
