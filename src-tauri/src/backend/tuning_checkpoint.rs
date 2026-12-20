@@ -901,6 +901,40 @@ pub struct RetestJournal {
     /// evidence and write generation. Consumed atomically by `begin_retest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<RetestOffer>,
+    /// The authoritative outcome of the last settled attempt. It outlives the
+    /// cleared transaction so a status read can report what actually happened;
+    /// it is never inferred from the window alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<RetestTerminal>,
+}
+
+/// The two terminal retest outcomes. A committed candidate was kept; a
+/// restored one was rolled back to the captured pre-tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetestTerminalOutcome { Committed, Restored }
+
+/// Durable terminal evidence for one settled retest, bound to the candidate
+/// and offer it belongs to so a later sweep cannot inherit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetestTerminal {
+    pub outcome: RetestTerminalOutcome,
+    pub candidate_digest: String,
+    pub offer_id: String,
+    pub at_ms: u64,
+}
+
+impl RetestTerminal {
+    fn validate(&self) -> Result<(), String> {
+        if self.candidate_digest.len() != 64
+            || !self.candidate_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("the retest terminal candidate digest is invalid".into());
+        }
+        validate_identity_text(&self.offer_id, "terminal offer id")?;
+        if self.at_ms == 0 { return Err("the retest terminal timestamp is invalid".into()); }
+        Ok(())
+    }
 }
 
 /// One durable retest offer. Its id derives from host evidence, never from a
@@ -1096,6 +1130,12 @@ impl CheckpointDocument {
                     if offer.candidate_digest != candidate.tuple.digest()
                         || offer.device_key != candidate.identity.device_key {
                         return Err("the retest offer does not match the checkpoint candidate".into());
+                    }
+                }
+                if let Some(terminal) = &journal.terminal {
+                    terminal.validate()?;
+                    if journal.transaction.is_some() {
+                        return Err("a retest terminal cannot coexist with a transaction".into());
                     }
                 }
             },
@@ -1333,6 +1373,16 @@ pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String
     if let Some(transaction) = document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
         return retest_phase_status(transaction.phase, transaction.restored_read.is_some());
     }
+    // A settled attempt keeps its outcome until a new offer supersedes it.
+    if let Some(terminal) = document.retest.as_ref().and_then(|journal| journal.terminal.as_ref()) {
+        if document.last_passing.as_ref().is_some_and(|candidate|
+            candidate.tuple.digest() == terminal.candidate_digest) {
+            return match terminal.outcome {
+                RetestTerminalOutcome::Committed => serde_json::json!({"state":"committed"}),
+                RetestTerminalOutcome::Restored => serde_json::json!({"state":"restored"}),
+            };
+        }
+    }
     let Some(candidate) = document.last_passing.as_ref() else {
         return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
     };
@@ -1387,8 +1437,9 @@ impl RetestOfferGates {
         let candidate = document.last_passing.as_ref();
         let pre_sweep = document.pre_sweep.as_ref();
         Self {
-            recovery_settled_verified: document.takeover.is_none()
-                && document.checkpoint_is_current(),
+            recovery_settled_verified: document.checkpoint_is_current()
+                && matches!(recovery_settlement(document, &BootJournalEvidence::None),
+                    RecoverySettlement::Verified { .. }),
             pre_tuple_complete: candidate.is_some_and(|checkpoint| {
                 checkpoint.tuple.validate().is_ok()
                     && pre_sweep.is_some_and(|record| record.identity == checkpoint.identity
@@ -1565,14 +1616,16 @@ pub fn boot_retest_action(evidence: &BootRetestEvidence) -> BootRetestAction {
     if !evidence.document_readable || evidence.journal == BootJournalEvidence::Unreadable {
         return BootRetestAction::Block(BootRetestBlock::Unreadable);
     }
-    // A pending journal owns the card; its recovery must settle first.
+    // No retest record: the journal (and any takeover) owns its own recovery.
+    let Some(transaction) = evidence.transaction.as_ref() else { return BootRetestAction::Nothing };
+    // A pending journal beside a retest record is a conflict: neither recovery
+    // may write before someone decides which record is authoritative.
     if matches!(evidence.journal, BootJournalEvidence::Pending { .. }) {
         return BootRetestAction::Block(BootRetestBlock::Conflict);
     }
     if evidence.takeover_blocks {
         return BootRetestAction::Block(BootRetestBlock::Conflict);
     }
-    let Some(transaction) = evidence.transaction.as_ref() else { return BootRetestAction::Nothing };
     if !transaction.device_match {
         return BootRetestAction::Block(BootRetestBlock::DeviceMismatch);
     }
@@ -1591,6 +1644,84 @@ pub fn boot_retest_action(evidence: &BootRetestEvidence) -> BootRetestAction {
         RetestPhase::Intent | RetestPhase::Applying | RetestPhase::Running
             | RetestPhase::Restoring => BootRetestAction::RestorePreTuple,
     }
+}
+
+/// Durable evidence that the interruption behind a checkpoint was actually
+/// settled by a host recovery. Only records can prove it; the candidate is
+/// never used to synthesize an outcome or a target digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoverySettlement {
+    /// No recovery record and no baseline to prove one.
+    Absent,
+    /// The journal still owns the card, or a takeover is unresolved.
+    Pending,
+    /// A takeover exists but its restore failed or was never recorded.
+    Failed,
+    /// The records name different runs, devices or authorities.
+    Mismatched,
+    /// A verified host recovery, with the target it actually proved.
+    Verified { kind: RecoveryKind, run_id: Option<String>, device_key: String, target_digest: String },
+}
+
+/// Project the durable recovery evidence. A pending or unreadable journal is
+/// never overruled, and a takeover needs its own verified restore report.
+pub fn recovery_settlement(document: &CheckpointDocument,
+    journal: &BootJournalEvidence) -> RecoverySettlement {
+    if matches!(journal, BootJournalEvidence::Unreadable | BootJournalEvidence::Pending { .. }) {
+        return RecoverySettlement::Pending;
+    }
+    let candidate = document.last_passing.as_ref();
+    if let BootJournalEvidence::Settled { run_id: Some(run_id) } = journal {
+        if document.journal_run_id.as_deref().is_some_and(|associated| associated != run_id) {
+            return RecoverySettlement::Mismatched;
+        }
+    }
+    if let Some(takeover) = &document.takeover {
+        if takeover.blocks_tuning() { return RecoverySettlement::Pending; }
+        let Some(recovery) = takeover.recovery.as_ref() else { return RecoverySettlement::Failed };
+        if !recovery.verified { return RecoverySettlement::Failed; }
+        let Some(candidate) = candidate else { return RecoverySettlement::Mismatched };
+        if document.journal_run_id.as_ref().is_some_and(|run| run != &takeover.run_id) {
+            return RecoverySettlement::Mismatched;
+        }
+        // The target digest is the one the recorded recovery authority proved,
+        // never the candidate supplied by the request.
+        let target_digest = match recovery.authority.as_str() {
+            "checkpoint" => candidate.tuple.digest(),
+            "pre-sweep-baseline" => match document.pre_sweep.as_ref()
+                .filter(|pre| pre.identity == candidate.identity) {
+                Some(pre) => pre.tuple.digest(),
+                None => return RecoverySettlement::Mismatched,
+            },
+            _ => return RecoverySettlement::Mismatched,
+        };
+        return RecoverySettlement::Verified {
+            kind: RecoveryKind::Takeover, run_id: Some(takeover.run_id.clone()),
+            device_key: candidate.identity.device_key.clone(), target_digest,
+        };
+    }
+    let Some(candidate) = candidate else { return RecoverySettlement::Absent };
+    let Some(pre_sweep) = document.pre_sweep.as_ref() else { return RecoverySettlement::Absent };
+    if pre_sweep.identity != candidate.identity { return RecoverySettlement::Mismatched; }
+    RecoverySettlement::Verified {
+        kind: RecoveryKind::Journal, run_id: document.journal_run_id.clone(),
+        device_key: candidate.identity.device_key.clone(), target_digest: pre_sweep.tuple.digest(),
+    }
+}
+
+/// What a failed `begin_retest` replacement actually left behind.
+///
+/// The whole-document replace can succeed and still return an error, so the
+/// record - never the error - decides. The caller must keep ownership until
+/// this is known.
+#[derive(Clone, Debug)]
+pub enum RetestIntentWrite {
+    /// The exact pre-call record is still there: nothing was written.
+    Unchanged,
+    /// The one-shot intent is durable in its Intent phase.
+    Recorded(InspectedCheckpoint),
+    /// The record changed in a way this call cannot reconcile.
+    Uncertain,
 }
 
 /// Everything the host observed for one candidate rung. Constructed natively;
@@ -1838,7 +1969,9 @@ impl TuningCheckpointStore {
                 return Err("checkpoint is not schema 1".into());
             }
             document.schema_version = RETEST_CHECKPOINT_SCHEMA_VERSION;
-            document.retest = Some(RetestJournal { transaction: None, consumed_offers: Vec::new(), offer: None });
+            document.retest = Some(RetestJournal {
+                transaction: None, consumed_offers: Vec::new(), offer: None, terminal: None,
+            });
             document.validate()?;
             let raw = serde_json::to_value(&document).map_err(|error| error.to_string())?;
             Ok((raw.clone(), InspectedCheckpoint { raw, document }))
@@ -1890,7 +2023,9 @@ impl TuningCheckpointStore {
             match &journal.offer {
                 Some(existing) if existing == &offer => Ok(()),
                 Some(_) => Err("a different retest offer already exists; reconcile it".into()),
-                None => { journal.offer = Some(offer); Ok(()) }
+                // A new offer supersedes the previous attempt's terminal
+                // marker, which belonged to an older candidate or generation.
+                None => { journal.terminal = None; journal.offer = Some(offer); Ok(()) }
             }
         })
     }
@@ -1941,6 +2076,24 @@ impl TuningCheckpointStore {
         })
     }
 
+    /// Classify a failed `begin_retest` replacement while ownership is held.
+    pub fn classify_retest_intent_after_error(&self,
+        before: &CheckpointDocument, offer_id: &str, revision: &str) -> RetestIntentWrite {
+        match self.inspect_retest_document() {
+            Err(_) => RetestIntentWrite::Uncertain,
+            Ok(current) => match current.document.retest.as_ref()
+                .and_then(|journal| journal.transaction.as_ref()) {
+                Some(transaction) if transaction.phase == RetestPhase::Intent
+                    && transaction.consumed_offer.offer_id == offer_id
+                    && transaction.consumed_offer.revision == revision =>
+                    RetestIntentWrite::Recorded(current),
+                Some(_) => RetestIntentWrite::Uncertain,
+                None if &current.document == before => RetestIntentWrite::Unchanged,
+                None => RetestIntentWrite::Uncertain,
+            },
+        }
+    }
+
     pub fn transition_retest(&self, inspected: &InspectedCheckpoint, phase: RetestPhase)
         -> Result<InspectedCheckpoint, String> {
         self.update_retest(inspected, |document| {
@@ -1984,6 +2137,34 @@ impl TuningCheckpointStore {
         })
     }
 
+    /// Clear a settled transaction and KEEP its authoritative outcome. The
+    /// marker is written in the same atomic replacement that removes the
+    /// transaction, so a status read can report the real result instead of
+    /// `consumed`. It never changes what the phase already proved.
+    pub fn clear_retest_with_terminal(&self, inspected: &InspectedCheckpoint,
+        outcome: RetestTerminalOutcome, at_ms: u64) -> Result<InspectedCheckpoint, String> {
+        self.update_retest(inspected, |document| {
+            let journal = document.retest.as_mut().ok_or("missing retest journal")?;
+            let transaction = journal.transaction.as_ref().ok_or("no retest transaction")?;
+            let settled = match outcome {
+                RetestTerminalOutcome::Committed => transaction.phase == RetestPhase::CommittedSuccess,
+                RetestTerminalOutcome::Restored => transaction.phase == RetestPhase::Restoring
+                    && transaction.restored_read.is_some(),
+            };
+            if !settled { return Err("retest is not durably settled for that outcome".into()); }
+            let terminal = RetestTerminal {
+                outcome,
+                candidate_digest: transaction.candidate.tuple.digest(),
+                offer_id: transaction.consumed_offer.offer_id.clone(),
+                at_ms,
+            };
+            terminal.validate()?;
+            journal.transaction = None;
+            journal.terminal = Some(terminal);
+            Ok(())
+        })
+    }
+
     /// Persist the success marker and prove it by an exact-record read-back.
     /// An uncertain or failed replacement is an error: the caller must not
     /// report retest success from it.
@@ -2016,7 +2197,7 @@ impl TuningCheckpointStore {
             .and_then(|transaction| transaction.restored_tuple.as_ref())
             .ok_or("the restored retest read was not recorded")?;
         if !restored.matches(&pre) { return Err("the restored tuple is not the pre-retest tuple".into()); }
-        let cleared = self.clear_retest(&verified)?;
+        let cleared = self.clear_retest_with_terminal(&verified, RetestTerminalOutcome::Restored, read_at_ms)?;
         if self.inspect_retest_document()?.raw != cleared.raw {
             return Err("the cleared retest record could not be verified".into());
         }
@@ -2710,6 +2891,123 @@ mod tests {
         assert_eq!(kept.document.retest.unwrap().transaction.unwrap().phase, RetestPhase::Restoring);
     }
 
+    #[test]
+    fn recovery_settlement_projects_only_actual_host_evidence() {
+        use super::super::tuning_takeover::{
+            TakeoverPhase, TakeoverReason, TakeoverRecord, TakeoverRecoveryReport,
+        };
+        let (_temp, store, _) = published_store();
+        let document = store.read().unwrap().unwrap();
+        let baseline_digest = document.pre_sweep.as_ref().unwrap().tuple.digest();
+        assert_eq!(recovery_settlement(&document, &BootJournalEvidence::None),
+            RecoverySettlement::Verified { kind: RecoveryKind::Journal,
+                run_id: Some("run-abc".into()), device_key: identity().device_key,
+                target_digest: baseline_digest });
+        // Pending and unreadable journals are never overruled.
+        for journal in [BootJournalEvidence::Pending { run_id: None }, BootJournalEvidence::Unreadable] {
+            assert_eq!(recovery_settlement(&document, &journal), RecoverySettlement::Pending);
+        }
+        // An old journal for another run is a mismatch, not evidence.
+        assert_eq!(recovery_settlement(&document,
+            &BootJournalEvidence::Settled { run_id: Some("other-run".into()) }),
+            RecoverySettlement::Mismatched);
+        // Absent: no candidate/baseline pair to bind.
+        let mut absent = document.clone();
+        absent.pre_sweep = None;
+        absent.last_passing = None;
+        assert_eq!(recovery_settlement(&absent, &BootJournalEvidence::None), RecoverySettlement::Absent);
+        // A takeover needs its own verified restore report.
+        let takeover = |verified: bool| {
+            let mut record = TakeoverRecord::new("takeover-1", "run-abc", 1,
+                TakeoverReason::LivenessTimeout, 5).unwrap();
+            record.phase = TakeoverPhase::Restored;
+            record.recovery = Some(TakeoverRecoveryReport {
+                authority: "checkpoint".into(), target_axes: [Axis::Power].into(),
+                verified, mismatched_axes: Vec::new(), error: None, settled_at_ms: 6,
+            });
+            record
+        };
+        let mut failed = document.clone();
+        failed.takeover = Some(takeover(false));
+        assert_eq!(recovery_settlement(&failed, &BootJournalEvidence::None), RecoverySettlement::Failed);
+        let mut restored = document.clone();
+        restored.takeover = Some(takeover(true));
+        assert_eq!(recovery_settlement(&restored, &BootJournalEvidence::None),
+            RecoverySettlement::Verified { kind: RecoveryKind::Takeover,
+                run_id: Some("run-abc".into()), device_key: identity().device_key,
+                target_digest: document.last_passing.as_ref().unwrap().tuple.digest() });
+    }
+
+    fn issued_offer(store: &TuningCheckpointStore) -> (InspectedCheckpoint, RetestOffer) {
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let issued = store.issue_retest_offer(&migrated, proven_gates()).unwrap();
+        let offer = issued.document.retest.as_ref().unwrap().offer.clone().unwrap();
+        (issued, offer)
+    }
+
+    #[test]
+    fn a_failed_intent_replace_is_classified_from_the_record_not_the_error() {
+        use super::super::sidecar_file::{fail_next_checkpoint_replace, ReplaceFault};
+        // The replace landed but the call reports an error: the record decides.
+        let (_temp, store, _) = published_store();
+        let (issued, offer) = issued_offer(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        fail_next_checkpoint_replace(ReplaceFault::After);
+        assert!(store.begin_retest(&issued, "txn", &offer.offer_id, &offer.revision, &binding(1),
+            &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).is_err());
+        assert!(matches!(store.classify_retest_intent_after_error(&issued.document,
+            &offer.offer_id, &offer.revision), RetestIntentWrite::Recorded(_)));
+        // A pre-replace failure leaves the exact record.
+        let (_temp, store, _) = published_store();
+        let (issued, offer) = issued_offer(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        fail_next_checkpoint_replace(ReplaceFault::Before);
+        assert!(store.begin_retest(&issued, "txn", &offer.offer_id, &offer.revision, &binding(1),
+            &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).is_err());
+        assert!(matches!(store.classify_retest_intent_after_error(&issued.document,
+            &offer.offer_id, &offer.revision), RetestIntentWrite::Unchanged));
+        // A record that moved past the intent cannot be reconciled here.
+        let (_temp, store, _) = published_store();
+        let (issued, offer) = issued_offer(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&issued, "txn", &offer.offer_id, &offer.revision,
+            &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+        assert!(matches!(store.classify_retest_intent_after_error(&issued.document,
+            &offer.offer_id, &offer.revision), RetestIntentWrite::Uncertain));
+    }
+
+    #[test]
+    fn a_settled_retest_keeps_its_terminal_outcome_for_status_reads() {
+        let (_temp, store, _) = published_store();
+        let (issued, offer) = issued_offer(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&issued, "txn", &offer.offer_id, &offer.revision,
+            &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let applying = store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+        let running = store.transition_retest(&applying, RetestPhase::Running).unwrap();
+        let success = store.transition_retest(&running, RetestPhase::CommittedSuccess).unwrap();
+        let cleared = store.clear_retest_with_terminal(&success, RetestTerminalOutcome::Committed, 2000)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(cleared.document.retest.as_ref().unwrap().terminal.as_ref().unwrap().outcome,
+            RetestTerminalOutcome::Committed);
+        assert_eq!(retest_offer_status(Ok(Some(cleared.document.clone())), proven_gates()),
+            json!({"state":"committed"}));
+        // A verified restore publishes the other terminal outcome.
+        let (_temp, store, _) = published_store();
+        let (issued, offer) = issued_offer(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&issued, "txn", &offer.offer_id, &offer.revision,
+            &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let restoring = store.transition_retest(&intent, RetestPhase::Restoring).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let settled = store.settle_retest_restore(&restoring, &mut reader, 2000).unwrap();
+        assert_eq!(settled.document.retest.as_ref().unwrap().terminal.as_ref().unwrap().outcome,
+            RetestTerminalOutcome::Restored);
+        assert_eq!(retest_offer_status(Ok(Some(settled.document)), proven_gates()),
+            json!({"state":"restored"}));
+    }
+
     fn proven_gates() -> RetestOfferGates {
         RetestOfferGates { recovery_settled_verified: true, pre_tuple_complete: true,
             flight_free: true, admission_proven: true, candidate_eligible: true }
@@ -2757,6 +3055,11 @@ mod tests {
         ] {
             assert_eq!(boot_retest_action(&evidence), BootRetestAction::Block(BootRetestBlock::Unreadable));
         }
+        // A pending journal with NO retest record is the journal's own
+        // recovery, not a retest conflict.
+        assert_eq!(boot_retest_action(&BootRetestEvidence { transaction: None,
+            journal: BootJournalEvidence::Pending { run_id: None },
+            ..boot_evidence(RetestPhase::Running) }), BootRetestAction::Nothing);
         // A pending journal, an unresolved takeover, or an old settled journal
         // for another run is a conflict, never a precedence guess.
         for evidence in [

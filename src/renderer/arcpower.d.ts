@@ -131,6 +131,7 @@ export type RecoveredRetestStatus =
   // Durable phases reported after a start: a reload maps them to the same
   // honest state and never claims success before the committed marker.
   | { state: 'committed' }
+  | { state: 'restored' }
   | { state: 'in_progress'; phase?: 'intent' | 'applying' | 'running' }
   | { state: 'recovery_blocked'; reason?: 'recovery_pending' | 'restore_verified_pending_clear' };
 export interface StartRecoveredRetestRequest { offerId: string; revision: string }

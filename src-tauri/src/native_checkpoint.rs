@@ -98,6 +98,16 @@ impl arc_power_tauri::backend::tuning_checkpoint::TupleReader for NativeTupleRea
     }
 }
 
+/// A reader that yields one already-read tuple. It keeps the durable
+/// pre-tuple and the retest provenance outcome tied to the same hardware read.
+struct OnceTupleReader(Option<RawTuple>);
+
+impl arc_power_tauri::backend::tuning_checkpoint::TupleReader for OnceTupleReader {
+    fn read_complete_tuple(&mut self) -> Result<RawTuple, String> {
+        self.0.take().ok_or_else(|| "the pre-retest tuple was already read".into())
+    }
+}
+
 /// Run one takeover body under the documented recovery lock order WITHOUT
 /// the apply worker: while a takeover owns the run the worker refuses writes,
 /// so the restore must run inline under the gates the takeover holds.
@@ -157,16 +167,22 @@ fn retest_eligibility_for(broker: &std::sync::Arc<crate::Broker>,
 /// host-owned one-shot offer. A consumed offer stays consumed, so the same
 /// proven tuple is never retested twice by re-issuing an identical offer.
 fn retest_status_with_live_gates(broker: &std::sync::Arc<crate::Broker>) -> Value {
-    use arc_power_tauri::backend::tuning_checkpoint::{
-        self, RetestOffer, RetestOfferGates, CHECKPOINT_SCHEMA_VERSION,
-    };
+    use arc_power_tauri::backend::tuning_checkpoint::{self, RecoverySettlement, RetestOfferGates};
     let store = broker.native_store.tuning_checkpoint();
-    let mut checkpoint = store.read();
+    let checkpoint = store.read();
     let document = checkpoint.as_ref().ok().and_then(Option::as_ref);
     let mut gates = document.map(RetestOfferGates::from_checkpoint).unwrap_or_default();
     // Read from the live runtime: an unknown or absent runtime is not free.
     gates.flight_free = broker.stability.as_ref()
         .is_some_and(|stability| stability.retest_ownership_free());
+    // Recovery evidence comes from the actual journal/takeover records, never
+    // from the candidate itself.
+    let settlement = match document {
+        Some(document) => tuning_checkpoint::recovery_settlement(document,
+            &boot_journal_evidence(broker.native_store.auto_oc_journal())),
+        None => tuning_checkpoint::RecoverySettlement::Absent,
+    };
+    gates.recovery_settled_verified = matches!(settlement, RecoverySettlement::Verified { .. });
     if let Some(candidate) = document.and_then(|document| document.last_passing.as_ref()) {
         let no_transaction = document.is_some_and(|document|
             document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()).is_none());
@@ -176,15 +192,35 @@ fn retest_status_with_live_gates(broker: &std::sync::Arc<crate::Broker>) -> Valu
                 .unwrap_or(false);
         }
     }
-    // The offer is host-owned: the renderer never supplies it. Issue it once
-    // every gate is proven, and report a consumed id instead of re-offering it.
+    retest_status_from_store(&store, gates)
+}
+
+/// Durable status and offer issuance for one checkpoint store. Separate from
+/// the live reads so a schema-1 document can be exercised on its own.
+fn retest_status_from_store(store: &arc_power_tauri::backend::tuning_checkpoint::TuningCheckpointStore,
+    gates: arc_power_tauri::backend::tuning_checkpoint::RetestOfferGates) -> Value {
+    use arc_power_tauri::backend::tuning_checkpoint::{
+        self, RetestOffer, CHECKPOINT_SCHEMA_VERSION,
+    };
+    let mut checkpoint = store.read();
+    let document = checkpoint.as_ref().ok().and_then(Option::as_ref);
+    // The offer is host-owned: the renderer never supplies it. A schema-1
+    // document has no retest journal yet, so it is pending too - it must enter
+    // migration and issuance, not report a missing offer forever.
     let pending = document.and_then(|document| {
         let candidate = document.last_passing.as_ref()?;
-        let journal = document.retest.as_ref().filter(|journal|
-            journal.transaction.is_none() && journal.offer.is_none())?;
+        if document.retest.as_ref().is_some_and(|journal|
+            journal.transaction.is_some() || journal.offer.is_some()) {
+            return None;
+        }
         let offer_id = RetestOffer::id_for(candidate);
-        Some(journal.consumed_offers.iter().any(|offer| offer.offer_id == offer_id))
+        Some(document.retest.as_ref().is_some_and(|journal|
+            journal.consumed_offers.iter().any(|offer| offer.offer_id == offer_id)))
     });
+    // A settled attempt's terminal outcome outranks "consumed": the offer id is
+    // consumed by definition, but the user must still see what happened.
+    let status = tuning_checkpoint::retest_offer_status(checkpoint.clone(), gates);
+    if matches!(status["state"].as_str(), Some("committed" | "restored")) { return status; }
     if pending == Some(true) { return serde_json::json!({"state":"consumed"}); }
     if pending.is_some() && gates.all_proven() {
         if let Ok(inspected) = store.inspect_retest_document() {
@@ -577,7 +613,7 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
         recovery_transaction,
         stability_runtime::{self, RecoveryOwner},
         tuning_checkpoint::{
-            self, RecoveryKind, RecoveryOutcome, RetestPhase, RetestRecoveryProvenance,
+            self, RecoveryKind, RecoveryOutcome, RetestPhase, RetestRecoveryProvenance, TupleReader,
         },
     };
     let rejected = |status: Value| serde_json::json!({"outcome":"rejected","status":status});
@@ -592,8 +628,19 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
         || document.retest.as_ref().is_some_and(|journal| journal.transaction.is_some()) {
         return Ok(rejected(serde_json::json!({"state":"stale"})));
     }
-    if document.takeover.is_some() {
-        return Ok(rejected(serde_json::json!({"state":"blocked","reason":"recovery_pending"})));
+    // Recovery evidence is read from the actual journal/takeover records.
+    let settlement = tuning_checkpoint::recovery_settlement(&document,
+        &boot_journal_evidence(broker.native_store.auto_oc_journal()));
+    let (recovery_kind, recovery_run_id, recovery_device_key, recovery_target_digest) =
+        match settlement {
+            tuning_checkpoint::RecoverySettlement::Verified { kind, run_id, device_key, target_digest } =>
+                (kind, run_id, device_key, target_digest),
+            other => return Ok(rejected(serde_json::json!({"state":"blocked","reason":
+                match other { tuning_checkpoint::RecoverySettlement::Pending => "recovery_pending",
+                    _ => "authority_unproven" }}))),
+        };
+    if recovery_device_key != candidate.identity.device_key {
+        return Ok(rejected(serde_json::json!({"state":"blocked","reason":"device_unavailable"})));
     }
     let target = RecoveryTarget::resolve(&candidate.identity.device_key)
         .map_err(|error| format!("recovered-retest-start: {error}"))?;
@@ -616,7 +663,8 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
         Ok(flight) => Some(flight),
         Err(error) => { let _ = stability.leases().retire(&run_id); return Err(error); }
     };
-    let prepared = (|| -> Result<(), String> {
+    enum Prepared { Recorded, Unchanged(String), Uncertain(String) }
+    let prepared = (|| -> Result<Prepared, String> {
         let session = tuning_checkpoint::host_session()?;
         let inspected = store.inspect_retest_document()?;
         let inspected = if inspected.document.schema_version == tuning_checkpoint::CHECKPOINT_SCHEMA_VERSION {
@@ -624,29 +672,54 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
         } else { inspected };
         let generation = inspected.document.ledger.generation;
         let binding = session.binding(&run_id, generation);
+        let mut reader = NativeTupleReader {
+            broker, physical_target: target.physical_target(),
+        };
+        // ONE live read serves both the durable pre-tuple and the outcome.
+        let pre = reader.read_complete_tuple()?;
+        pre.validate()?;
+        let recovery_outcome = match recovery_kind {
+            RecoveryKind::Takeover => RecoveryOutcome::Restored,
+            RecoveryKind::Journal if pre.digest() == recovery_target_digest => RecoveryOutcome::AlreadyStock,
+            RecoveryKind::Journal => RecoveryOutcome::Restored,
+        };
         let provenance = RetestRecoveryProvenance {
-            recovery_kind: RecoveryKind::Journal,
-            recovery_run_id: inspected.document.journal_run_id.clone(),
-            recovery_outcome: RecoveryOutcome::Restored,
-            // The recovery target is the tuple proved for this adapter; the
-            // pre-tuple read in `begin_retest` is the live witness.
-            verified_target_digest: candidate.tuple.digest(),
+            recovery_kind,
+            recovery_run_id,
+            recovery_outcome,
+            verified_target_digest: recovery_target_digest,
             device_key: candidate.identity.device_key.clone(),
             host_session_id: session.session_id.clone(),
             host_session_epoch: session.session_epoch,
             write_generation: generation,
         };
-        let mut reader = NativeTupleReader {
-            broker, physical_target: target.physical_target(),
-        };
-        store.begin_retest(&inspected, &run_id, offer_id, revision, &binding,
-            &provenance, &mut reader, crate::wall_clock_ms() as u64).map(|_| ())
+        let mut once = OnceTupleReader(Some(pre));
+        match store.begin_retest(&inspected, &run_id, offer_id, revision, &binding,
+            &provenance, &mut once, crate::wall_clock_ms() as u64) {
+            Ok(_) => Ok(Prepared::Recorded),
+            Err(error) => Ok(match store.classify_retest_intent_after_error(
+                &inspected.document, offer_id, revision) {
+                tuning_checkpoint::RetestIntentWrite::Recorded(_) => Prepared::Recorded,
+                tuning_checkpoint::RetestIntentWrite::Unchanged => Prepared::Unchanged(error),
+                tuning_checkpoint::RetestIntentWrite::Uncertain => Prepared::Uncertain(error),
+            }),
+        }
     })();
-    if let Err(error) = prepared {
-        let _ = admissions.cancel_drain();
-        drop(flight.take());
-        let _ = stability.leases().retire(&run_id);
-        return Err(error);
+    match prepared {
+        Ok(Prepared::Recorded) => {}
+        Ok(Prepared::Unchanged(error)) => {
+            // The exact record is untouched: releasing ownership is safe.
+            let _ = admissions.cancel_drain();
+            drop(flight.take());
+            let _ = stability.leases().retire(&run_id);
+            return Err(error);
+        }
+        Ok(Prepared::Uncertain(error)) | Err(error) => {
+            // The replacement may have landed. Keep the flight and the drained
+            // admission until the record is reconciled.
+            if let Some(flight) = flight.take() { std::mem::forget(flight); }
+            return Err(format!("retest intent outcome is unresolved; tuning stays blocked: {error}"));
+        }
     }
     let payload = retest_window_payload(&candidate);
     let io = HostRetestIo {
@@ -861,8 +934,11 @@ pub(crate) fn settle_reserved_retest_candidate(
             match store.commit_retest_success(&inspected) {
                 Ok(committed) => {
                     // The marker is already valid; a cleanup failure must not
-                    // turn a committed retest into a restore.
-                    let _ = store.clear_retest(&committed);
+                    // turn a committed retest into a restore. The terminal
+                    // marker outlives the transaction so status can report it.
+                    let _ = store.clear_retest_with_terminal(&committed,
+                        arc_power_tauri::backend::tuning_checkpoint::RetestTerminalOutcome::Committed,
+                        crate::wall_clock_ms() as u64);
                     Ok("committed".into())
                 }
                 Err(commit_error) => {
@@ -870,7 +946,9 @@ pub(crate) fn settle_reserved_retest_candidate(
                     let marker = observed.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
                         .is_some_and(|transaction| transaction.committed_success);
                     if marker {
-                        let _ = store.clear_retest(&observed);
+                        let _ = store.clear_retest_with_terminal(&observed,
+                            arc_power_tauri::backend::tuning_checkpoint::RetestTerminalOutcome::Committed,
+                            crate::wall_clock_ms() as u64);
                         Ok("reconciled".into())
                     } else { Err(commit_error) }
                 }
@@ -2095,6 +2173,61 @@ mod tests {
         failing.restore = Ok(());
         assert_eq!(run_boot_retest_reconciliation(&mut failing).unwrap(), BootRetestOutcome::Restored);
         assert_eq!(failing.log, ["restore", "restore", "settle"]);
+    }
+
+    #[test]
+    fn a_schema_one_checkpoint_enters_migration_and_offer_from_status() {
+        use arc_power_tauri::backend::tuning_checkpoint::{
+            self, Axis, HostWindowFacts, RawTuple, RetestOfferGates, StabilityWindow,
+            StabilityWindowRunner, TupleReader,
+        };
+        use std::collections::BTreeSet;
+        struct Reader;
+        impl TupleReader for Reader {
+            fn read_complete_tuple(&mut self) -> Result<RawTuple, String> { Ok(tuple()) }
+        }
+        struct Windows;
+        impl StabilityWindowRunner for Windows {
+            fn run_qualifying_window(&mut self, identity: &CheckpointIdentity,
+                binding: &CheckpointBinding, axes: &BTreeSet<Axis>) -> Result<StabilityWindow, String> {
+                tuning_checkpoint::qualify_host_window(HostWindowFacts {
+                    window_id: "fake-window".into(), identity: identity.clone(), binding: binding.clone(),
+                    observed_axes: axes.clone(), required_axes: axes.clone(), artifact_checks: 12,
+                    required_artifact_checks: 1, whea_available: true, other_coverage_complete: true,
+                    duration_ms: 30_000, required_duration_ms: 30_000, started_at_ms: 100, finished_at_ms: 30_100,
+                }, &serde_json::json!({"sampleCount": 10, "workloadEvidence": true,
+                    "artifactChecks": 12, "wheaAvailable": true})).map_err(|error| error.to_string())
+            }
+        }
+        let (_temp, store) = prepared_store();
+        let candidate = tuning_checkpoint::run_candidate(&store, &mut Reader, &mut Windows,
+            &identity(), &binding(), 1, "checkpoint-1", 31_000).unwrap();
+        store.publish(&candidate).unwrap();
+        assert_eq!(store.read().unwrap().unwrap().schema_version, 1, "starts from schema 1");
+        let gates = RetestOfferGates { recovery_settled_verified: true, pre_tuple_complete: true,
+            flight_free: true, admission_proven: true, candidate_eligible: true };
+        // The production status path, not a direct migration call, must
+        // migrate the exact document and issue the offer.
+        let status = retest_status_from_store(&store, gates);
+        assert_eq!(status["state"], serde_json::json!("available"), "{status}");
+        let document = store.read().unwrap().unwrap();
+        assert_eq!(document.schema_version, 2);
+        assert!(document.retest.unwrap().offer.is_some());
+        // Both terminal outcomes stay visible on the same production path
+        // instead of collapsing to "consumed".
+        let offer_id = status["offerId"].clone();
+        for (outcome, expected) in [("committed", "committed"), ("restored", "restored")] {
+            let mut raw = serde_json::to_value(store.read().unwrap().unwrap()).unwrap();
+            raw["retest"]["terminal"] = serde_json::json!({
+                "outcome": outcome,
+                "candidateDigest": candidate.tuple.digest(),
+                "offerId": offer_id,
+                "atMs": 1234,
+            });
+            std::fs::write(store.path(), serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(retest_status_from_store(&store, gates),
+                serde_json::json!({"state": expected}));
+        }
     }
 
     #[test]

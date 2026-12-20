@@ -51,6 +51,7 @@ export function recoveredRetestMessage(status: RecoveredRetestStatus): string {
     case 'consumed': return 'The recovered settings retest is no longer available.';
     case 'stale': return 'Recovered settings information is out of date.';
     case 'committed': return 'The recovered settings test passed; the candidate was kept.';
+    case 'restored': return 'The recovered settings test did not keep the candidate; the previous settings were restored and verified.';
     case 'in_progress': return 'The recovered settings test is running.';
     case 'recovery_blocked':
       return status.reason === 'restore_verified_pending_clear'

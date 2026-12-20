@@ -1883,41 +1883,51 @@ impl Broker {
                     boot_broker.native_store.auto_oc_journal());
                 let recovery_kind = boot_recovery_kind(&inspected);
                 let recovery_target = boot_recovery_target(&inspected);
-                let recovery = recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session);
-                eprintln!("[auto-oc] journal recovery at boot: {recovery}");
-                // The recovery worker owns the session: a timeout keeps the gate
-                // until it actually finishes, and the still-pending journal keeps
-                // the boot apply blocked below. Only a durable decision (journal
-                // cleared, or kept and logged for the next start) gets here.
-                let journal_pending = boot_broker.native_store.auto_oc_journal().pending();
-                if journal_pending {
-                    eprintln!("[auto-oc] pending sweep journal; skipping the boot profile apply");
-                    set_boot_apply_failure(
-                        arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
-                        "An Auto-OC sweep journal is pending; the saved profile was not applied.",
-                    );
-                } else {
-                    // A durable retest record is reconciled BEFORE any profile
-                    // apply: an uncommitted one is restored and settled, a
-                    // committed one is only cleared, and a conflict blocks.
-                    match native_checkpoint::reconcile_boot_retest(&boot_broker, false) {
-                        Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
-                            eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
-                            set_boot_apply_failure(
-                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
-                                "Recovered-settings retest recovery is required; the saved profile was not applied.",
-                            );
-                        }
-                        Err(error) => {
-                            eprintln!("[retest] boot reconciliation failed: {error}");
-                            set_boot_apply_failure(
-                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
-                                "Recovered-settings retest recovery could not be verified; the saved profile was not applied.",
-                            );
-                        }
-                        Ok(_) => { host_boot_apply(&boot_broker, &boot_app); }
+                // Decide on the COMBINED journal + retest + takeover evidence
+                // under the boot admission BEFORE either recovery writes or
+                // clears anything. A retest record that conflicts with a
+                // pending journal is preserved and nothing is touched.
+                let recovery = match native_checkpoint::reconcile_boot_retest(&boot_broker, true) {
+                    Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
+                        eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
+                        set_boot_apply_failure(
+                            arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                            "Recovered-settings retest recovery is required; no recovery or profile apply ran.",
+                        );
+                        // Keep the boot gate: tuning stays blocked until the
+                        // conflicting records are reconciled.
+                        std::mem::forget(boot_session);
+                        "blocked: retest recovery required".to_owned()
                     }
-                }
+                    Err(error) => {
+                        eprintln!("[retest] boot reconciliation failed: {error}");
+                        set_boot_apply_failure(
+                            arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                            "Recovered-settings retest recovery could not be verified; no recovery or profile apply ran.",
+                        );
+                        std::mem::forget(boot_session);
+                        "blocked: retest recovery unverified".to_owned()
+                    }
+                    Ok(_) => {
+                        // The recovery worker owns the session: a timeout keeps
+                        // the gate until it finishes, and a still-pending journal
+                        // keeps the boot apply blocked below. Only a durable
+                        // decision gets here.
+                        let recovery = recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session);
+                        eprintln!("[auto-oc] journal recovery at boot: {recovery}");
+                        let journal_pending = boot_broker.native_store.auto_oc_journal().pending();
+                        if journal_pending {
+                            eprintln!("[auto-oc] pending sweep journal; skipping the boot profile apply");
+                            set_boot_apply_failure(
+                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                                "An Auto-OC sweep journal is pending; the saved profile was not applied.",
+                            );
+                        } else {
+                            host_boot_apply(&boot_broker, &boot_app);
+                        }
+                        recovery
+                    }
+                };
                 // Attach the recovery evidence to whatever terminal report the
                 // boot path published. With no pending record this is `none`:
                 // nothing was written and the saved tuning was left as-is.
@@ -9187,13 +9197,18 @@ mod tests {
     fn boot_reconciles_the_retest_record_in_both_branches_before_any_profile_apply() {
         const MAIN: &str = include_str!("main.rs");
         let source = production_source(MAIN);
-        let start = source.find("let journal_pending = boot_broker.native_store.auto_oc_journal().pending();")
-            .expect("boot pending check");
-        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, false)")
+        let start = source.find("let authority = journal_authority(&boot_session);")
+            .expect("boot worker");
+        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, true)")
             .map(|offset| start + offset).expect("owner reconcile");
         let apply = source[start..].find("host_boot_apply(&boot_broker, &boot_app)")
             .map(|offset| start + offset).expect("profile apply");
         assert!(retest < apply, "the retest record is reconciled before the saved profile");
+        let journal_recovery = source[start..]
+            .find("recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session)")
+            .map(|offset| start + offset).expect("journal recovery");
+        assert!(retest < journal_recovery,
+            "the combined evidence is decided before journal recovery writes or clears");
         // The non-owner branch must reconcile under its held boot gate and keep
         // that gate when the record is blocked or its restore is unverified.
         let branch_start = source.find("// This branch runs no native boot profile apply")
