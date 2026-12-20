@@ -45,6 +45,39 @@ pub const LOCK_ORDER: &str =
 /// gates and write fence until the decision is durable.
 pub const RECOVERY_TRANSACTION_DEADLINE_MS: u64 = 20_000;
 
+/// Build a retest-only patch. VRAM is observed but never written: if the
+/// candidate needs a different VRAM value the retest cannot be performed.
+/// Both tuples must cover exactly the same supported axes.
+pub fn retest_candidate_patch(
+    before: &super::tuning_checkpoint::RawTuple,
+    candidate: &super::tuning_checkpoint::RawTuple,
+) -> Result<Value, String> {
+    use super::tuning_checkpoint::Axis;
+    before.validate()?;
+    candidate.validate()?;
+    if before.retained_axes != candidate.retained_axes {
+        return Err("retest tuple axes changed".into());
+    }
+    if candidate.retained_axes.contains(&Axis::Vram) {
+        let axes = [Axis::Vram].into_iter().collect();
+        if !super::tuning_checkpoint::RawTuple::partial(&axes, before)
+            .matches(&super::tuning_checkpoint::RawTuple::partial(&axes, candidate)) {
+            return Err("retest would require a VRAM write".into());
+        }
+    }
+    let mut patch = Map::new();
+    for (axis, key) in [(Axis::Power, "powerLimitW"), (Axis::Core, "gpuFreqOffsetMhz"),
+        (Axis::Voltage, "gpuVoltOffsetV")] {
+        if candidate.retained_axes.contains(&axis) {
+            patch.insert(key.into(), json!(candidate.scalar(axis)));
+        }
+    }
+    if let Some(curve) = &candidate.vf_curve {
+        patch.insert("vfCurve".into(), serde_json::to_value(curve).map_err(|error| error.to_string())?);
+    }
+    Ok(Value::Object(patch))
+}
+
 /// Which recovery the renderer asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryKind {
@@ -1067,6 +1100,28 @@ mod tests {
     use super::super::tuning_recovery::{
         ControlRead, FanSupport, RecoveryEvidence, RecoveryWitness, VfDefault,
     };
+
+    #[test]
+    fn retest_candidate_patch_never_writes_vram_and_refuses_a_mismatch() {
+        use super::super::tuning_checkpoint::{Axis, RawTuple};
+        let before = RawTuple {
+            power_limit_raw: Some(100.0), core_offset_mhz: Some(20.0),
+            vram_freq_raw: Some(125.0),
+            retained_axes: [Axis::Power, Axis::Core, Axis::Vram].into(),
+            ..RawTuple::default()
+        };
+        let mut candidate = before.clone();
+        candidate.core_offset_mhz = Some(50.0);
+        let patch = retest_candidate_patch(&before, &candidate).unwrap();
+        assert_eq!(patch, json!({"powerLimitW":100.0, "gpuFreqOffsetMhz":50.0}));
+        assert!(patch.get("vramFreqOffsetGts").is_none());
+        candidate.vram_freq_raw = Some(250.0);
+        assert!(retest_candidate_patch(&before, &candidate).is_err());
+        candidate = before.clone();
+        candidate.retained_axes.remove(&Axis::Vram);
+        candidate.vram_freq_raw = None;
+        assert!(retest_candidate_patch(&before, &candidate).is_err());
+    }
 
     fn gpu_row(id: u64, bus: u32, luid: &str) -> Value {
         let key = format!("pci:0x00008086:0x0000e20b@{bus}:0.0");
