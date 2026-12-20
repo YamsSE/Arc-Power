@@ -15,6 +15,15 @@
 //! - the record is a versioned sidecar written with the existing atomic
 //!   temp-file + replace discipline, and an unreadable document is never
 //!   overwritten.
+//! - checkpoint instances in one process share the sidecar transaction lock;
+//!   a final whole-document re-read detects external replacement before the
+//!   comparison. External replacement after that comparison and before the
+//!   OS replacement cannot be excluded: no cross-process lock is assumed.
+//! - retest persistence is not admission. Phase 2 must inspect and reconcile
+//!   unresolved retests in both boot branches and fail closed on conflicting
+//!   recovery records; Phase 2/3 must bind offers and revisions to verified
+//!   host recovery provenance and the candidate, then revalidate under retained
+//!   ownership at click. Until integrated, production retest stays disabled.
 //!
 //! IDs (run, session, window, checkpoint) are CORRELATION values, never
 //! authentication secrets: nothing here logs or persists session material.
@@ -40,9 +49,11 @@ use std::{
     sync::Mutex,
 };
 
-/// Sidecar schema of the checkpoint document. A different version is refused
-/// and never overwritten: it may carry evidence this build cannot interpret.
+/// Legacy checkpoint schema retained for existing records and default writes.
+/// Unknown schemas are refused and never overwritten.
 pub const CHECKPOINT_SCHEMA_VERSION: u64 = 1;
+/// Retest-capable documents are deliberately unreadable by schema-1 hosts.
+pub const RETEST_CHECKPOINT_SCHEMA_VERSION: u64 = 2;
 /// Bound on the write-intent history kept in the document.
 pub const MAX_WRITE_RECORDS: usize = 64;
 /// Bound on a stored reason/message string.
@@ -876,6 +887,130 @@ pub struct CheckpointDocument {
     /// start. It is cleared only after a verified restore and its durable
     /// transition succeeded.
     #[serde(default)] pub takeover: Option<TakeoverRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retest: Option<RetestJournal>,
+}
+
+/// Schema-2 discriminator. A schema-1 document never contains this field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetestJournal {
+    pub transaction: Option<RetestTransaction>,
+    pub consumed_offers: Vec<ConsumedOffer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConsumedOffer { pub offer_id: String, pub revision: String }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetestPhase { Intent, Applying, Running, CommittedSuccess, Restoring }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecoveryKind { Journal, Takeover }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryOutcome {
+    #[serde(rename = "restored")] Restored,
+    #[serde(rename = "already-stock")] AlreadyStock,
+}
+
+/// Data supplied by the future host recovery integration. Structural
+/// validation here does not prove that the claimed recovery actually ran or
+/// passed read-back: host admission must independently verify and bind it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetestRecoveryProvenance {
+    pub recovery_kind: RecoveryKind,
+    pub recovery_run_id: Option<String>,
+    pub recovery_outcome: RecoveryOutcome,
+    pub verified_target_digest: String,
+    pub device_key: String,
+    pub host_session_id: String,
+    pub host_session_epoch: u64,
+    pub write_generation: u64,
+}
+
+impl RetestRecoveryProvenance {
+    fn validate(&self, candidate: &TuningCheckpoint) -> Result<(), String> {
+        if self.recovery_kind == RecoveryKind::Takeover && self.recovery_outcome != RecoveryOutcome::Restored {
+            return Err("a takeover recovery must be restored".into());
+        }
+        if self.recovery_kind == RecoveryKind::Takeover && self.recovery_run_id.is_none() {
+            return Err("a takeover recovery must identify its run".into());
+        }
+        if let Some(run_id) = &self.recovery_run_id { validate_identity_text(run_id, "recovery run id")?; }
+        validate_identity_text(&self.device_key, "recovery device key")?;
+        validate_identity_text(&self.host_session_id, "recovery host session")?;
+        if self.host_session_epoch == 0 { return Err("invalid recovery host epoch".into()); }
+        if self.device_key != candidate.identity.device_key { return Err("recovery device differs from candidate".into()); }
+        if self.verified_target_digest.len() != 64
+            || !self.verified_target_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid verified recovery target digest".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetestTransaction {
+    pub transaction_id: String,
+    pub consumed_offer: ConsumedOffer,
+    pub candidate: TuningCheckpoint,
+    pub recovery_provenance: RetestRecoveryProvenance,
+    pub run_binding: CheckpointBinding,
+    pub pre_tuple: RawTuple,
+    pub pre_read: ReadProvenance,
+    pub phase: RetestPhase,
+    pub committed_success: bool,
+    pub restored_tuple: Option<RawTuple>,
+    pub restored_read: Option<ReadProvenance>,
+}
+
+impl RetestTransaction {
+    fn validate(&self) -> Result<(), String> {
+        validate_identity_text(&self.transaction_id, "transaction id")?;
+        validate_identity_text(&self.consumed_offer.offer_id, "offer id")?;
+        validate_identity_text(&self.consumed_offer.revision, "offer revision")?;
+        self.candidate.validate()?;
+        self.recovery_provenance.validate(&self.candidate)?;
+        self.run_binding.validate()?;
+        self.pre_tuple.validate()?;
+        if self.pre_tuple.retained_axes != self.candidate.tuple.retained_axes {
+            return Err("pre-retest read is not a complete candidate-axis tuple".into());
+        }
+        Self::validate_read(&self.pre_read, &self.pre_tuple, &self.run_binding)?;
+        if self.committed_success != (self.phase == RetestPhase::CommittedSuccess) {
+            return Err("invalid retest phase and success marker".into());
+        }
+        match (&self.restored_tuple, &self.restored_read) {
+            (None, None) => {},
+            (Some(tuple), Some(read)) if self.phase == RetestPhase::Restoring => {
+                tuple.validate()?;
+                Self::validate_read(read, tuple, &self.run_binding)?;
+                if !tuple.matches(&self.pre_tuple) { return Err("restored tuple does not match pre-retest tuple".into()); }
+            },
+            _ => return Err("invalid retest restore evidence".into()),
+        }
+        Ok(())
+    }
+    fn validate_read(read: &ReadProvenance, tuple: &RawTuple, binding: &CheckpointBinding) -> Result<(), String> {
+        if !read.is_host() || !read.matches_binding(binding) || read.read_at_ms == 0
+            || read.axes_read != tuple.retained_axes || read.tuple_digest != tuple.digest() {
+            return Err("invalid host retest read provenance".into());
+        }
+        Ok(())
+    }
+    fn adopt_host_evidence(&mut self) {
+        self.candidate.stability.adopt_host_source();
+        self.candidate.read_before.adopt_host_source();
+        self.candidate.read_after.adopt_host_source();
+        self.pre_read.adopt_host_source();
+        if let Some(read) = &mut self.restored_read { read.adopt_host_source(); }
+    }
 }
 
 impl Default for CheckpointDocument {
@@ -885,7 +1020,7 @@ impl Default for CheckpointDocument {
             journal_run_id: None, journal_device_key: None,
             mediation_complete: false,
             pre_sweep: None, last_passing: None, last_failure: None,
-            ledger: WriteLedger::default(), takeover: None,
+            ledger: WriteLedger::default(), takeover: None, retest: None,
         }
     }
 }
@@ -894,8 +1029,29 @@ impl CheckpointDocument {
     /// Strict whole-document validation. Any failure means the document grants
     /// no checkpoint authority, and the store refuses to overwrite it.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != CHECKPOINT_SCHEMA_VERSION {
-            return Err(format!("unsupported checkpoint schemaVersion {}", self.schema_version));
+        match (self.schema_version, &self.retest) {
+            (CHECKPOINT_SCHEMA_VERSION, None) => {},
+            (RETEST_CHECKPOINT_SCHEMA_VERSION, Some(journal)) => {
+                if journal.consumed_offers.len() > 1024 { return Err("too many consumed retest offers".into()); }
+                for (index, offer) in journal.consumed_offers.iter().enumerate() {
+                    validate_identity_text(&offer.offer_id, "offer id")?;
+                    validate_identity_text(&offer.revision, "offer revision")?;
+                    if journal.consumed_offers[..index].contains(offer) { return Err("duplicate consumed retest offer".into()); }
+                }
+                if let Some(transaction) = &journal.transaction {
+                    transaction.validate()?;
+                    if !journal.consumed_offers.contains(&transaction.consumed_offer) {
+                        return Err("retest transaction has no consumed offer".into());
+                    }
+                    if self.last_passing.as_ref() != Some(&transaction.candidate) {
+                        return Err("retest candidate differs from the checkpoint evidence".into());
+                    }
+                    if transaction.recovery_provenance.write_generation > self.ledger.generation {
+                        return Err("recovery provenance is ahead of the checkpoint ledger".into());
+                    }
+                }
+            },
+            _ => return Err(format!("unsupported or invalid checkpoint schemaVersion {}", self.schema_version)),
         }
         match (&self.journal_run_id, &self.journal_device_key) {
             (None, None) => {}
@@ -956,12 +1112,16 @@ impl CheckpointDocument {
             checkpoint.read_before.adopt_host_source();
             checkpoint.read_after.adopt_host_source();
         }
+        if let Some(transaction) = self.retest.as_mut().and_then(|journal| journal.transaction.as_mut()) {
+            transaction.adopt_host_evidence();
+        }
     }
 
     /// Whether the last passing checkpoint is still the CURRENT hardware proof
     /// (no write since it was published) or only a historical candidate.
     pub fn checkpoint_is_current(&self) -> bool {
-        self.last_passing.as_ref().is_some_and(|checkpoint|
+        !self.retest.as_ref().is_some_and(|journal| journal.transaction.is_some())
+            && self.last_passing.as_ref().is_some_and(|checkpoint|
             !self.ledger.has_pending()
                 && checkpoint.binding.write_generation == self.ledger.generation
                 && !self.ledger.unaccounted_after(checkpoint.binding.write_generation))
@@ -974,6 +1134,10 @@ impl CheckpointDocument {
     /// baseline-only recovery target (never a tuned "accepted tuple").
     pub fn restore_authority(&self, identity: &CheckpointIdentity, policy_allows: bool,
         journal: Option<JournalRef<'_>>) -> RestoreAuthority {
+        if self.retest.as_ref().is_some_and(|journal| journal.transaction.is_some()) {
+            return RestoreAuthority::BaselineOnly { tuple: None,
+                reason: "a retest transaction requires reconciliation".into() };
+        }
         let baseline = |reason: &str| {
             let tuple = self.pre_sweep.as_ref()
                 .filter(|record| &record.identity == identity && record.validate().is_ok())
@@ -1244,6 +1408,14 @@ pub struct TuningCheckpointStore {
     lock: Mutex<()>,
 }
 
+/// Exact validated document as read, including presence and all JSON fields.
+/// The raw comparison token is private and cannot be forged by a caller.
+#[derive(Clone, Debug)]
+pub struct InspectedCheckpoint {
+    raw: Value,
+    pub document: CheckpointDocument,
+}
+
 /// One write request. `binding` is the caller's view; it must carry the
 /// ledger's current generation or the write is refused as stale/competing.
 #[derive(Clone, Debug)]
@@ -1268,12 +1440,44 @@ impl TuningCheckpointStore {
 
     fn parse(previous: Option<Value>) -> Result<CheckpointDocument, String> {
         let Some(previous) = previous else { return Ok(CheckpointDocument::default()); };
+        if previous.get("schemaVersion").and_then(Value::as_u64) == Some(RETEST_CHECKPOINT_SCHEMA_VERSION) {
+            let object = previous.as_object().ok_or("invalid schema-2 checkpoint")?;
+            for name in ["schemaVersion", "journalRunId", "journalDeviceKey", "mediationComplete",
+                "preSweep", "lastPassing", "lastFailure", "ledger", "takeover", "retest"] {
+                if !object.contains_key(name) { return Err(format!("schema-2 checkpoint lacks {name}")); }
+            }
+            let retest = object.get("retest").and_then(Value::as_object).ok_or("invalid retest journal")?;
+            for name in ["transaction", "consumedOffers"] {
+                if !retest.contains_key(name) { return Err(format!("retest journal lacks {name}")); }
+            }
+            if let Some(transaction) = retest.get("transaction").filter(|value| !value.is_null()) {
+                let transaction = transaction.as_object().ok_or("invalid retest transaction")?;
+                for name in ["transactionId", "consumedOffer", "candidate", "recoveryProvenance", "runBinding", "preTuple",
+                    "preRead", "phase", "committedSuccess", "restoredTuple", "restoredRead"] {
+                    if !transaction.contains_key(name) { return Err(format!("retest transaction lacks {name}")); }
+                }
+                let recovery = transaction.get("recoveryProvenance").and_then(Value::as_object)
+                    .ok_or("invalid recovery provenance")?;
+                for name in ["recoveryKind", "recoveryRunId", "recoveryOutcome", "verifiedTargetDigest",
+                    "deviceKey", "hostSessionId", "hostSessionEpoch", "writeGeneration"] {
+                    if !recovery.contains_key(name) { return Err(format!("recovery provenance lacks {name}")); }
+                }
+            }
+        }
         let mut document: CheckpointDocument = serde_json::from_value(previous)
             .map_err(|error| format!("the tuning checkpoint has an invalid format: {error}"))?;
         // The sidecar is host-owned, so this read path may adopt its evidence
         // as host authority. A value deserialized anywhere else keeps none.
         document.adopt_host_evidence();
         document.validate()?;
+        Ok(document)
+    }
+
+    fn parse_for_mutation(previous: Option<Value>) -> Result<CheckpointDocument, String> {
+        let document = Self::parse(previous)?;
+        if document.retest.as_ref().is_some_and(|journal| journal.transaction.is_some()) {
+            return Err("a retest transaction is unresolved; reconciliation required".into());
+        }
         Ok(document)
     }
 
@@ -1290,6 +1494,131 @@ impl TuningCheckpointStore {
         Ok(self.read()?.unwrap_or_default())
     }
 
+    pub fn inspect_retest_document(&self) -> Result<InspectedCheckpoint, String> {
+        let _guard = self.guard()?;
+        let raw = self.file.read()?.ok_or("checkpoint is absent; reconciliation required")?;
+        let document = Self::parse(Some(raw.clone()))?;
+        Ok(InspectedCheckpoint { raw, document })
+    }
+
+    /// Migrate only the exact inspected schema-1 document. A failed or
+    /// uncertain replacement is an error and does not authorize retest.
+    pub fn migrate_retest_schema(&self, inspected: &InspectedCheckpoint) -> Result<InspectedCheckpoint, String> {
+        let _guard = self.guard()?;
+        self.file.transaction(|previous| {
+            let mut document = Self::parse(previous.clone())?;
+            if previous.as_ref() != Some(&inspected.raw) {
+                return Err("checkpoint changed; reconciliation required".into());
+            }
+            if document.schema_version != CHECKPOINT_SCHEMA_VERSION {
+                return Err("checkpoint is not schema 1".into());
+            }
+            document.schema_version = RETEST_CHECKPOINT_SCHEMA_VERSION;
+            document.retest = Some(RetestJournal { transaction: None, consumed_offers: Vec::new() });
+            document.validate()?;
+            let raw = serde_json::to_value(&document).map_err(|error| error.to_string())?;
+            Ok((raw.clone(), InspectedCheckpoint { raw, document }))
+        })
+    }
+
+    fn update_retest(&self, inspected: &InspectedCheckpoint,
+        update: impl FnOnce(&mut CheckpointDocument) -> Result<(), String>) -> Result<InspectedCheckpoint, String> {
+        let _guard = self.guard()?;
+        self.file.transaction(|previous| {
+            let mut document = Self::parse(previous.clone())?;
+            if previous.as_ref() != Some(&inspected.raw) {
+                return Err("checkpoint changed; reconciliation required".into());
+            }
+            if document.schema_version != RETEST_CHECKPOINT_SCHEMA_VERSION {
+                return Err("checkpoint must be migrated before retest".into());
+            }
+            update(&mut document)?;
+            document.validate()?;
+            let raw = serde_json::to_value(&document).map_err(|error| error.to_string())?;
+            Ok((raw.clone(), InspectedCheckpoint { raw, document }))
+        })
+    }
+
+    /// Persist the one-shot intent, including a fresh complete native read,
+    /// before the caller may start retest work. This storage API alone does
+    /// not grant admission or establish live-window proof.
+    pub fn begin_retest(&self, inspected: &InspectedCheckpoint, transaction_id: &str,
+        offer_id: &str, revision: &str, binding: &CheckpointBinding,
+        recovery_provenance: &RetestRecoveryProvenance, reader: &mut dyn TupleReader,
+        read_at_ms: u64) -> Result<InspectedCheckpoint, String> {
+        let tuple = reader.read_complete_tuple()?;
+        tuple.validate()?;
+        binding.validate()?;
+        let read = ReadProvenance::host(&tuple, binding, read_at_ms);
+        self.update_retest(inspected, |document| {
+            if document.ledger.has_pending() || document.ledger.generation != binding.write_generation {
+                return Err("checkpoint write generation changed; reconciliation required".into());
+            }
+            if document.takeover.as_ref().is_some_and(|takeover| takeover.blocks_tuning()) {
+                return Err("a takeover blocks retest".into());
+            }
+            let candidate = document.last_passing.clone().ok_or("no retest candidate")?;
+            let journal = document.retest.as_mut().ok_or("missing retest journal")?;
+            let offer = ConsumedOffer { offer_id: offer_id.into(), revision: revision.into() };
+            if journal.transaction.is_some() || journal.consumed_offers.contains(&offer) {
+                return Err("retest is pending or offer already consumed".into());
+            }
+            if journal.consumed_offers.len() >= 1024 { return Err("retest offer history is full".into()); }
+            journal.consumed_offers.push(offer.clone());
+            journal.transaction = Some(RetestTransaction {
+                transaction_id: transaction_id.into(), consumed_offer: offer, candidate,
+                recovery_provenance: recovery_provenance.clone(),
+                run_binding: binding.clone(), pre_tuple: tuple, pre_read: read,
+                phase: RetestPhase::Intent, committed_success: false,
+                restored_tuple: None, restored_read: None,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn transition_retest(&self, inspected: &InspectedCheckpoint, phase: RetestPhase)
+        -> Result<InspectedCheckpoint, String> {
+        self.update_retest(inspected, |document| {
+            let transaction = document.retest.as_mut().and_then(|journal| journal.transaction.as_mut())
+                .ok_or("no retest transaction")?;
+            let allowed = matches!((transaction.phase, phase),
+                (RetestPhase::Intent, RetestPhase::Applying | RetestPhase::Restoring)
+                | (RetestPhase::Applying, RetestPhase::Running | RetestPhase::Restoring)
+                | (RetestPhase::Running, RetestPhase::CommittedSuccess | RetestPhase::Restoring));
+            if !allowed { return Err("illegal retest transition".into()); }
+            transaction.phase = phase;
+            transaction.committed_success = phase == RetestPhase::CommittedSuccess;
+            Ok(())
+        })
+    }
+
+    /// Record a fresh complete host read after restoring the pre-retest tuple.
+    pub fn verify_retest_restore(&self, inspected: &InspectedCheckpoint,
+        reader: &mut dyn TupleReader, read_at_ms: u64) -> Result<InspectedCheckpoint, String> {
+        let tuple = reader.read_complete_tuple()?;
+        self.update_retest(inspected, |document| {
+            let transaction = document.retest.as_mut().and_then(|journal| journal.transaction.as_mut())
+                .ok_or("no retest transaction")?;
+            if transaction.phase != RetestPhase::Restoring { return Err("retest is not restoring".into()); }
+            transaction.restored_read = Some(ReadProvenance::host(&tuple, &transaction.run_binding, read_at_ms));
+            transaction.restored_tuple = Some(tuple);
+            Ok(())
+        })
+    }
+
+    pub fn clear_retest(&self, inspected: &InspectedCheckpoint) -> Result<InspectedCheckpoint, String> {
+        self.update_retest(inspected, |document| {
+            let journal = document.retest.as_mut().ok_or("missing retest journal")?;
+            let transaction = journal.transaction.as_ref().ok_or("no retest transaction")?;
+            if transaction.phase != RetestPhase::CommittedSuccess
+                && !(transaction.phase == RetestPhase::Restoring && transaction.restored_read.is_some()) {
+                return Err("retest is not durably settled".into());
+            }
+            journal.transaction = None;
+            Ok(())
+        })
+    }
+
     /// Record the complete pre-sweep tuple before the first sweep write. If
     /// this returns `Err`, the caller MUST refuse to start a sweep that would
     /// require native recovery.
@@ -1300,7 +1629,7 @@ impl TuningCheckpointStore {
         tuple.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             if document.ledger.has_pending() {
                 return Err("cannot capture a pre-sweep tuple while a GPU write is dispatched".into());
             }
@@ -1341,7 +1670,7 @@ impl TuningCheckpointStore {
         request.target.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             if let Some(pending) = &document.ledger.pending {
                 return Err(format!("a GPU write (generation {}) is already dispatched", pending.generation));
             }
@@ -1378,7 +1707,7 @@ impl TuningCheckpointStore {
         if let Some(observed) = observed { observed.validate()?; }
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let pending = document.ledger.pending.clone().ok_or("no GPU write is pending")?;
             if pending != *intent {
                 return Err("the pending GPU write changed; treat the mutation as unaccounted".into());
@@ -1403,7 +1732,7 @@ impl TuningCheckpointStore {
         observed.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let pending = document.ledger.pending.clone()
                 .ok_or("no crashed GPU write is pending")?;
             document.ledger.pending = None;
@@ -1426,7 +1755,7 @@ impl TuningCheckpointStore {
     pub fn enable_accepted_tuple_recovery(&self) -> Result<(), String> {
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             document.mediation_complete = true;
             Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), ()))
         })
@@ -1438,7 +1767,7 @@ impl TuningCheckpointStore {
         validate_text(reason, "unaccounted mutation reason")?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let generation = document.ledger.generation;
             document.ledger.unaccounted = Some(UnaccountedMutation {
                 generation, reason: reason.to_owned(), at_ms,
@@ -1453,7 +1782,7 @@ impl TuningCheckpointStore {
         checkpoint.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             if document.ledger.has_pending() {
                 return Err("cannot publish while a GPU write is pending".into());
             }
@@ -1485,7 +1814,7 @@ impl TuningCheckpointStore {
         if let Some(tuple) = &failure.tuple { tuple.validate()?; }
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             document.last_failure = Some(failure.clone());
             Ok((Some(serde_json::to_value(&document).map_err(|error| error.to_string())?), ()))
         })
@@ -1498,7 +1827,7 @@ impl TuningCheckpointStore {
         record.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             if let Some(existing) = &document.takeover {
                 if existing.takeover_id == record.takeover_id { return Ok((None, existing.clone())); }
                 if existing.blocks_tuning() {
@@ -1521,7 +1850,7 @@ impl TuningCheckpointStore {
         -> Result<TakeoverRecord, String> {
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let record = document.takeover.as_mut()
                 .filter(|record| record.takeover_id == takeover_id)
                 .ok_or("the takeover record changed; evidence is kept")?;
@@ -1539,7 +1868,7 @@ impl TuningCheckpointStore {
         -> Result<TakeoverRecord, String> {
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let record = document.takeover.as_mut()
                 .filter(|record| record.takeover_id == takeover_id)
                 .ok_or("the takeover record changed; evidence is kept")?;
@@ -1555,7 +1884,7 @@ impl TuningCheckpointStore {
     pub fn clear_takeover(&self, takeover_id: &str) -> Result<(), String> {
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             let record = document.takeover.as_ref()
                 .filter(|record| record.takeover_id == takeover_id)
                 .ok_or("the takeover record changed; evidence is kept")?;
@@ -1583,7 +1912,7 @@ impl TuningCheckpointStore {
         tuple.validate()?;
         let _guard = self.guard()?;
         self.file.transaction_optional(|previous| {
-            let mut document = Self::parse(previous)?;
+            let mut document = Self::parse_for_mutation(previous)?;
             if document.ledger.has_pending() {
                 return Err("cannot capture a pre-sweep tuple while a GPU write is dispatched".into());
             }
@@ -1650,6 +1979,15 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{fs, path::PathBuf};
+    use crate::backend::{auto_oc_journal, sidecar_file, stability_contract, tuning_takeover, vf_curve};
+
+    // Frozen verbatim implementation from 3e55dd1, without its test module.
+    // Only the leading inner documentation comments were converted to comments
+    // so the source can be included as a nested module.
+    #[allow(dead_code, unused_imports)]
+    mod schema1_host {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/backend/tuning_checkpoint_schema1_fixture.rs"));
+    }
 
     struct Temp(PathBuf);
     impl Temp {
@@ -1682,6 +2020,61 @@ mod tests {
     fn binding(generation: u64) -> CheckpointBinding {
         CheckpointBinding { run_id: "run-abc".into(), session_id: "session-1-42".into(),
             session_epoch: 7, write_generation: generation }
+    }
+
+    fn recovery_provenance(kind: RecoveryKind) -> RetestRecoveryProvenance {
+        RetestRecoveryProvenance {
+            recovery_kind: kind,
+            recovery_run_id: Some("run-abc".into()),
+            recovery_outcome: RecoveryOutcome::Restored,
+            verified_target_digest: tuple().digest(),
+            device_key: identity().device_key,
+            host_session_id: "session-1-42".into(),
+            host_session_epoch: 7,
+            write_generation: 1,
+        }
+    }
+
+    #[test]
+    fn retest_persists_recovery_provenance_and_rejects_invalid_combinations() {
+        for kind in [RecoveryKind::Journal, RecoveryKind::Takeover] {
+            let (_temp, store, _) = published_store();
+            let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+            let provenance = recovery_provenance(kind);
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+                &provenance, &mut reader, 1000).unwrap();
+            assert_eq!(store.inspect_retest_document().unwrap().document.retest.unwrap()
+                .transaction.unwrap().recovery_provenance, provenance);
+            let mut bad = intent.raw.clone();
+            bad["retest"]["transaction"]["recoveryProvenance"]["verifiedTargetDigest"] = json!("broken");
+            fs::write(store.path(), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(store.inspect_retest_document().is_err());
+        }
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let mut provenance = recovery_provenance(RecoveryKind::Takeover);
+        provenance.recovery_outcome = RecoveryOutcome::AlreadyStock;
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        assert!(store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+            &provenance, &mut reader, 1000).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, migrated.raw);
+        for invalid in [
+            RetestRecoveryProvenance { recovery_run_id: None, ..recovery_provenance(RecoveryKind::Takeover) },
+            RetestRecoveryProvenance { device_key: "other-device".into(), ..recovery_provenance(RecoveryKind::Journal) },
+            RetestRecoveryProvenance { host_session_epoch: 0, ..recovery_provenance(RecoveryKind::Journal) },
+            RetestRecoveryProvenance { write_generation: 2, ..recovery_provenance(RecoveryKind::Journal) },
+        ] {
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            assert!(store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+                &invalid, &mut reader, 1000).is_err());
+            assert_eq!(store.inspect_retest_document().unwrap().raw, migrated.raw);
+        }
+        let mut already_stock = recovery_provenance(RecoveryKind::Journal);
+        already_stock.recovery_outcome = RecoveryOutcome::AlreadyStock;
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        assert!(store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+            &already_stock, &mut reader, 1000).is_ok());
     }
 
     fn journal_ref() -> JournalRef<'static> {
@@ -1751,6 +2144,245 @@ mod tests {
         let store = TuningCheckpointStore::new(temp.0.clone()).unwrap();
         store.capture_pre_sweep(&identity(), &binding(0), &tuple(), 50).unwrap();
         (temp, store)
+    }
+
+    #[test]
+    fn retest_migration_preserves_schema_one_and_refuses_stale_snapshot() {
+        let (_temp, store) = prepared_store();
+        let inspected = store.inspect_retest_document().unwrap();
+        let migrated = store.migrate_retest_schema(&inspected).unwrap();
+        assert_eq!(migrated.document.schema_version, 2);
+        assert_eq!(migrated.document.pre_sweep, inspected.document.pre_sweep);
+        assert!(!migrated.document.mediation_complete);
+        assert!(store.migrate_retest_schema(&inspected).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().document.schema_version, 2);
+    }
+
+    #[test]
+    fn retest_intent_is_durable_one_shot_and_transitions_require_exact_snapshot() {
+        let (_temp, store, checkpoint) = published_store();
+        let old = store.inspect_retest_document().unwrap();
+        let migrated = store.migrate_retest_schema(&old).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&migrated, "txn-1", "offer-1", "revision-1",
+            &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let transaction = intent.document.retest.as_ref().unwrap().transaction.as_ref().unwrap();
+        assert_eq!(transaction.phase, RetestPhase::Intent);
+        assert_eq!(transaction.candidate, checkpoint);
+        assert!(!transaction.committed_success);
+        assert!(store.begin_write(begin_request(1)).is_err());
+        assert!(matches!(store.restore_authority(&identity(), true, Some(journal_ref())),
+            RestoreAuthority::BaselineOnly { tuple: None, .. }));
+        let applying = store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+        assert!(store.transition_retest(&intent, RetestPhase::Applying).is_err());
+        let running = store.transition_retest(&applying, RetestPhase::Running).unwrap();
+        let success = store.transition_retest(&running, RetestPhase::CommittedSuccess).unwrap();
+        let settled = store.clear_retest(&success).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        assert!(store.begin_retest(&settled, "txn-2", "offer-1", "revision-1",
+            &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1001).is_err());
+        assert!(store.current().unwrap().mediation_complete);
+    }
+
+    #[test]
+    fn retest_atomic_failures_leave_old_or_new_valid_evidence() {
+        use super::super::sidecar_file::{fail_next_checkpoint_replace, ReplaceFault};
+        let (_temp, store, _) = published_store();
+        let old = store.inspect_retest_document().unwrap();
+        fail_next_checkpoint_replace(ReplaceFault::Before);
+        assert!(store.migrate_retest_schema(&old).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, old.raw);
+        let migrated = store.migrate_retest_schema(&old).unwrap();
+        for fault in [ReplaceFault::Before, ReplaceFault::After] {
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            fail_next_checkpoint_replace(fault);
+            assert!(store.begin_retest(&migrated, "txn", "offer", "revision", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).is_err());
+            let observed = store.inspect_retest_document().unwrap();
+            if fault == ReplaceFault::Before { assert_eq!(observed.raw, migrated.raw); }
+            else { assert_eq!(observed.document.retest.unwrap().transaction.unwrap().phase, RetestPhase::Intent); }
+        }
+        let intent = store.inspect_retest_document().unwrap();
+        let applying = store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+        let running = store.transition_retest(&applying, RetestPhase::Running).unwrap();
+        fail_next_checkpoint_replace(ReplaceFault::After);
+        assert!(store.transition_retest(&running, RetestPhase::CommittedSuccess).is_err());
+        let success = store.inspect_retest_document().unwrap();
+        assert!(success.document.retest.as_ref().unwrap().transaction.as_ref().unwrap().committed_success);
+        fail_next_checkpoint_replace(ReplaceFault::After);
+        assert!(store.clear_retest(&success).is_err());
+        let settled = store.inspect_retest_document().unwrap();
+        assert!(settled.document.retest.as_ref().unwrap().transaction.is_none());
+        assert_eq!(settled.document.retest.unwrap().consumed_offers.len(), 1);
+    }
+
+    #[test]
+    fn retest_faults_before_and_after_success_and_clear_are_reconciled() {
+        use super::super::sidecar_file::{fail_next_checkpoint_replace, ReplaceFault};
+        for fault in [ReplaceFault::Before, ReplaceFault::After] {
+            let (_temp, store, _) = published_store();
+            let old = store.inspect_retest_document().unwrap();
+            fail_next_checkpoint_replace(fault);
+            assert!(store.migrate_retest_schema(&old).is_err());
+            let after = store.inspect_retest_document().unwrap();
+            if fault == ReplaceFault::Before { assert_eq!(after.raw, old.raw); }
+            else { assert_eq!(after.document.schema_version, 2); assert!(store.migrate_retest_schema(&old).is_err()); }
+            let migrated = if fault == ReplaceFault::Before { store.migrate_retest_schema(&after).unwrap() } else { after };
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+            let applying = store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+            let running = store.transition_retest(&applying, RetestPhase::Running).unwrap();
+            fail_next_checkpoint_replace(fault);
+            assert!(store.transition_retest(&running, RetestPhase::CommittedSuccess).is_err());
+            let after = store.inspect_retest_document().unwrap();
+            let success = if fault == ReplaceFault::Before {
+                assert_eq!(after.raw, running.raw);
+                store.transition_retest(&after, RetestPhase::CommittedSuccess).unwrap()
+            } else {
+                assert!(after.document.retest.as_ref().unwrap().transaction.as_ref().unwrap().committed_success);
+                assert!(store.transition_retest(&running, RetestPhase::CommittedSuccess).is_err());
+                after
+            };
+            fail_next_checkpoint_replace(fault);
+            assert!(store.clear_retest(&success).is_err());
+            let after = store.inspect_retest_document().unwrap();
+            if fault == ReplaceFault::Before { assert_eq!(after.raw, success.raw); }
+            else { assert!(after.document.retest.unwrap().transaction.is_none()); assert!(store.clear_retest(&success).is_err()); }
+        }
+    }
+
+    #[test]
+    fn schema_one_host_parser_and_write_refuse_migrated_document() {
+        let (temp, store) = prepared_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let old_host = schema1_host::TuningCheckpointStore::new(temp.0.clone()).unwrap();
+        assert!(old_host.read().is_err());
+        assert!(old_host.takeover().is_err());
+        let request = schema1_host::BeginWriteRequest {
+            axes: schema1_host::Axis::ALL.into_iter().collect(),
+            target: serde_json::from_value(serde_json::to_value(tuple()).unwrap()).unwrap(),
+            reason: "old host write".into(),
+            binding: serde_json::from_value(serde_json::to_value(binding(0)).unwrap()).unwrap(),
+            at_ms: 100,
+        };
+        assert!(old_host.begin_write(request).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, migrated.raw);
+    }
+
+    #[test]
+    fn old_host_boot_and_reset_paths_are_not_a_downgrade_fence() {
+        // These are the unchanged host paths from 3e55dd1. This is a source
+        // ordering check, not a claim that a real old executable was run.
+        let host = include_str!("../main.rs");
+        let recovery = host.split("fn recover_auto_oc_journal(").nth(1).unwrap();
+        let early_return = recovery.find("PendingJournal::None => return \"no-journal\"").unwrap();
+        let checkpoint = recovery.find("tuning_checkpoint().takeover()").unwrap();
+        assert!(early_return < checkpoint);
+        let safety = include_str!("../native_tuning_safety.rs");
+        let reset = safety.split("fn driver_reset_with_gates(").nth(1).unwrap();
+        assert!(reset.find("reset_to_default_for_identity").unwrap()
+            < reset.find("note_unaccounted_mutation").unwrap());
+        let checkpoint_host = include_str!("../native_checkpoint.rs");
+        let note = checkpoint_host.split("pub fn note_unaccounted_mutation(").nth(1).unwrap();
+        assert!(note.contains("store.read().ok().flatten().is_none()"));
+    }
+
+    #[test]
+    fn retest_rejects_malformed_documents_and_never_overwrites_them() {
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let mut variants = Vec::new();
+        for (field, value) in [("phase", json!("future")), ("committedSuccess", json!(true)),
+            ("unexpected", json!(true)), ("preRead", json!(null))] {
+            let mut raw = intent.raw.clone();
+            raw["retest"]["transaction"][field] = value;
+            variants.push(serde_json::to_vec(&raw).unwrap());
+        }
+        for phase in ["applying", "running", "restoring"] {
+            let mut raw = intent.raw.clone();
+            raw["retest"]["transaction"]["phase"] = json!(phase);
+            raw["retest"]["transaction"]["committedSuccess"] = json!(true);
+            variants.push(serde_json::to_vec(&raw).unwrap());
+        }
+        let mut missing_marker = intent.raw.clone();
+        missing_marker["retest"]["transaction"]["phase"] = json!("committed_success");
+        variants.push(serde_json::to_vec(&missing_marker).unwrap());
+        let mut missing = intent.raw.clone();
+        missing["retest"]["transaction"].as_object_mut().unwrap().remove("restoredRead");
+        variants.push(serde_json::to_vec(&missing).unwrap());
+        variants.push(br#"{"schemaVersion":2,"retest":{"transaction":"#.to_vec());
+        for bytes in variants {
+            fs::write(store.path(), &bytes).unwrap();
+            assert!(store.inspect_retest_document().is_err());
+            assert!(store.transition_retest(&intent, RetestPhase::Applying).is_err());
+            assert_eq!(fs::read(store.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn retest_refuses_a_valid_same_id_replacement_with_changed_revision() {
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let mut replacements = Vec::new();
+        let mut replacement = intent.raw.clone();
+        replacement["retest"]["transaction"]["consumedOffer"]["revision"] = json!("other-revision");
+        replacement["retest"]["consumedOffers"][0]["revision"] = json!("other-revision");
+        replacements.push(replacement);
+        for (field, value) in [("phase", json!("applying")), ("transactionId", json!("other-txn"))] {
+            let mut replacement = intent.raw.clone();
+            replacement["retest"]["transaction"][field] = value;
+            replacements.push(replacement);
+        }
+        let mut replacement = intent.raw.clone();
+        replacement["retest"]["transaction"]["preRead"]["readAtMs"] = json!(1001);
+        replacements.push(replacement);
+        let mut replacement = intent.raw.clone();
+        replacement["retest"]["transaction"]["recoveryProvenance"]["recoveryOutcome"] = json!("already-stock");
+        replacements.push(replacement);
+        let mut replacement = intent.raw.clone();
+        let mut other_tuple = tuple(); other_tuple.core_offset_mhz = Some(51.0);
+        replacement["retest"]["transaction"]["preTuple"] = serde_json::to_value(&other_tuple).unwrap();
+        replacement["retest"]["transaction"]["preRead"]["tupleDigest"] = json!(other_tuple.digest());
+        replacements.push(replacement);
+        for replacement in replacements {
+            let bytes = serde_json::to_vec(&replacement).unwrap();
+            fs::write(store.path(), &bytes).unwrap();
+            assert!(store.inspect_retest_document().is_ok());
+            assert!(store.transition_retest(&intent, RetestPhase::Applying).is_err());
+            assert_eq!(fs::read(store.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn retest_restore_needs_complete_verified_read_before_clear() {
+        let (_temp, store, _) = published_store();
+        let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+        let restoring = store.transition_retest(&intent, RetestPhase::Restoring).unwrap();
+        assert!(store.clear_retest(&restoring).is_err());
+        let mut changed = tuple(); changed.core_offset_mhz = Some(51.0);
+        let mut reader = ScriptedReader { reads: vec![Ok(changed), Ok(tuple())] };
+        assert!(store.verify_retest_restore(&restoring, &mut reader, 1001).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, restoring.raw);
+        let verified = store.verify_retest_restore(&restoring, &mut reader, 1002).unwrap();
+        assert!(store.clear_retest(&verified).is_ok());
+    }
+
+    #[test]
+    fn retest_before_intent_read_failure_never_consumes_offer() {
+        let (_temp, store, _) = published_store();
+        let old = store.inspect_retest_document().unwrap();
+        let mut reader = ScriptedReader { reads: vec![Err("read failed".into())] };
+        assert!(store.begin_retest(&old, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, old.raw);
+        let migrated = store.migrate_retest_schema(&old).unwrap();
+        let mut reader = ScriptedReader { reads: vec![Err("read failed".into())] };
+        assert!(store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1), &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, migrated.raw);
     }
 
     fn checkpoint_at(store: &TuningCheckpointStore, generation: u64) -> TuningCheckpoint {

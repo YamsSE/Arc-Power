@@ -59,6 +59,44 @@ record the tuple under retest BEFORE the retest starts, so a crash cannot leave
 an offer that outlives its evidence or a retest whose tuple is unknown. Phase 1
 ships only the typed status contract; it creates no offer and starts nothing.
 
+#### Schema-2 persistence and downgrade restriction
+
+The host checkpoint store can migrate an inspected, valid schema-1 document
+to schema 2 before recording a retest intent. Schema 2 retains the checkpoint
+fields and mediation state, carries the consumed offer and transaction evidence,
+and remains schema 2 after settlement. Its bounded consumed-offer history is
+never evicted to make room: when full, another retest is refused. Migration or
+a transaction replacement returning an error is not admission; after an
+uncertain replacement the host must re-read and reconcile the entire record.
+The transaction includes journal/takeover recovery provenance as structured
+data. Its validation does not establish that the recovery occurred or that its
+target was verified; later host integration must obtain that proof from the
+settled recovery, bind it and the candidate to the offer and revision, and
+revalidate them under retained ownership at click. Boot reconciliation must
+inspect retests on both journal branches and block conflicting recovery records
+without guessing precedence. These persistence primitives alone do not enable
+retest or prove a live window.
+
+Schema-1 checkpoint code refuses schema 2, but that is **not a whole-host
+downgrade fence**. The old host's journal recovery returns before checkpoint
+inspection when no journal exists; its whole-device reset is issued before
+the best-effort checkpoint notification, which ignores an unreadable record.
+Do not run a schema-1 host against an application-data directory containing a
+schema-2 checkpoint, even if its retest has settled. Use a schema-2-aware host
+to reconcile it; do not delete or rewrite evidence to force a downgrade.
+Running an old executable was not available for this verification. The frozen
+schema-1 parser/write code was exercised against schema 2; source-order checks
+establish the early-return and best-effort reset-notification facts above, not
+the complete runtime behavior of an old executable. Production retest
+admission remains gated.
+
+Checkpoint instances in the same process share a serialization lock. The
+store re-reads and compares the entire validated JSON record immediately
+before replacement; an external change observed at that point is refused.
+The application is single-instance, but no cross-process lock is assumed: an
+uncooperative external replacement after that final comparison and before the
+OS replacement cannot be excluded.
+
 ### 4. Gapless ownership transfer
 
 Every GPU mutation takes a persisted write intent that advances the generation
