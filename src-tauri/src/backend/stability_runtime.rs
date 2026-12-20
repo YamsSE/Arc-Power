@@ -1372,6 +1372,16 @@ impl StabilityRuntime {
         })
     }
 
+    /// True only when neither a run nor a recovery owns the GPU. The retest
+    /// offer's flightFree gate reads this from the runtime, never from a
+    /// renderer-supplied value.
+    pub fn retest_ownership_free(&self) -> bool {
+        let active_free = self.inner.active.lock().map(|slot| slot.is_none()).unwrap_or(false);
+        let flight_free = self.inner.revert_in_flight.lock()
+            .map(|slot| slot.is_none()).unwrap_or(false);
+        active_free && flight_free
+    }
+
     /// Launch the validated window for a reserved retest. Only after the
     /// candidate apply was durable and verified, and with the same retained
     /// flight, run identity and live lease. Not a bridge channel.
@@ -9172,6 +9182,20 @@ mod tests {
         let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
         run.retained_flight.lock().unwrap().take();
         process_tuning_admissions().cancel_drain().unwrap();
+    }
+
+    #[test]
+    fn retest_ownership_is_free_only_without_a_run_or_flight() {
+        let h = default_harness();
+        assert!(h.runtime.retest_ownership_free());
+        let flight = h.runtime.begin_external_recovery(RecoveryOwner::BootRecovery).unwrap();
+        assert!(!h.runtime.retest_ownership_free(), "a held flight is not free");
+        drop(flight);
+        assert!(h.runtime.retest_ownership_free());
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        assert!(!h.runtime.retest_ownership_free(), "an active run is not free");
+        h.runtime.shutdown();
+        h.spawner.run_all();
     }
 
     #[test]
