@@ -275,9 +275,10 @@ export function vfUndervoltCoverageEvidence(window: VfCoverageWindow | null | un
  * rotating verification target. A target holds
  * (TEXTURE_HEIGHT - bandHeight) / bandHeight = 47 band positions, and the
  * allocation reserves four verification targets, so a full (target, band)
- * cycle is 47 x 4 = 188 submissions. Each check reads four lagged bands (one
- * per target), so 47 checks cover every (target, band) pair once: 47 x 3 MiB
- * = 141 MiB, exactly the measured cycle.
+ * cycle is 47 x 4 = 188 submissions. A check reads the newest four lagged
+ * bands, so consecutive checks OVERLAP in three of them: after N checks only
+ * 4 + (N-1) distinct pairs were read. Covering all 188 therefore needs
+ * 188 - 4 + 1 = 185 checks, never 188/4 = 47 (which reads ~50 pairs).
  *
  * These are FALLBACKS for a host that does not publish its probe plan; the
  * native status publishes the real cycle for the allocation that ran.
@@ -320,14 +321,19 @@ export interface VramProbeCoverage {
  *
  * The criterion is ONE FULL (target, band) CYCLE, not a checks/second floor.
  * A live memory-bound run measured ~67 checks in 24 s (2.8 checks/s): a 4/s
- * floor would mark every such rung unverified forever, while 47 checks is
- * reachable there and still proves every verification band was read once.
- * The rate is recorded as provenance only.
+ * floor would be an arbitrary number that can never pass, so the rate is
+ * recorded as provenance only. The check requirement is OVERLAP-AWARE
+ * (185 at four bands per check): 47 checks read only ~50 distinct pairs, so
+ * such a window is low coverage and must not be reported as a pass.
  *
- * A submission counter is required when the host publishes one: reading 47
+ * A submission counter is required when the host publishes one: reading the
  * bands before the workload has WRITTEN all 188 band positions would compare
  * stale bytes. A host that does not publish submissions is judged on checks
  * alone (and says so), never silently treated as fully covered.
+ *
+ * The check requirement assumes the steady rotation (every check reads a
+ * full set of lagged records); the submission requirement proves the full
+ * rotation was written, which is what makes the pair count reachable.
  */
 export function vramProbeCoverage(input: VramProbeCoverageInput): VramProbeCoverage {
   const checks = Number.isFinite(input.checks) ? Math.max(0, Math.floor(input.checks)) : 0;
@@ -336,7 +342,10 @@ export function vramProbeCoverage(input: VramProbeCoverageInput): VramProbeCover
     ? Math.min(16, Math.floor(Number(input.bandsPerCheck))) : VRAM_PROBE_BANDS_PER_CHECK_FALLBACK;
   const cycle = Number.isFinite(input.cycleSubmissions) && Number(input.cycleSubmissions) >= 1
     ? Math.floor(Number(input.cycleSubmissions)) : VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK;
-  const requiredChecks = Math.ceil(cycle / bands);
+  // Overlap-aware: check N+1 shares bands-1 records with check N, so the
+  // distinct pairs read after N checks is bands + (N-1). 47 checks at four
+  // bands read ~50 pairs, not 188.
+  const requiredChecks = cycle === 0 ? 0 : Math.max(1, cycle - bands + 1);
   const submits = typeof input.submits === 'number' && Number.isFinite(input.submits)
     ? Math.max(0, Math.floor(input.submits)) : null;
   const submissionsKnown = submits !== null;

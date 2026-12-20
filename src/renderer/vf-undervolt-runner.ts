@@ -678,9 +678,10 @@ export async function runVfUndervolt(
       blocking.push('Coverage unverified: no artifact check.');
       causes.push({ kind: 'other', text: 'no artifact check' });
     }
-    if (input.requireProbeCycle && input.probe && !input.probe.covered) {
-      blocking.push('Coverage unverified: ' + (input.probe.coverageReason
-        ?? 'fewer checks than one full (target, band) probe cycle.'));
+    const probeEvidence = input.probe;
+    if (input.requireProbeCycle && !probeEvidence?.covered) {
+      blocking.push('Coverage unverified: ' + (probeEvidence?.coverageReason
+        ?? 'no probe evidence for one full (target, band) cycle.'));
       causes.push({ kind: 'other', text: 'low probe coverage' });
     }
     if (!input.stress.measured || input.stress.bytesPerSec === null) {
@@ -849,9 +850,21 @@ export async function runVfUndervolt(
     // Render faults are cumulative on the run: only the faults that appeared
     // after this window's boundary belong to it. A fault with no runId is
     // accepted (an older host), one from another run is not.
-    const ownRenderFaults = (sample: VfUndervoltWindow | null | undefined): AutoOcRenderFault[] =>
-      (Array.isArray(sample?.renderFaults) ? sample!.renderFaults! : [])
-        .filter((fault) => fault && (fault.runId == null || fault.runId === sessionId));
+    const ownRenderFaults = (sample: VfUndervoltWindow | null | undefined): AutoOcRenderFault[] => {
+      // The host writes faults both top-level and inside abortDetails; read
+      // both forms and de-duplicate so the boundary delta stays a count.
+      const all = [
+        ...(Array.isArray(sample?.renderFaults) ? sample!.renderFaults! : []),
+        ...(Array.isArray(sample?.abortDetails?.renderFaults) ? sample!.abortDetails!.renderFaults! : []),
+      ].filter((fault) => fault && (fault.runId == null || fault.runId === sessionId));
+      const seen = new Set<string>();
+      return all.filter((fault) => {
+        const key = fault.kind + '|' + fault.at + '|' + fault.runId;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    };
     const renderFaultsAtBoundary = ownRenderFaults(boundary).length;
     let samples = 0;
     let checks = 0;
@@ -936,7 +949,8 @@ export async function runVfUndervolt(
       if (bytes !== null) latestBytes = bytes;
       const published = num(sample.workloadUniqueBytesPerSec);
       if (published !== null) publishedBytesPerSec = published;
-      const submits = num(sample.workloadSubmits);
+      // Number(null) is 0: an absent counter is UNAVAILABLE, never zero.
+      const submits = sample.workloadSubmits == null ? null : num(sample.workloadSubmits);
       if (baseSubmits === null) baseSubmits = submits;
       if (submits !== null) latestSubmits = submits;
       samples = Math.max(0, Number(sample.sampleCount ?? 0) - baseSamples);
@@ -1012,6 +1026,7 @@ export async function runVfUndervolt(
     const freshRenderFaults = ownRenderFaults(lastWindow);
     const renderFault = freshRenderFaults.length > renderFaultsAtBoundary
       ? freshRenderFaults[freshRenderFaults.length - 1] : null;
+
     const faultBoundary = counterBoundary ? { ...boundary, ...counterBoundary, sampleCount: boundary?.sampleCount, artifactChecks: boundary?.artifactChecks } : boundary;
     const health = diagnose({ clocks, samples, checks, vramEvidence, tdrEvidence: tdrFailure(lastWindow, faultBoundary) });
     const early = endedEarly
@@ -2091,6 +2106,24 @@ export async function runVfUndervolt(
             });
             emit();
             const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'VRAM coverage retest', true, false, true);
+            if (retest.renderFault) {
+              // Same rule as the rung window: a WebView2 process failure in the
+              // retest is a hardware/UI event, never a passing retest.
+              const fault = retest.renderFault;
+              const restored = await failVramStep(index, step, priorGood,
+                'WebView2 ' + fault.kind + ' during the VRAM coverage retest', 'unverified',
+                [...retest.causes, { kind: 'render-fault', text: fault.kind }]);
+              status.rows[retestRow] = {
+                ...status.rows[retestRow], ...retest, probeEvidence: retest.probe,
+                state: 'unverified', unverified: true, renderFault: fault,
+                detail: 'The VRAM coverage retest was refused: WebView2 ' + fault.kind
+                  + ' during the window; the rung is not proven.',
+              };
+              emit();
+              vramStopped = true;
+              if (!restored) throw new Error('the VRAM step-back to ' + priorGood + ' MHz did not read back.');
+              break;
+            }
             const retestCoverage = coverageVerdict({
               samples: retest.samples, checks: retest.artifactChecks,
               maxClockMhz: retest.maxClockMhz, stress: retest.stress,
@@ -2359,6 +2392,19 @@ export async function runVfUndervolt(
         });
         const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation coverage retest', true, true);
         const retestTerminal = hostTerminalOf(lastWindow);
+        if (retest.renderFault) {
+          // The UI process died during the coverage retest. The retest must
+          // never be adopted as a pass: record it, refuse the result.
+          const fault = retest.renderFault;
+          rowState(validationIndex, {
+            ...retest, state: 'unverified', unverified: true, renderFault: fault,
+            probeEvidence: retest.probe, hostTerminal: retestTerminal,
+            causes: [...retest.causes, { kind: 'render-fault', text: fault.kind }],
+            detail: 'Validation 60 s on ' + tuple.vram + ' MHz VRAM refused: WebView2 '
+              + fault.kind + ' during the coverage retest; the result is not saved.',
+          });
+          throw new Error('WebView2 ' + fault.kind + ' during the validation coverage retest; result refused.');
+        }
         if (retest.tdr || retest.sharedCause === 'thermal'
           || [...retest.causes, ...retest.sharedCauses].some((cause) => cause.kind === 'whea')) {
           const detail = retest.fatal ?? 'A fatal hardware event ended the validation retest.';
@@ -2437,12 +2483,16 @@ export async function runVfUndervolt(
         // The final validation is the fresh proof a demoted rung needed.
         if (demotedRungs.has(tuple.vram)) {
           demotedRungs.delete(tuple.vram);
-          for (const row of status.rows) {
-            if (row.kind === 'vram' && row.vramMhz !== null
-              && Math.abs(row.vramMhz - tuple.vram) < 0.5 && row.state === 'unverified') {
-              row.state = 'passed';
-              row.unverified = false;
-              row.detail += ' Re-proven by the final 60 s validation.';
+          for (let row = 0; row < status.rows.length; row += 1) {
+            const candidate = status.rows[row];
+            if (candidate.kind === 'vram' && candidate.vramMhz !== null
+              && Math.abs(candidate.vramMhz - tuple.vram) < 0.5 && candidate.state === 'unverified') {
+              // rowState (not a bare field write) so the demotion's artifact
+              // causes are cleared with the stale state, not left behind.
+              rowState(row, {
+                state: 'passed', unverified: false,
+                detail: candidate.detail + ' Re-proven by the final 60 s validation.',
+              });
               break;
             }
           }

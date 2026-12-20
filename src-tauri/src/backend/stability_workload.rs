@@ -2318,7 +2318,14 @@ impl ProbePlan {
     fn of(texture_count: usize, compute_oracle: &'static str) -> Self {
         let verification_targets = verification_target_count(texture_count);
         let cycle_submissions = (ARTIFACT_BAND_POSITIONS * verification_targets) as u64;
-        let cycle_checks = cycle_submissions.div_ceil(PROBE_BANDS_PER_CHECK as u64);
+        // Consecutive checks share bands: each reads the newest
+        // PROBE_BANDS_PER_CHECK lagged records, so check N+1 overlaps N in
+        // bands-1 records. After N checks the distinct pairs read is
+        // bands + (N-1), not N*bands - 47 checks cover only ~50 pairs, not
+        // the 188 a full cycle writes. One check per pair beyond the first
+        // check's bands is the honest requirement.
+        let cycle_checks = if cycle_submissions == 0 { 0 }
+            else { cycle_submissions.saturating_sub(PROBE_BANDS_PER_CHECK as u64) + 1 };
         Self {
             mode: PROBE_MODE,
             lag_submissions: PROBE_LAG_SUBMISSIONS,
@@ -6513,13 +6520,17 @@ mod tests {
     }
 
     /// The coverage unit: 47 band positions x 4 verification targets = 188
-    /// submissions, and 4 bands per check means 47 checks read every pair once.
+    /// submissions. Consecutive checks OVERLAP in 3 of their 4 bands, so 47
+    /// checks read only ~50 distinct pairs - the check count is
+    /// 188 - 4 + 1 = 185, not 188/4.
     #[test]
-    fn a_full_probe_cycle_is_188_submissions_and_47_checks() {
+    fn a_full_probe_cycle_needs_one_check_per_pair_beyond_the_first_overlap() {
         let plan = ProbePlan::of(283, COMPUTE_ORACLE_MODE);
         assert_eq!(plan.verification_targets, 4);
         assert_eq!(plan.cycle_submissions, 188);
-        assert_eq!(plan.cycle_checks, 47);
+        assert_eq!(plan.cycle_checks, 185);
+        assert_ne!(plan.cycle_checks, plan.cycle_submissions.div_ceil(plan.bands_per_check as u64),
+            "one check per band would count overlapping reads as new pairs");
         assert_eq!(ARTIFACT_BAND_POSITIONS, 47);
         // No reserved target means no cycle to claim: a small allocation must
         // not publish a coverage unit it cannot exercise.

@@ -5,13 +5,9 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, renderFaultAt = null, noopAfterVram = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, noopAfterVram = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
-  // A rung's VRAM changes BEFORE its window boundary is polled, so a fault
-  // keyed only on the value would already be visible at the boundary and be
-  // (correctly) treated as pre-existing. Arm on the value change and report
-  // two polls later: the first polls inside the window.
-  let lastSeenVram = start, armedAt = 0, noopServed = false;
+  let noopServed = false;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
   const api = {
     capture: async () => ({ stock: copy(stock), live: copy(live), range: { freqMinMhz: 500, freqMaxMhz: 3500 },
@@ -19,12 +15,17 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       deviceKey: 'fake', mode: 'advanced', powerLimitW: 150, vramMhz: start,
       vram: { supported: true, current: start, range: { min, max, step } }, vramExcluded: false }),
     journal: async () => {}, clearJournal: async () => { cleared.push(true); },
-    startSession: async (seconds, options) => { const id = String(++next); const validation = !!options?.validation; runs.set(id, { seconds, validation, validationIndex: validation ? ++validations : 0, start: time, polls: 0, seq: 0 }); return id; },
+    startSession: async (seconds, options) => { const id = String(++next); const validation = !!options?.validation; runs.set(id, { seconds, validation, validationIndex: validation ? ++validations : 0, start: time, polls: 0, seq: 0, armedVram: vram, armedAt: 0 }); return id; },
     pollSession: async (id) => {
       const run = runs.get(id); if (!run) return null;
       run.polls++;
-      if (vram !== lastSeenVram) { lastSeenVram = vram; armedAt = run.polls; }
-      const inWindow = run.polls >= armedAt + 2;
+      // A rung's VRAM changes BEFORE its window boundary is polled, so a fault
+      // keyed only on the value would already be visible at the boundary and be
+      // (correctly) treated as pre-existing. Arm per run on the value change and
+      // report two polls later: the first polls inside the window.
+      if (run.armedVram !== vram) { run.armedVram = vram; run.armedAt = run.polls; }
+      const inWindow = run.polls >= run.armedAt + 2;
+      const renderInWindow = run.polls >= run.armedAt + renderFaultAfterPolls;
       const ring = Array.from({ length: 8 }, (_, i) => ({ s: ++run.seq, l: ['h', 'm', 'l'][i % 3], f: 1000 + i * 120 }));
       const failed = failAt !== null && vram === failAt && inWindow;
       if (failed) { event = 1; eventAt ??= time; curveAtFailure ??= copy(live); curveWritesAtFailure ??= curveWrites.length; }
@@ -39,15 +40,19 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
         abortReason: fatalNow ? 'tdr' : softNow ? 'artifact-error' : null,
-        renderFaults: renderFaultAt !== null && vram === renderFaultAt && inWindow
+        renderFaults: renderFaultAt !== null && vram === renderFaultAt && renderInWindow
           ? [{ kind: 'gpu-process-exited', at: time, runId: id }] : [],
         // The fake polls once per simulated second; a real memory-bound
-        // submission is ~128 ms, so model ~10 submissions per poll. That is
-        // what lets a 24 s rung see a full 188-submission probe cycle while
-        // its checks stay slot-limited (the live 2.8 checks/s shape).
-        workloadSubmits: run.polls * 10,
+        // submission is ~128 ms, so model ~10 submissions per poll. A healthy
+        // window needs 185 checks, so a 24 s rung models ~240.
+        workloadSubmits: submitsUnknownAt !== null && vram === submitsUnknownAt
+          ? null
+          : lowSubmitsAt !== null && vram === lowSubmitsAt ? run.polls : run.polls * 10,
         sampleCount: run.polls,
-        artifactChecks: lowChecksAt !== null && vram === lowChecksAt ? Math.min(run.polls, 5) : run.polls * 2,
+        // A low window is deliberately NONZERO and above the old 47-check
+        // criterion (50): it discriminates the overlap-aware requirement.
+        artifactChecks: (lowChecksAt !== null && vram === lowChecksAt) || (lowChecksInValidation && run.validation)
+          ? run.polls * 2 : run.polls * 10,
         tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
         artifactErrorCount: candidateArtifact || softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
         thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
@@ -276,8 +281,42 @@ test('VF low-coverage VRAM rung is unverified, never passed', async () => {
   assert.equal(result.phase, 'completed', result.fatal ?? result.message);
   const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
   assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  // Discriminating: the window did record a nonzero check delta, and it is
+  // above the old (wrong) 47-check unit, yet below the overlap-aware 185.
+  assert.ok(row?.probeEvidence, JSON.stringify(row));
+  assert.ok(row.probeEvidence.checks >= 47 && row.probeEvidence.checks < 185,
+    JSON.stringify(row.probeEvidence));
   assert.match(row?.detail ?? '', /low coverage|not verified/i);
   assert.equal(result.winnerVramMhz, 2400);
+});
+
+test('VF VRAM rung with enough checks but too few submissions is unverified', async () => {
+  const { api } = rig({ lowSubmitsAt: 2425 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
+  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  assert.ok(row.probeEvidence.checks >= 185, JSON.stringify(row.probeEvidence));
+  assert.ok(row.probeEvidence.submits < 188, JSON.stringify(row.probeEvidence));
+  assert.match(row.probeEvidence.coverageReason ?? '', /submissions/i);
+});
+
+test('VF VRAM rung with unknown submissions is covered by checks alone (and says so)', async () => {
+  const { api } = rig({ submitsUnknownAt: 2425 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
+  assert.equal(row?.state, 'passed', JSON.stringify(row));
+  assert.equal(row.probeEvidence.submissionsKnown, false);
+  assert.equal(row.probeEvidence.submits, null);
+});
+
+test('VF unknown submissions never rescues a low check count', async () => {
+  const { api } = rig({ lowChecksAt: 2425, submitsUnknownAt: 2425 });
+  const result = await runVfUndervolt(api, options);
+  const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
+  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  assert.equal(row.probeEvidence.submissionsKnown, false);
 });
 
 test('VF artifact at rung N demotes rung N-1 until the final validation re-proves it', async () => {
@@ -304,7 +343,7 @@ test('VF VRAM rows carry probe provenance (checks, rate, cycle, oracle)', async 
   assert.ok(row?.probeEvidence, JSON.stringify(row));
   assert.ok(row.probeEvidence.checks > 0);
   assert.ok(row.probeEvidence.checkRate > 0);
-  assert.equal(row.probeEvidence.requiredChecks, 47);
+  assert.equal(row.probeEvidence.requiredChecks, 185);
   assert.equal(row.probeEvidence.requiredSubmits, 188);
   assert.equal(row.probeEvidence.bandsPerCheck, 4);
   assert.equal(row.probeEvidence.computeOracle, 'not-measured');
@@ -321,6 +360,28 @@ test('VF WebView2 GPU-process exit marks the rung unverified and stops the ladde
   assert.ok(!writes.includes(2450), JSON.stringify(writes));
   assert.equal(result.phase, 'completed', result.fatal ?? result.message);
   assert.equal(result.winnerVramMhz, 2400);
+});
+
+test('VF WebView2 GPU-process exit during the VRAM coverage retest is never adopted as a pass', async () => {
+  const { api } = rig({ lowChecksAt: 2425, renderFaultAt: 2425, renderFaultAfterPolls: 40 });
+  const result = await runVfUndervolt(api, options);
+  const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
+  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  assert.ok(row?.causes?.some((cause) => cause.kind === 'render-fault'), JSON.stringify(row));
+  const retest = result.rows.find((entry) => String(entry.id).startsWith('vram-retest'));
+  assert.equal(retest?.renderFault?.kind, 'gpu-process-exited', JSON.stringify(retest));
+  assert.match(retest?.detail ?? '', /WebView2|refused/i);
+  assert.equal(result.winnerVramMhz, 2400, 'the faulting rung is never the saved tuple');
+});
+
+test('VF WebView2 GPU-process exit during the validation coverage retest refuses the result', async () => {
+  const { api } = rig({ lowChecksInValidation: true, renderFaultAt: 2450, renderFaultAfterPolls: 45 });
+  const result = await runVfUndervolt(api, options);
+  assert.notEqual(result.phase, 'completed');
+  assert.equal(result.resultReady, false);
+  const validation = result.rows.find((entry) => entry.kind === 'validation' && entry.renderFault);
+  assert.equal(validation?.state, 'unverified', JSON.stringify(validation));
+  assert.match(validation?.detail ?? '', /coverage retest|refused/i);
 });
 
 test('VF driver no-op with a normalized/lower live curve is classified and validated', async () => {
