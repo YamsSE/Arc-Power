@@ -25,7 +25,7 @@ fn recovered_retest_status(context: &ServiceContext<'_>) -> Value {
             _ => {}
         }
     }
-    json!({"state":"unavailable","reason":"not_supported"})
+    super::tuning_checkpoint::retest_offer_status(context.store.tuning_checkpoint().read())
 }
 
 fn valid_recovered_retest_request(value: &Value) -> bool {

@@ -219,6 +219,96 @@ pub(crate) fn apply_reserved_retest_candidate(
     })
 }
 
+/// Complete-tuple reader for the post-restore proof: it runs inside the
+/// already-held gates and performs one identity-bound state read.
+struct GatedRetestReader<'a> {
+    broker: &'a std::sync::Arc<crate::Broker>,
+    target: RecoveryTarget,
+}
+
+impl arc_power_tauri::backend::tuning_checkpoint::TupleReader for GatedRetestReader<'_> {
+    fn read_complete_tuple(&mut self) -> Result<RawTuple, String> {
+        let state = crate::native_tuning_safety::BrokerHardware::new(self.broker)
+            .read_state(&self.target)?;
+        Ok(tuple_from_state(&state))
+    }
+}
+
+/// Commit or restore a verified retest under its retained flight. The success
+/// marker is durable and verified before the runtime releases anything; the
+/// failure path restores only the captured pre-tuple behind the held gates.
+pub(crate) fn settle_reserved_retest_candidate(
+    broker: &std::sync::Arc<crate::Broker>,
+    runtime: &arc_power_tauri::backend::stability_runtime::StabilityRuntime,
+    run_id: &str,
+    device_key: &str,
+    owner: &arc_power_tauri::backend::stability_runtime::RecoveryOwner,
+    lease: &RunnerLease,
+    target: RecoveryTarget,
+) -> Result<arc_power_tauri::backend::stability_runtime::RetestSettlement<String>, String> {
+    use arc_power_tauri::backend::tuning_checkpoint::RetestPhase;
+    let store = broker.native_store.tuning_checkpoint();
+    let inspected = store.inspect_retest_document()?;
+    let transaction = inspected.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
+        .ok_or("no retest transaction to settle")?;
+    let pre = transaction.pre_tuple.clone();
+    let candidate = transaction.candidate.tuple.clone();
+    if transaction.phase != RetestPhase::Running {
+        return Err("retest is not in its validated running phase".into());
+    }
+    runtime.settle_reserved_retest(run_id, device_key, owner, lease,
+        |status| {
+            if status.get("verdictClass").and_then(Value::as_str) != Some("pass") {
+                return Err("the Stability window did not pass".into());
+            }
+            // Independent proof the candidate is still applied.
+            let state = crate::native_tuning_safety::BrokerHardware::new(broker).read_state(&target)?;
+            let fresh = tuple_from_state(&state);
+            fresh.validate()?;
+            if !fresh.matches(&candidate) { return Err("the retest candidate is no longer applied".into()); }
+            let current = store.inspect_retest_document()?;
+            let live = current.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
+                .ok_or("the retest record disappeared")?;
+            if live.run_binding.run_id != run_id
+                || live.run_binding.write_generation != current.document.ledger.generation {
+                return Err("retest identity or write generation changed".into());
+            }
+            match store.commit_retest_success(&inspected) {
+                Ok(committed) => {
+                    // The marker is already valid; a cleanup failure must not
+                    // turn a committed retest into a restore.
+                    let _ = store.clear_retest(&committed);
+                    Ok("committed".into())
+                }
+                Err(commit_error) => {
+                    let observed = store.inspect_retest_document()?;
+                    let marker = observed.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
+                        .is_some_and(|transaction| transaction.committed_success);
+                    if marker {
+                        let _ = store.clear_retest(&observed);
+                        Ok("reconciled".into())
+                    } else { Err(commit_error) }
+                }
+            }
+        },
+        || {
+            // Durable restore intent before any write.
+            let restoring = store.transition_retest(&inspected, RetestPhase::Restoring)?;
+            with_retest_gates(broker, |held| {
+                let mut io = GatedTupleIo { broker, target: target.clone(), held };
+                let verification = arc_power_tauri::backend::tuning_takeover::restore_and_verify(&mut io, &pre);
+                if !verification.verified {
+                    return Err(format!("the captured pre-retest tuple was not verified: {:?}",
+                        verification.error.or_else(|| verification.mismatched_axes.first()
+                            .map(|axis| format!("mismatch on {}", axis.as_str())))));
+                }
+                let mut reader = GatedRetestReader { broker, target: target.clone() };
+                store.settle_retest_restore(&restoring, &mut reader, crate::wall_clock_ms() as u64)?;
+                Ok(())
+            })
+        })
+}
+
 fn with_retest_gates<T>(broker: &std::sync::Arc<crate::Broker>,
     body: impl FnOnce(HeldWriteGates) -> Result<T, String>) -> Result<T, String> {
     use arc_power_tauri::backend::{apply_lock, settings_patch, stability_runtime::process_tuning_admissions};

@@ -1269,6 +1269,22 @@ impl TuningCheckpoint {
     }
 }
 
+/// Host eligibility for a retest offer. Fail-closed: an unreadable or
+/// unresolved record blocks, and nothing here can return `available` without
+/// a valid transaction whose recovery and gates were proven elsewhere.
+pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String>) -> Value {
+    match checkpoint {
+        Err(_) => serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
+        Ok(Some(document)) => match document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
+            Some(transaction) if transaction.phase == RetestPhase::Restoring =>
+                serde_json::json!({"state":"blocked","reason":"recovery_pending"}),
+            Some(_) => serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
+            None => serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"}),
+        },
+        Ok(None) => serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"}),
+    }
+}
+
 /// Everything the host observed for one candidate rung. Constructed natively;
 /// the renderer supplies none of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -1617,6 +1633,45 @@ impl TuningCheckpointStore {
             journal.transaction = None;
             Ok(())
         })
+    }
+
+    /// Persist the success marker and prove it by an exact-record read-back.
+    /// An uncertain or failed replacement is an error: the caller must not
+    /// report retest success from it.
+    pub fn commit_retest_success(&self, inspected: &InspectedCheckpoint)
+        -> Result<InspectedCheckpoint, String> {
+        let committed = self.transition_retest(inspected, RetestPhase::CommittedSuccess)?;
+        let observed = self.inspect_retest_document()?;
+        let marker = observed.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref())
+            .is_some_and(|transaction| transaction.committed_success
+                && transaction.phase == RetestPhase::CommittedSuccess);
+        if !marker || observed.raw != committed.raw || observed.document != committed.document {
+            return Err("the committed retest marker could not be verified".into());
+        }
+        Ok(committed)
+    }
+
+    /// Settle a restored retest: persist and verify a fresh complete host read
+    /// of the pre-retest tuple, then clear the transaction. Any mismatch keeps
+    /// the restoring evidence instead of claiming a restore.
+    pub fn settle_retest_restore(&self, inspected: &InspectedCheckpoint,
+        reader: &mut dyn TupleReader, read_at_ms: u64) -> Result<InspectedCheckpoint, String> {
+        let pre = inspected.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref())
+            .map(|transaction| transaction.pre_tuple.clone())
+            .ok_or("no retest transaction")?;
+        let verified = self.verify_retest_restore(inspected, reader, read_at_ms)?;
+        let restored = verified.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref())
+            .and_then(|transaction| transaction.restored_tuple.as_ref())
+            .ok_or("the restored retest read was not recorded")?;
+        if !restored.matches(&pre) { return Err("the restored tuple is not the pre-retest tuple".into()); }
+        let cleared = self.clear_retest(&verified)?;
+        if self.inspect_retest_document()?.raw != cleared.raw {
+            return Err("the cleared retest record could not be verified".into());
+        }
+        Ok(cleared)
     }
 
     /// Record the complete pre-sweep tuple before the first sweep write. If
@@ -2248,6 +2303,86 @@ mod tests {
             if fault == ReplaceFault::Before { assert_eq!(after.raw, success.raw); }
             else { assert!(after.document.retest.unwrap().transaction.is_none()); assert!(store.clear_retest(&success).is_err()); }
         }
+    }
+
+    #[test]
+    fn commit_retest_success_reports_only_a_verified_marker() {
+        use super::super::sidecar_file::{fail_next_checkpoint_replace, ReplaceFault};
+        let prepare_running = |store: &TuningCheckpointStore| {
+            let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+                &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+            let applying = store.transition_retest(&intent, RetestPhase::Applying).unwrap();
+            store.transition_retest(&applying, RetestPhase::Running).unwrap()
+        };
+        let (_temp, store, _) = published_store();
+        let success = store.commit_retest_success(&prepare_running(&store)).unwrap();
+        assert!(success.document.retest.as_ref().unwrap().transaction.as_ref().unwrap().committed_success);
+
+        let (_temp, store, _) = published_store();
+        let running = prepare_running(&store);
+        fail_next_checkpoint_replace(ReplaceFault::Before);
+        assert!(store.commit_retest_success(&running).is_err());
+        assert_eq!(store.inspect_retest_document().unwrap().raw, running.raw, "failed commit keeps old evidence");
+
+        let (_temp, store, _) = published_store();
+        let running = prepare_running(&store);
+        fail_next_checkpoint_replace(ReplaceFault::After);
+        assert!(store.commit_retest_success(&running).is_err(), "an uncertain commit is never success");
+        // The caller must reconcile the record instead of releasing ownership.
+        assert!(store.inspect_retest_document().unwrap().document.retest.as_ref()
+            .unwrap().transaction.as_ref().unwrap().committed_success);
+    }
+
+    #[test]
+    fn settle_retest_restore_requires_the_exact_pre_tuple_read() {
+        let prepare_restoring = |store: &TuningCheckpointStore| {
+            let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+            let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "rev", &binding(1),
+                &recovery_provenance(RecoveryKind::Journal), &mut reader, 1000).unwrap();
+            store.transition_retest(&intent, RetestPhase::Restoring).unwrap()
+        };
+        let (_temp, store, _) = published_store();
+        let restoring = prepare_restoring(&store);
+        let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
+        let settled = store.settle_retest_restore(&restoring, &mut reader, 2000).unwrap();
+        assert!(settled.document.retest.as_ref().unwrap().transaction.is_none());
+
+        let (_temp, store, _) = published_store();
+        let restoring = prepare_restoring(&store);
+        let mut changed = tuple();
+        changed.power_limit_raw = Some(changed.power_limit_raw.unwrap() + 25.0);
+        let mut reader = ScriptedReader { reads: vec![Ok(changed)] };
+        assert!(store.settle_retest_restore(&restoring, &mut reader, 2000).is_err());
+        let kept = store.inspect_retest_document().unwrap();
+        assert_eq!(kept.raw, restoring.raw, "a mismatched read never claims a restore");
+        assert_eq!(kept.document.retest.unwrap().transaction.unwrap().phase, RetestPhase::Restoring);
+    }
+
+    #[test]
+    fn no_retest_offer_is_available_without_a_valid_transaction() {
+        assert_eq!(retest_offer_status(Err("unreadable".into()))["state"], json!("blocked"));
+        assert_eq!(retest_offer_status(Ok(None))["state"], json!("unavailable"));
+        let mut document = CheckpointDocument::default();
+        assert_eq!(retest_offer_status(Ok(Some(document.clone())))["state"], json!("unavailable"));
+        document.retest = Some(RetestJournal { consumed_offers: Vec::new(),
+            transaction: Some(RetestTransaction {
+                transaction_id: "txn".into(), consumed_offer: ConsumedOffer { offer_id: "offer".into(), revision: "rev".into() },
+                candidate: TuningCheckpoint {
+                    checkpoint_id: "checkpoint".into(), rung: 1, identity: identity(), binding: binding(1),
+                    tuple: tuple(), pre_sweep_digest: "digest".into(), stability: window(&binding(1), &identity()),
+                    read_before: ReadProvenance::host(&tuple(), &binding(1), 1000),
+                    read_after: ReadProvenance::host(&tuple(), &binding(1), 1000), created_at_ms: 1000,
+                },
+                recovery_provenance: recovery_provenance(RecoveryKind::Journal),
+                run_binding: binding(1), pre_tuple: tuple(),
+                pre_read: ReadProvenance::host(&tuple(), &binding(1), 1000),
+                phase: RetestPhase::Running, committed_success: false,
+                restored_tuple: None, restored_read: None,
+            }) });
+        assert_eq!(retest_offer_status(Ok(Some(document)))["state"], json!("blocked"));
     }
 
     #[test]
