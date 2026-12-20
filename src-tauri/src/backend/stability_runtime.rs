@@ -356,9 +356,19 @@ struct Run {
     id: String,
     state: Mutex<RunState>,
     tick: Mutex<()>,
+    /// Retests retain the original recovery flight until their own settlement.
+    retained_flight: Mutex<Option<RecoveryFlight>>,
     /// The runtime that owns this run, so the finalize task can re-publish and
     /// re-append without taking the run's tick gate.
     inner: std::sync::Weak<RuntimeInner>,
+}
+
+struct PrivateRetestAdmission<'a> {
+    flight: &'a mut Option<RecoveryFlight>,
+    owner: &'a RecoveryOwner,
+    device_key: &'a str,
+    run_id: &'a str,
+    lease: &'a RunnerLease,
 }
 
 /// The revert decision carried by one run. `state` is the documented
@@ -1273,13 +1283,29 @@ impl StabilityRuntime {
     }
 
     pub fn start(&self, payload: &Value) -> Result<Value, String> {
+        self.start_internal(payload, None)
+    }
+
+    /// Host-only retest seam. It is not exposed by `handle` or any bridge
+    /// channel. On refusal the caller still owns `flight`.
+    pub(crate) fn start_private_retest(&self, payload: &Value, flight: &mut Option<RecoveryFlight>,
+        owner: &RecoveryOwner, device_key: &str, run_id: &str, lease: &RunnerLease)
+        -> Result<Value, String> {
+        self.start_internal(payload, Some(PrivateRetestAdmission {
+            flight, owner, device_key, run_id, lease,
+        }))
+    }
+
+    fn start_internal(&self, payload: &Value, mut retest: Option<PrivateRetestAdmission<'_>>) -> Result<Value, String> {
         // A recovery is a GPU write of its own. A new run would sample a card
         // that is still being restored, and could race the reset. The fence
         // stays set even after a timed-out finalize releases its own gate.
         // The refusal names the owner: boot recovery is not a revert.
-        if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
-        if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
-            return Err(REVERT_REFUSAL.into());
+        if retest.is_none() {
+            if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+            if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+                return Err(REVERT_REFUSAL.into());
+            }
         }
         if self.inner.active.lock().map(|slot| slot.is_some()).unwrap_or(true) {
             return Err(ALREADY_ACTIVE.into());
@@ -1317,17 +1343,33 @@ impl StabilityRuntime {
             Some(verdict)
         } else { None };
 
-        let (run, immediate_unavailable) = {
+        let is_retest = retest.is_some();
+        let create_run = || -> Result<(Arc<Run>, bool), String> {
             let mut slot = self.inner.active.lock().map_err(|_| "Stability test lock failed")?;
             if slot.is_some() { return Err(ALREADY_ACTIVE.into()); }
             // The early checks can race a validation assessment. Re-check BOTH
             // gates under the active lock: finish and begin_external_recovery
             // acquire active before they set the gate, so this pair is atomic
             // in that order.
-            if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
-            if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
-                return Err(REVERT_REFUSAL.into());
-            }
+            let flight_slot = if let Some(binding) = retest.as_ref() {
+                let flight = binding.flight.as_ref().ok_or("retest flight is missing")?;
+                let flight_slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+                if !Arc::ptr_eq(&flight.inner, &self.inner) || &flight.owner != binding.owner
+                    || flight_slot.as_ref() != Some(binding.owner) {
+                    return Err("retest flight does not belong to this runtime and owner".into());
+                }
+                if device_key != binding.device_key || binding.run_id != binding.lease.run_id {
+                    return Err("retest binding does not match the request".into());
+                }
+                self.inner.leases.validate(Some(binding.lease)).map_err(|error| error.to_string())?;
+                Some(flight_slot)
+            } else {
+                if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+                if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+                    return Err(REVERT_REFUSAL.into());
+                }
+                None
+            };
             // A cold-start inventory can enrich the same adapter's key shortly
             // after launch. Wait briefly for a match instead of rejecting the
             // Start Test click on a race; the wait is bounded and injectable.
@@ -1361,6 +1403,9 @@ impl StabilityRuntime {
                 None => (json!({"id":Value::Null,"deviceKey":device_key.clone(),"name":Value::Null}), true),
             };
             let immediate_unavailable = missing_target || immediate_unavailable;
+            if is_retest && immediate_unavailable {
+                return Err("retest device is unavailable or changed".into());
+            }
             // Evaluate the TDR policy exactly once for THIS run start. The
             // source is held for the process lifetime, so invalidate its cache
             // first: an in-session registry edit (the consented `tdr-delay`
@@ -1379,8 +1424,9 @@ impl StabilityRuntime {
             let thresholds = resolve_thresholds(&Value::Null);
             let limits = stress_limits(&target_snapshot, &thresholds);
             let run = Arc::new(Run {
-                id: new_run_id(),
+                id: retest.as_ref().map(|binding| binding.run_id.to_owned()).unwrap_or_else(new_run_id),
                 tick: Mutex::new(()),
+                retained_flight: Mutex::new(None),
                 inner: Arc::downgrade(&self.inner),
                 state: Mutex::new(RunState {
                     state: "running",
@@ -1427,7 +1473,7 @@ impl StabilityRuntime {
                     artifact_error_count: 0,
                     artifact_checks: 0,
                     render_faults: Vec::new(),
-                    runner_lease: None,
+                    runner_lease: retest.as_ref().map(|binding| binding.lease.clone()),
                     render_fault_acknowledged: false,
                     liveness_challenge: None,
                     tdr_policy,
@@ -1466,21 +1512,34 @@ impl StabilityRuntime {
                     report: None,
                 }),
             });
+            if let Some(binding) = retest.as_mut() {
+                *run.retained_flight.lock().map_err(|_| "retest flight storage failed")? = binding.flight.take();
+            }
             *slot = Some(run.clone());
-            (run, immediate_unavailable)
+            drop(flight_slot);
+            Ok((run, immediate_unavailable))
+        };
+        // Cancel/revoke already takes the lease coordinator before `active`;
+        // preserve that order while binding the lease to the active slot.
+        let (run, immediate_unavailable) = if is_retest {
+            self.inner.leases.with_action(create_run)?
+        } else {
+            create_run()?
         };
 
         // The run is the unit of runner ownership: issue its lease while it is
         // the active run, so a takeover can never race the issue. A fresh run
         // id cannot be revoked; an error means the lease book is unsettled and
         // the start fails closed instead of running unleased.
-        match self.inner.leases.issue(&run.id) {
-            Ok(lease) => {
-                if let Ok(mut state) = run.state.lock() { state.runner_lease = Some(lease); }
-            }
-            Err(error) => {
-                let _ = self.inner.finish(&run, "unavailable", Some(format!("runner lease refused: {error}")));
-                return Err(format!("stability-run-start refused: {error}"));
+        if !is_retest {
+            match self.inner.leases.issue(&run.id) {
+                Ok(lease) => {
+                    if let Ok(mut state) = run.state.lock() { state.runner_lease = Some(lease); }
+                }
+                Err(error) => {
+                    let _ = self.inner.finish(&run, "unavailable", Some(format!("runner lease refused: {error}")));
+                    return Err(format!("stability-run-start refused: {error}"));
+                }
             }
         }
 
@@ -2551,6 +2610,42 @@ impl RuntimeInner {
 
     fn finish(&self, run: &Arc<Run>, outcome: &'static str, reason: Option<String>) -> Value {
         let _tick = match run.tick.lock() { Ok(guard) => guard, Err(_) => return Value::Null };
+        // Retest settlement is not wired yet. Do not let the ordinary revert
+        // path reacquire its own flight or promote an uncommitted candidate.
+        // Stop the read-only workload, but retain both active slot and guard.
+        let is_retest = run.retained_flight.lock().map(|flight| flight.is_some()).unwrap_or(true);
+        if is_retest {
+            let already_finished = run.state.lock().map(|state| state.finished).unwrap_or(true);
+            if !already_finished {
+                if let Some(workload) = self.workload.as_ref() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workload.stop()));
+                }
+                if let Some(whea) = self.whea.as_ref() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whea.stop()));
+                }
+                if let Some(sysman) = self.sysman.as_ref() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sysman.stop()));
+                }
+                if let Ok(mut state) = run.state.lock() {
+                    state.finished = true;
+                    state.state = if outcome == "aborted" { "aborted" } else { "completed" };
+                    state.outcome = Some(match outcome {
+                        "aborted" => "aborted",
+                        "cancelled" => "cancelled",
+                        _ => "unavailable",
+                    });
+                    if outcome == "aborted" && state.abort_reason.is_none() {
+                        state.abort_reason = reason.clone();
+                    }
+                    state.reason = append_reason(reason.clone(),
+                        "retest settlement is unavailable; recovery remains owned");
+                    state.ended_at = Some(self.clock.now_iso());
+                    state.workload_active = false;
+                }
+                self.publish(run);
+            }
+            return self.status_of(run);
+        }
         // A second finish (cancel after the loop already finished) must return
         // the stored report without stopping the workload again.
         if let Ok(state) = run.state.lock() {
@@ -8467,6 +8562,97 @@ mod tests {
             Ok(_) => panic!("the recovery was admitted while the gate was already owned"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn private_retest_admission_retains_the_exact_flight_and_validates_binding() {
+        let h = default_harness();
+        let other = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        let _other_lease = other.runtime.leases().issue("retest-run").unwrap();
+        let payload = abort_payload("none", false);
+        assert!(!StabilityRuntime::should_handle("stability-run-start-private", false));
+
+        assert!(super::super::recovery_transaction::admit_retest_stability(&other.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).is_err(), "foreign runtime");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &RecoveryOwner::InteractiveReset,
+            "gpu-a", "retest-run", &lease).is_err(), "wrong owner");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-b", "retest-run", &lease).is_err(), "wrong device");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "other-run", &lease).is_err(), "wrong run identity");
+        let stale = RunnerLease { generation: lease.generation + 1, ..lease.clone() };
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &stale).is_err(), "wrong generation");
+        assert!(flight.is_some(), "every refusal returns the same owned flight");
+        assert!(h.runtime.status(None).is_none());
+        assert!(h.runtime.start(&payload).is_err(), "ordinary admission cannot bypass the flight");
+
+        let status = super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        assert_eq!(status["runId"], json!("retest-run"));
+        assert!(flight.is_none(), "the installed run owns the original guard");
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
+        assert!(run.retained_flight.lock().unwrap().is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.start(&payload).is_err());
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).is_err(), "no duplicate admission");
+        let mut foreign_flight = Some(other.runtime.begin_external_recovery(owner.clone()).unwrap());
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload,
+            &mut foreign_flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(foreign_flight.is_some(), "duplicate refusal does not consume another flight");
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        assert_eq!(h.runtime.cancel(None)["outcome"], json!("cancelled"));
+        assert!(h.runtime.inner.active.lock().unwrap().is_some(), "unfinished settlement keeps active");
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+
+        // The fake does not implement settlement; explicitly dispose its
+        // in-memory fixture without claiming a hardware recovery.
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn private_retest_refuses_a_changed_device_or_revoked_lease_without_consuming_flight() {
+        let h = harness(Some(target("gpu-b")), |_| good_sample(), json!({}), None,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        let payload = abort_payload("none", false);
+        assert!(super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &payload, &mut flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(flight.is_some());
+        assert!(h.runtime.status(None).is_none());
+        h.runtime.leases().revoke("retest-run", "takeover", 1).unwrap();
+        assert!(super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &payload, &mut flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(flight.is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn private_retest_cannot_publish_success_before_settlement() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
+        let status = h.runtime.inner.finish(&run, "completed", None);
+        assert_eq!(status["outcome"], json!("unavailable"));
+        assert!(tuning.recorded().is_empty());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
     }
 
     #[test]

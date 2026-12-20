@@ -45,6 +45,20 @@ pub const LOCK_ORDER: &str =
 /// gates and write fence until the decision is durable.
 pub const RECOVERY_TRANSACTION_DEADLINE_MS: u64 = 20_000;
 
+/// Internal retest orchestration seam. This is deliberately not a command or
+/// bridge surface; only the native recovery owner can supply its flight.
+pub(crate) fn admit_retest_stability(
+    runtime: &super::stability_runtime::StabilityRuntime,
+    payload: &Value,
+    flight: &mut Option<super::stability_runtime::RecoveryFlight>,
+    owner: &super::stability_runtime::RecoveryOwner,
+    device_key: &str,
+    run_id: &str,
+    lease: &super::tuning_takeover::RunnerLease,
+) -> Result<Value, String> {
+    runtime.start_private_retest(payload, flight, owner, device_key, run_id, lease)
+}
+
 /// Build a retest-only patch. VRAM is observed but never written: if the
 /// candidate needs a different VRAM value the retest cannot be performed.
 /// Both tuples must cover exactly the same supported axes.
