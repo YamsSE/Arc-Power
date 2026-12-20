@@ -1014,10 +1014,11 @@ read-back are verified by native unit tests with fake hardware. No live GPU,
 WebView2 or driver proof has been performed; a live run remains an approval
 gate.
 
-## Recovered-settings retest (4c Phase 1)
+## Recovered-settings retest
 
 The typed retest contract replaces the notice-derived retest. It is a
-fail-closed status surface, not an enabled recovery path.
+host-owned, explicitly requested retest of one proven LKG tuple, not a
+same-window proof and not generic accepted-tuple recovery.
 
 - **Bridge contract.** The main renderer alone may call
   `recovered-retest-status` (no arguments) and `recovered-retest-start`
@@ -1043,16 +1044,26 @@ fail-closed status surface, not an enabled recovery path.
   then either a durable success marker or a verified restore. A failed or
   unverified restore keeps ownership and blocks tuning. No retest resumes
   automatically after a restart.
-- **No CTA is rendered yet.** The renderer still hides the button:
-  `phaseOneRetest()` returns null, so the restart notice is only a refresh
-  trigger and the legacy notice-derived retest is disabled. The isolated mock
-  fixture can exercise the union (including `available`), but its starts are
-  rejected; production ignores the fixture.
-- **Feasibility conclusion.** Live-window checkpoint proof is NOT
-  established: WHEA has no proven live watermark, and the other producers
-  cannot prove that a cut-off event belongs to the window under test. Without
-  that proof a candidate cannot be bound to the tuple that was actually live,
-  so the retest CTA remains unavailable by design. This is fail-closed, not a
-  missing button: retest functionality may remain unavailable indefinitely.
-  The design record is [ADR 0001](adr/0001-vram-recovery-authority.md); bridge
+- **One action, one shot.** The renderer shows ONE "Re-test recovered
+  settings" action, and only for a host `available` offer. The restart notice
+  is a refresh trigger, never evidence. The confirmation states that an
+  UNVERIFIED HISTORICAL candidate will be re-applied and tested, that success
+  keeps it, and that failure attempts restoration of the freshly captured
+  prior state; it never claims the candidate matches the current GPU. A click
+  is claimed before the confirmation await (a duplicate click is inert), only
+  `offerId`/`revision` are sent, and status is refreshed after start, a
+  restart notice, settlement and a stale rejection. A generation guard drops
+  stale async replies. `blocked`, `unavailable`, `consumed`, `stale`,
+  `committed`, `in_progress` and `recovery_blocked` map to honest text with
+  no action. The isolated mock fixture can exercise the union, but its starts
+  are rejected; production ignores the fixture.
+- **Three separate authorities.** An explicitly requested UNVERIFIED-LKG
+  retest re-applies a historical candidate and runs a fresh validation window
+  on it; it does not claim the original window was live. Checkpoint
+  same-window proof - binding a window to the tuple that was actually live -
+  is still NOT established: WHEA has no proven live watermark and the other
+  producers cannot prove cut-off attribution. Generic accepted-tuple recovery
+  also stays disabled because the host never asserts `mediationComplete`.
+  [ADR 0002](adr/0002-unverified-lkg-retest.md) supersedes
+  [ADR 0001](adr/0001-vram-recovery-authority.md) for this feature; bridge
   details are in [tauri-migration.md](tauri-migration.md).

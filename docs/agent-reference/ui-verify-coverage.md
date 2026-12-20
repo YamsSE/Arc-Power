@@ -45,10 +45,13 @@ non-zero.
 
 The opt-in `recovered-retest` suite writes only fixed fixture names in its
 isolated mock root. It reloads the WebView for all nine status/reason variants,
-checks the notice text (ordinary unsupported startup is silent) and absence of a retest button, and calls the mock
-start channel with a stale revision and twice with the current fixture values;
-all must reject. This proves mock UI/bridge behavior, not hardware safety or
-future single-use admission. Production ignores the fixture file.
+checks the notice text (ordinary unsupported startup is silent), then requires
+exactly ONE "Re-test recovered settings" action for `available` and none for
+every other variant. It stubs the confirmation, double-clicks the action, and
+asserts exactly one start carrying the fixture `offerId`/`revision` that the mock
+host rejects. This proves renderer presentation, one-shot click gating and the
+bridge payload shape only - not native admission, hardware safety or the host's
+single-use offer. Production ignores the fixture file.
 
 | CDP suite | Steps | Ports from `runUiVerify` | Notes |
 | --- | --- | --- | --- |

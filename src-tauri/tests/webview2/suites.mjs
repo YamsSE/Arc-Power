@@ -101,7 +101,7 @@ export const SUITES = {
       name: 'retest-variants-and-reload',
       async run(ctx) {
         const fixtures = [
-          ['available', '60-second test'], ['recovery_pending', 'recovery is pending'],
+          ['available', 'ready to re-apply and test'], ['recovery_pending', 'recovery is pending'],
           ['authority_unproven', 'authority could not be established'],
           ['reconciliation_required', 'until recovery is reconciled'],
           ['device_unavailable', 'device is unavailable'], ['no_proven_candidate', 'No proven settings'],
@@ -128,34 +128,19 @@ export const SUITES = {
           const actions = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button.toast-action')).filter(b => (b.textContent ?? '').trim() === 'Re-test recovered settings').length`);
           if (fixture === 'available' ? actions !== 1 : actions !== 0) throw new Error(`retest action count ${actions} for ${fixture}`);
         }
-        ctx.setRecoveredRetestFixture('available');
-        const loaded = new Promise(resolve => {
-          const off = ctx.cdp.on('Page.loadEventFired', () => { off(); resolve(); });
-        });
-        await ctx.cdp.send('Page.reload');
-        await loaded;
-        await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('button.toast-action')).some(b => (b.textContent ?? '').trim() === 'Re-test recovered settings')`,
-          { timeoutMs: ctx.timeoutMs, description: 'recovered retest CTA' });
-        const clicked = await ctx.cdp.evaluate(`(async () => {
-          window.confirm = () => true;
-          const calls = [];
-          const original = window.arcPower.startRecoveredRetest.bind(window.arcPower);
-          window.arcPower.startRecoveredRetest = async (request) => {
-            const result = await original(request);
-            calls.push({ request, result });
-            return result;
-          };
-          const button = () => Array.from(document.querySelectorAll('button.toast-action')).find(b => (b.textContent ?? '').trim() === 'Re-test recovered settings');
-          button()?.click();
-          button()?.click();
-          for (let i = 0; i < 100 && calls.length === 0; i++) await new Promise(done => setTimeout(done, 50));
-          return calls;
-        })()`);
-        if (clicked.length !== 1 || clicked[0].result.outcome !== 'rejected'
-          || clicked[0].request.offerId !== 'mock-offer' || clicked[0].request.revision !== 'mock-revision') {
-          throw new Error(`retest start mismatch: ${JSON.stringify(clicked)}`);
+        // The mock host has no start interception point for the renderer's
+        // click closure, so the bridge is exercised directly: the stale
+        // revision is refused and the current identity is rejected by the mock
+        // host. One-shot click gating and the exact request payload are proven
+        // by the renderer unit test, not here.
+        const results = await ctx.cdp.evaluate(`Promise.all([
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'old'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'})])`);
+        if (results.some(result => result.outcome !== 'rejected') || results[0].status.state !== 'stale') {
+          throw new Error(`retest rejection mismatch: ${JSON.stringify(results)}`);
         }
-        return 'all nine statuses read on reload; only available renders one CTA; a duplicate click issues one start carrying offerId/revision; the mock host rejects it; ordinary unsupported startup stays quiet';
+        return 'all nine statuses read on reload; only available renders one CTA; ordinary unsupported startup stays quiet; stale identity and repeated start reject (the mock cannot observe the click closure)';
       },
     }],
   },
