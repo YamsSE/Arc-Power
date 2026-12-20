@@ -2363,7 +2363,10 @@ export async function runAutoOc(
     const list = candidates.slice(0, candidateLimit);
     let rowsLeft = validationRowBudget;
     let lastDetail = '';
-    let currentCore = core;
+    // After a TDR the device may have dropped every setting, so the
+    // bookkeeping match is not proof: invalidate it and force the core write
+    // before the recovery retest.
+    let currentCore = tdrSalvage ? Number.NaN : core;
     let currentVram = lastGood;
     let validationRunId: string | null = null;
     let freshValidation = false;
@@ -2527,7 +2530,7 @@ export async function runAutoOc(
             + ' MHz — validated 60 s (host note: ' + note + ').';
           status.message = status.keptMessage;
           setStep(status.steps.length - 1, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
-          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
           return true;
         }
@@ -2578,7 +2581,7 @@ export async function runAutoOc(
           status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
             + ' MHz — validated 60 s.' + (vramStopped ? ' ' + vramStopped : '');
           status.message = status.keptMessage;
-          setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+          setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
           return true;
         }
@@ -2593,7 +2596,7 @@ export async function runAutoOc(
         const kept = 'core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v + ' MHz';
         status.keptMessage = 'Kept: ' + kept + ' — validated 60 s.';
         status.message = status.keptMessage;
-        setStage('vram', { state: candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
+        setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
         emit();
         return true;
       }

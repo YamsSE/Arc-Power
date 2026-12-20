@@ -1976,6 +1976,19 @@ export async function runVfUndervolt(
      * the caller break the ladder and re-validate the PRIOR verified tuple;
      * the failed rung is never retried and never claimed stable.
      */
+    /** The failed rung's own causes, with the TDR cause kept (never dropped). */
+    const tdrRowCauses = (window: Awaited<ReturnType<typeof runWindow>>): RowCause[] => {
+      const causes = [...(window.causes ?? [])];
+      if (!causes.some((cause) => cause.kind === 'tdr')) causes.push({ kind: 'tdr' });
+      return causes;
+    };
+    /** A second fatal during the recovery retest still names the first one. */
+    const secondFatal = (fatalDetail: string): string => {
+      const salvage = tdrSalvageEvidence();
+      return salvage
+        ? salvage.detail + ' The recovery retest hit another fatal event: ' + fatalDetail
+        : fatalDetail;
+    };
     const attemptTdrSalvage = async (step: number, priorGood: number, detail: string): Promise<
       { recovered: true } | { recovered: false; reason: string }> => {
       const recovery = await awaitTdrRecovery({
@@ -2062,14 +2075,14 @@ export async function runVfUndervolt(
               const salvage = await attemptTdrSalvage(step, priorGood, detail);
               if (salvage.recovered) {
                 rowState(index, {
-                  ...window, state: 'failed', vramMhz: step, causes: [{ kind: 'tdr' }],
+                  ...window, state: 'failed', vramMhz: step, causes: tdrRowCauses(window),
                   detail: detail + ' ' + tdrSalvageCapNote({ failedMhz: step, cappedMhz: priorGood })
                     + ' Retesting the last verified tuple for ' + VF_UNDERVOLT_VALIDATION_SEC + ' s.',
                 });
                 break;
               }
               const unrecovered = detail + ' Recovery was not verified: ' + clause(salvage.reason) + '.';
-              rowState(index, { ...window, state: 'failed', vramMhz: step, causes: [{ kind: 'tdr' }], detail: unrecovered });
+              rowState(index, { ...window, state: 'failed', vramMhz: step, causes: tdrRowCauses(window), detail: unrecovered });
               throw new Error(unrecovered);
             }
             rowState(index, { ...window, state: 'failed', vramMhz: step, detail });
@@ -2413,7 +2426,7 @@ export async function runVfUndervolt(
       }
       if (window.tdr || window.sharedCause === 'thermal'
         || [...window.causes, ...window.sharedCauses].some((cause) => cause.kind === 'whea')) {
-        const detail = window.fatal ?? 'A fatal hardware event ended combined validation.';
+        const detail = secondFatal(window.fatal ?? 'A fatal hardware event ended combined validation.');
         rowState(validationIndex, { ...window, state: 'failed', detail, hostTerminal: windowTerminal });
         throw new Error(detail);
       }
@@ -2477,7 +2490,7 @@ export async function runVfUndervolt(
         }
         if (retest.tdr || retest.sharedCause === 'thermal'
           || [...retest.causes, ...retest.sharedCauses].some((cause) => cause.kind === 'whea')) {
-          const detail = retest.fatal ?? 'A fatal hardware event ended the validation retest.';
+          const detail = secondFatal(retest.fatal ?? 'A fatal hardware event ended the validation retest.');
           rowState(validationIndex, { ...retest, state: 'failed', detail, hostTerminal: retestTerminal });
           throw new Error(detail);
         }

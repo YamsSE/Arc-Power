@@ -72,12 +72,17 @@ const safeRecovery = () => ({
 });
 
 test('VRAM TDR with a verified recovery re-validates the prior tuple as a capped result', async () => {
-  const { status, retestCount, saved, restored } = await scenario(['passed'], { tdrRecovery: safeRecovery });
+  const { status, retestCount, saved, restored, recoveryCoreApplies } = await scenario(['passed'], { tdrRecovery: safeRecovery });
   assert.equal(status.phase, 'completed', status.message);
   assert.equal(status.resultReady, true);
   assert.equal(status.vramEffectiveMhz, 2400);
   assert.equal(saved, 0);
   assert.equal(restored, false);
+  // The device may have dropped its settings in the reset: the claimed core
+  // offset is re-applied and verified before the recovery retest.
+  assert.ok(recoveryCoreApplies >= 1, 'core was re-applied after the salvage');
+  // A salvaged VRAM stage is a recovered step-back, never a clean pass.
+  assert.equal(status.stages.find((stage) => stage.stage === 'vram').state, 'held');
   assert.equal(status.validated, true);
   assert.ok(status.steps.some((row) => row.finalValidation && row.state === 'passed'), 'the prior tuple was retested in a fresh validation session');
   const failed = status.steps.find((row) => row.stage === 'vram' && row.value === 2500);
@@ -85,6 +90,13 @@ test('VRAM TDR with a verified recovery re-validates the prior tuple as a capped
   assert.match(failed.detail ?? '', /2500/);
   assert.match(status.keptMessage ?? '', /capped at the last verified 2400 MHz/);
   assert.match(status.keptMessage ?? '', /not a pass/);
+});
+
+test('a salvaged VRAM stage stays held, never passed', async () => {
+  const { status } = await scenario(['passed'], { tdrRecovery: safeRecovery, vramSteps: [2500, 2550], tdrAt: 2550 });
+  assert.equal(status.phase, 'completed', status.message);
+  assert.equal(status.vramEffectiveMhz, 2500);
+  assert.equal(status.stages.find((stage) => stage.stage === 'vram').state, 'held');
 });
 
 test('VRAM TDR never continues the ladder past the failed rung', async () => {

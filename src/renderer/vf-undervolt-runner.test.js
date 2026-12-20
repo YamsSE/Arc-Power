@@ -5,7 +5,7 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, renderFaultInValidationRetest = false, noopAfterVram = null, tdrRecovery = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, renderFaultInValidationRetest = false, noopAfterVram = null, tdrRecovery = null, driverFaultAt = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   let noopServed = false;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
@@ -62,7 +62,7 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
           ? run.polls * 2 : run.polls * 10,
         tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
         artifactErrorCount: candidateArtifact || softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
-        thresholdBreaches: 0, driverFaultCount: 0, gpuClockMhz: 1800, gpuVoltageV: null,
+        thresholdBreaches: 0, driverFaultCount: driverFaultAt !== null && vram === driverFaultAt && inWindow ? 1 : 0, gpuClockMhz: 1800, gpuVoltageV: null,
         tempC: candidateThermal || (failed && fatal === 'thermal') ? 100 : 60, vramTempC: 70, vramClockMhz: vram,
         workloadUniqueBytes: run.polls * 2e12, vramAllocationComplete: true, curveSamples: ring };
     },
@@ -212,6 +212,24 @@ test('VF VRAM TDR recovery retest failure aborts with the fatal reason', async (
   assert.equal(result.phase, 'failed');
   assert.match(result.fatal ?? '', /Fatal hardware event during VRAM 2425 MHz/);
   assert.equal(harness.saves.length, 0);
+});
+
+test('VF VRAM TDR salvage keeps the window causes beside the TDR cause', async () => {
+  const harness = rig({ failAt: 2425, fatal: 'tdr', driverFaultAt: 2425, tdrRecovery: recoveredProbe });
+  const result = await runVfUndervolt(harness.api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  const failed = result.rows.find((row) => row.kind === 'vram' && row.vramMhz === 2425);
+  const kinds = failed.causes.map((cause) => cause.kind);
+  assert.ok(kinds.includes('driver-fault'), JSON.stringify(kinds));
+  assert.ok(kinds.includes('tdr'), JSON.stringify(kinds));
+});
+
+test('VF second TDR during the recovery retest names the original salvage', async () => {
+  const harness = rig({ failAt: 2425, fatal: 'tdr', tdrRecovery: recoveredProbe, fatalValidationAt: 1 });
+  const result = await runVfUndervolt(harness.api, options);
+  assert.equal(result.phase, 'failed');
+  assert.match(result.fatal ?? '', /Fatal hardware event during VRAM 2425 MHz/);
+  assert.match(result.fatal ?? '', /another fatal event/i);
 });
 
 test('VF baseline TDR is fatal before any tuning candidate', async () => {
