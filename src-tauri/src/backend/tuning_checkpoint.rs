@@ -1324,11 +1324,8 @@ pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String
     let Some(document) = document else {
         return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
     };
-    match document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
-        Some(transaction) if transaction.phase == RetestPhase::Restoring =>
-            return serde_json::json!({"state":"blocked","reason":"recovery_pending"}),
-        Some(_) => return serde_json::json!({"state":"blocked","reason":"reconciliation_required"}),
-        None => {}
+    if let Some(transaction) = document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()) {
+        return retest_phase_status(transaction.phase, transaction.restored_read.is_some());
     }
     let Some(candidate) = document.last_passing.as_ref() else {
         return serde_json::json!({"state":"unavailable","reason":"no_proven_candidate"});
@@ -1345,6 +1342,22 @@ pub fn retest_offer_status(checkpoint: Result<Option<CheckpointDocument>, String
         return serde_json::json!({"state":"stale"});
     }
     serde_json::json!({"state":"available","offerId":offer.offer_id,"revision":offer.revision})
+}
+
+/// The honest status of one durable retest phase. A reload maps the same
+/// persisted phase to the same answer; nothing here claims success before the
+/// committed marker exists.
+pub fn retest_phase_status(phase: RetestPhase, restored_read: bool) -> Value {
+    match phase {
+        RetestPhase::Intent | RetestPhase::Applying | RetestPhase::Running =>
+            serde_json::json!({"state":"in_progress","phase":match phase {
+                RetestPhase::Intent => "intent", RetestPhase::Applying => "applying", _ => "running" }}),
+        RetestPhase::CommittedSuccess => serde_json::json!({"state":"committed"}),
+        RetestPhase::Restoring if restored_read =>
+            serde_json::json!({"state":"recovery_blocked","reason":"restore_verified_pending_clear"}),
+        RetestPhase::Restoring =>
+            serde_json::json!({"state":"recovery_blocked","reason":"recovery_pending"}),
+    }
 }
 
 /// Gates a retest offer must satisfy. `candidate_eligible` covers the host LKG
@@ -2552,6 +2565,22 @@ mod tests {
     }
 
     #[test]
+    fn durable_phases_map_honestly_and_never_claim_success_early() {
+        assert_eq!(retest_phase_status(RetestPhase::Intent, false),
+            json!({"state":"in_progress","phase":"intent"}));
+        assert_eq!(retest_phase_status(RetestPhase::Applying, false),
+            json!({"state":"in_progress","phase":"applying"}));
+        assert_eq!(retest_phase_status(RetestPhase::Running, false),
+            json!({"state":"in_progress","phase":"running"}));
+        assert_eq!(retest_phase_status(RetestPhase::CommittedSuccess, false),
+            json!({"state":"committed"}));
+        assert_eq!(retest_phase_status(RetestPhase::Restoring, false),
+            json!({"state":"recovery_blocked","reason":"recovery_pending"}));
+        assert_eq!(retest_phase_status(RetestPhase::Restoring, true),
+            json!({"state":"recovery_blocked","reason":"restore_verified_pending_clear"}));
+    }
+
+    #[test]
     fn host_offer_is_durable_identical_on_reread_and_stale_after_a_write() {
         let (_temp, store, _) = published_store();
         let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
@@ -2583,6 +2612,8 @@ mod tests {
             &binding(offer.write_generation), &recovery, &mut reader, 1000).unwrap();
         let journal = intent.document.retest.clone().unwrap();
         assert!(journal.offer.is_none());
+        assert_eq!(retest_offer_status(Ok(Some(intent.document.clone())), proven_gates()),
+            json!({"state":"in_progress","phase":"intent"}), "consumed is never offered again");
         assert!(journal.consumed_offers.contains(&ConsumedOffer { offer_id: offer.offer_id.clone(), revision: offer.revision.clone() }));
         // Duplicate: the offer is gone and the pair is already consumed.
         let mut reader = ScriptedReader { reads: vec![Ok(tuple())] };
