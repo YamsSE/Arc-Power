@@ -5,7 +5,7 @@ import { runVfUndervolt } from './vf-undervolt-runner.ts';
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, noopAfterVram = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, renderFaultInValidationRetest = false, noopAfterVram = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   let noopServed = false;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
@@ -40,7 +40,13 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
       const terminal = run.validation && time - run.start >= run.seconds * 1000;
       return { state: fatalNow || softNow ? 'aborted' : terminal ? 'completed' : 'running', outcome: fatalNow ? 'tdr' : softNow ? 'artifact' : terminal ? 'passed' : null,
         abortReason: fatalNow ? 'tdr' : softNow ? 'artifact-error' : null,
-        renderFaults: renderFaultAt !== null && vram === renderFaultAt && renderInWindow
+        // The validation coverage retest runs on a FRESH validation session
+        // (validationIndex 2), so a retest-only fault is keyed to that session
+        // and to a few polls into it - never to the initial validation window.
+        renderFaults: renderFaultAt !== null && vram === renderFaultAt
+          && (renderFaultInValidationRetest
+            ? run.validation && run.validationIndex >= 2 && run.polls >= 3
+            : renderInWindow)
           ? [{ kind: 'gpu-process-exited', at: time, runId: id }] : [],
         // The fake polls once per simulated second; a real memory-bound
         // submission is ~128 ms, so model ~10 submissions per poll. A healthy
@@ -375,13 +381,13 @@ test('VF WebView2 GPU-process exit during the VRAM coverage retest is never adop
 });
 
 test('VF WebView2 GPU-process exit during the validation coverage retest refuses the result', async () => {
-  const { api } = rig({ lowChecksInValidation: true, renderFaultAt: 2450, renderFaultAfterPolls: 45 });
+  const { api } = rig({ lowChecksInValidation: true, renderFaultAt: 2450, renderFaultInValidationRetest: true });
   const result = await runVfUndervolt(api, options);
   assert.notEqual(result.phase, 'completed');
   assert.equal(result.resultReady, false);
   const validation = result.rows.find((entry) => entry.kind === 'validation' && entry.renderFault);
   assert.equal(validation?.state, 'unverified', JSON.stringify(validation));
-  assert.match(validation?.detail ?? '', /coverage retest|refused/i);
+  assert.match(validation?.detail ?? '', /during the coverage retest/i);
 });
 
 test('VF driver no-op with a normalized/lower live curve is classified and validated', async () => {
