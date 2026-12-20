@@ -1493,6 +1493,106 @@ pub fn retest_candidate_eligibility(facts: &RetestEligibility) -> Result<(), Ret
     }
 }
 
+/// What a boot reconciliation knows about the Auto-OC journal beside a retest
+/// record. A pending or unreadable journal is never overruled by a retest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootJournalEvidence {
+    None,
+    /// A pending journal still owns the card; its recovery must settle first.
+    Pending { run_id: Option<String> },
+    /// A settled journal is still present and names a run.
+    Settled { run_id: Option<String> },
+    Unreadable,
+}
+
+/// The durable retest transaction projected for a boot decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BootRetestTransaction {
+    pub run_id: String,
+    pub phase: RetestPhase,
+    pub restored_read: bool,
+    pub pre_tuple: RawTuple,
+    /// The checkpoint device key still resolves to one physical adapter.
+    pub device_match: bool,
+}
+
+/// Everything boot inspected before deciding what to do with a retest record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BootRetestEvidence {
+    /// False when the checkpoint sidecar exists but cannot be read/validated.
+    pub document_readable: bool,
+    pub transaction: Option<BootRetestTransaction>,
+    pub journal: BootJournalEvidence,
+    /// An unresolved takeover record owns the same evidence.
+    pub takeover_blocks: bool,
+}
+
+/// Why boot will not act on a retest record. The record is preserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRetestBlock {
+    Unreadable,
+    Conflict,
+    DeviceMismatch,
+    AmbiguousRestore,
+}
+
+impl BootRetestBlock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "retest-record-unreadable",
+            Self::Conflict => "retest-recovery-conflict",
+            Self::DeviceMismatch => "retest-device-mismatch",
+            Self::AmbiguousRestore => "retest-restore-ambiguous",
+        }
+    }
+}
+
+/// What boot may do with the inspected retest record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRetestAction {
+    Nothing,
+    /// Uncommitted work: restore the recorded pre-tuple and settle.
+    RestorePreTuple,
+    /// Already committed or verified-restored: clear only the exact record.
+    ClearCommitted,
+    Block(BootRetestBlock),
+}
+
+/// Decide the boot action without touching hardware. Precedence is evidence
+/// first: an unreadable record, an unresolved journal or takeover, then the
+/// transaction's own state. Nothing is guessed.
+pub fn boot_retest_action(evidence: &BootRetestEvidence) -> BootRetestAction {
+    if !evidence.document_readable || evidence.journal == BootJournalEvidence::Unreadable {
+        return BootRetestAction::Block(BootRetestBlock::Unreadable);
+    }
+    // A pending journal owns the card; its recovery must settle first.
+    if matches!(evidence.journal, BootJournalEvidence::Pending { .. }) {
+        return BootRetestAction::Block(BootRetestBlock::Conflict);
+    }
+    if evidence.takeover_blocks {
+        return BootRetestAction::Block(BootRetestBlock::Conflict);
+    }
+    let Some(transaction) = evidence.transaction.as_ref() else { return BootRetestAction::Nothing };
+    if !transaction.device_match {
+        return BootRetestAction::Block(BootRetestBlock::DeviceMismatch);
+    }
+    if let BootJournalEvidence::Settled { run_id: Some(run_id) } = &evidence.journal {
+        // A settled journal for another run is an old record that must not
+        // overwrite this candidate; keep both and require reconciliation.
+        if run_id != &transaction.run_id {
+            return BootRetestAction::Block(BootRetestBlock::Conflict);
+        }
+    }
+    match transaction.phase {
+        RetestPhase::CommittedSuccess => BootRetestAction::ClearCommitted,
+        // The restore was already verified but its clear did not land: clear
+        // the exact record, never restore again.
+        RetestPhase::Restoring if transaction.restored_read => BootRetestAction::ClearCommitted,
+        RetestPhase::Intent | RetestPhase::Applying | RetestPhase::Running
+            | RetestPhase::Restoring => BootRetestAction::RestorePreTuple,
+    }
+}
+
 /// Everything the host observed for one candidate rung. Constructed natively;
 /// the renderer supplies none of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -2613,6 +2713,70 @@ mod tests {
     fn proven_gates() -> RetestOfferGates {
         RetestOfferGates { recovery_settled_verified: true, pre_tuple_complete: true,
             flight_free: true, admission_proven: true, candidate_eligible: true }
+    }
+
+    fn boot_transaction(phase: RetestPhase, restored_read: bool) -> BootRetestTransaction {
+        BootRetestTransaction {
+            run_id: "retest-run".into(), phase, restored_read,
+            pre_tuple: tuple(), device_match: true,
+        }
+    }
+
+    fn boot_evidence(phase: RetestPhase) -> BootRetestEvidence {
+        BootRetestEvidence {
+            document_readable: true, transaction: Some(boot_transaction(phase, false)),
+            journal: BootJournalEvidence::None, takeover_blocks: false,
+        }
+    }
+
+    #[test]
+    fn boot_restores_uncommitted_records_and_only_clears_committed_ones() {
+        for phase in [RetestPhase::Intent, RetestPhase::Applying, RetestPhase::Running] {
+            assert_eq!(boot_retest_action(&boot_evidence(phase)), BootRetestAction::RestorePreTuple, "{phase:?}");
+        }
+        // A recorded restore without its clear is settled already.
+        assert_eq!(boot_retest_action(&BootRetestEvidence {
+            transaction: Some(boot_transaction(RetestPhase::Restoring, true)),
+            ..boot_evidence(RetestPhase::Restoring) }), BootRetestAction::ClearCommitted);
+        assert_eq!(boot_retest_action(&BootRetestEvidence {
+            transaction: Some(boot_transaction(RetestPhase::Restoring, false)),
+            ..boot_evidence(RetestPhase::Restoring) }), BootRetestAction::RestorePreTuple);
+        assert_eq!(boot_retest_action(&boot_evidence(RetestPhase::CommittedSuccess)),
+            BootRetestAction::ClearCommitted);
+        // Nothing recorded means nothing is touched.
+        assert_eq!(boot_retest_action(&BootRetestEvidence {
+            transaction: None, ..boot_evidence(RetestPhase::Running) }), BootRetestAction::Nothing);
+    }
+
+    #[test]
+    fn boot_never_guesses_precedence_between_conflicting_records() {
+        // Unreadable document or journal preserves everything and blocks.
+        for evidence in [
+            BootRetestEvidence { document_readable: false, ..boot_evidence(RetestPhase::Running) },
+            BootRetestEvidence { journal: BootJournalEvidence::Unreadable, ..boot_evidence(RetestPhase::Running) },
+        ] {
+            assert_eq!(boot_retest_action(&evidence), BootRetestAction::Block(BootRetestBlock::Unreadable));
+        }
+        // A pending journal, an unresolved takeover, or an old settled journal
+        // for another run is a conflict, never a precedence guess.
+        for evidence in [
+            BootRetestEvidence { journal: BootJournalEvidence::Pending { run_id: Some("retest-run".into()) },
+                ..boot_evidence(RetestPhase::Running) },
+            BootRetestEvidence { takeover_blocks: true, ..boot_evidence(RetestPhase::CommittedSuccess) },
+            BootRetestEvidence { journal: BootJournalEvidence::Settled { run_id: Some("other-run".into()) },
+                ..boot_evidence(RetestPhase::Running) },
+        ] {
+            assert_eq!(boot_retest_action(&evidence), BootRetestAction::Block(BootRetestBlock::Conflict));
+        }
+        // The same run's settled journal is not a conflict.
+        assert_eq!(boot_retest_action(&BootRetestEvidence {
+            journal: BootJournalEvidence::Settled { run_id: Some("retest-run".into()) },
+            ..boot_evidence(RetestPhase::Running) }), BootRetestAction::RestorePreTuple);
+        // A changed adapter never authorizes a restore.
+        let mut changed = boot_evidence(RetestPhase::Running);
+        changed.transaction.as_mut().unwrap().device_match = false;
+        assert_eq!(boot_retest_action(&changed), BootRetestAction::Block(BootRetestBlock::DeviceMismatch));
+        assert_eq!(BootRetestBlock::Conflict.as_str(), "retest-recovery-conflict");
     }
 
     #[test]

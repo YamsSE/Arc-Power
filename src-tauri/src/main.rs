@@ -1897,7 +1897,26 @@ impl Broker {
                         "An Auto-OC sweep journal is pending; the saved profile was not applied.",
                     );
                 } else {
-                    host_boot_apply(&boot_broker, &boot_app);
+                    // A durable retest record is reconciled BEFORE any profile
+                    // apply: an uncommitted one is restored and settled, a
+                    // committed one is only cleared, and a conflict blocks.
+                    match native_checkpoint::reconcile_boot_retest(&boot_broker, false) {
+                        Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
+                            eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
+                            set_boot_apply_failure(
+                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                                "Recovered-settings retest recovery is required; the saved profile was not applied.",
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("[retest] boot reconciliation failed: {error}");
+                            set_boot_apply_failure(
+                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                                "Recovered-settings retest recovery could not be verified; the saved profile was not applied.",
+                            );
+                        }
+                        Ok(_) => { host_boot_apply(&boot_broker, &boot_app); }
+                    }
                 }
                 // Attach the recovery evidence to whatever terminal report the
                 // boot path published. With no pending record this is `none`:
@@ -1915,10 +1934,25 @@ impl Broker {
                 boot_broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         } else {
-            // No native boot recovery runs in this host, so the admission window
-            // closes here instead of refusing starts for work that never happens.
-            drop(boot_session);
-            broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            // This branch runs no native boot profile apply, but it must not
+            // skip an unresolved retest record: reconcile under the held boot
+            // gate and keep the gate when the record is blocked or unverified.
+            let boot_broker = broker.clone();
+            std::thread::spawn(move || {
+                let held = boot_session.is_some();
+                match native_checkpoint::reconcile_boot_retest(&boot_broker, held) {
+                    Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
+                        eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
+                        std::mem::forget(boot_session);
+                    }
+                    Err(error) => {
+                        eprintln!("[retest] boot reconciliation failed: {error}");
+                        std::mem::forget(boot_session);
+                    }
+                    _ => drop(boot_session),
+                }
+                boot_broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
         }
         if broker.recording_status_pill.is_some() {
             // The compatibility broker waits for this ownership signal before
@@ -9147,4 +9181,28 @@ mod tests {
         assert!(recovery < apply, "the pending journal is restored before the saved profile");
         assert!(body.contains("report.recovery = Some(boot_recovery_evidence("),
             "the terminal report carries the recovery evidence");
+    }
+
+    #[test]
+    fn boot_reconciles_the_retest_record_in_both_branches_before_any_profile_apply() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("let journal_pending = boot_broker.native_store.auto_oc_journal().pending();")
+            .expect("boot pending check");
+        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, false)")
+            .map(|offset| start + offset).expect("owner reconcile");
+        let apply = source[start..].find("host_boot_apply(&boot_broker, &boot_app)")
+            .map(|offset| start + offset).expect("profile apply");
+        assert!(retest < apply, "the retest record is reconciled before the saved profile");
+        // The non-owner branch must reconcile under its held boot gate and keep
+        // that gate when the record is blocked or its restore is unverified.
+        let branch_start = source.find("// This branch runs no native boot profile apply")
+            .expect("non-owner branch");
+        let branch_end = source[branch_start..].find("maintenance_native_boot_ready")
+            .map(|offset| branch_start + offset).expect("non-owner ready");
+        let branch = &source[branch_start..branch_end];
+        assert!(branch.contains("reconcile_boot_retest(&boot_broker, held)"),
+            "the non-owner branch participates in the retest gate");
+        assert_eq!(branch.matches("std::mem::forget(boot_session)").count(), 2,
+            "a blocked or unverified record keeps the boot gate");
     }}

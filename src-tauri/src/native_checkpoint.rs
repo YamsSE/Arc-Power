@@ -200,6 +200,219 @@ fn retest_status_with_live_gates(broker: &std::sync::Arc<crate::Broker>) -> Valu
     tuning_checkpoint::retest_offer_status(checkpoint, gates)
 }
 
+/// Host seam for one boot retest reconciliation. The production implementation
+/// binds the Broker; tests drive it with fakes so every branch is provable
+/// without hardware.
+pub trait BootRetestIo {
+    fn evidence(&mut self) -> arc_power_tauri::backend::tuning_checkpoint::BootRetestEvidence;
+    fn restore_pre_tuple(&mut self, pre: &arc_power_tauri::backend::tuning_checkpoint::RawTuple)
+        -> Result<(), String>;
+    fn settle_restore(&mut self) -> Result<(), String>;
+    fn clear_exact(&mut self) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRetestOutcome {
+    Nothing,
+    Restored,
+    Cleared,
+    Blocked(arc_power_tauri::backend::tuning_checkpoint::BootRetestBlock),
+}
+
+/// Run the boot decision over an injected host. Only an exact, readable record
+/// is acted on; anything conflicting or unreadable is preserved and blocked.
+pub fn run_boot_retest_reconciliation(io: &mut dyn BootRetestIo) -> Result<BootRetestOutcome, String> {
+    use arc_power_tauri::backend::tuning_checkpoint::{boot_retest_action, BootRetestAction};
+    let evidence = io.evidence();
+    match boot_retest_action(&evidence) {
+        BootRetestAction::Nothing => Ok(BootRetestOutcome::Nothing),
+        BootRetestAction::Block(block) => Ok(BootRetestOutcome::Blocked(block)),
+        BootRetestAction::ClearCommitted => {
+            io.clear_exact()?;
+            Ok(BootRetestOutcome::Cleared)
+        }
+        BootRetestAction::RestorePreTuple => {
+            let pre = evidence.transaction
+                .ok_or("the retest transaction disappeared before its restore")?.pre_tuple;
+            io.restore_pre_tuple(&pre)?;
+            io.settle_restore()?;
+            Ok(BootRetestOutcome::Restored)
+        }
+    }
+}
+
+/// What the Auto-OC journal says beside a retest record at boot.
+fn boot_journal_evidence(store: &arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore)
+    -> arc_power_tauri::backend::tuning_checkpoint::BootJournalEvidence {
+    use arc_power_tauri::backend::{
+        auto_oc,
+        auto_oc_journal::{inspect_pending, PendingJournal},
+        tuning_checkpoint::BootJournalEvidence,
+    };
+    match inspect_pending(store) {
+        PendingJournal::None => BootJournalEvidence::None,
+        PendingJournal::Unreadable(_) => BootJournalEvidence::Unreadable,
+        PendingJournal::Exact(journal) => {
+            let run_id = Some(journal.run_id.clone());
+            if auto_oc::journal_pending(&journal) {
+                BootJournalEvidence::Pending { run_id }
+            } else {
+                BootJournalEvidence::Settled { run_id }
+            }
+        }
+    }
+}
+
+/// Production boot reconciliation: identity-bound reads and the ordinary
+/// retest gates, no new write path.
+struct BrokerBootRetestIo<'a> {
+    broker: &'a std::sync::Arc<crate::Broker>,
+    inspected: Option<arc_power_tauri::backend::tuning_checkpoint::InspectedCheckpoint>,
+    target: Option<RecoveryTarget>,
+    restoring: Option<arc_power_tauri::backend::tuning_checkpoint::InspectedCheckpoint>,
+}
+
+impl BootRetestIo for BrokerBootRetestIo<'_> {
+    fn evidence(&mut self) -> arc_power_tauri::backend::tuning_checkpoint::BootRetestEvidence {
+        use arc_power_tauri::backend::tuning_checkpoint::{BootRetestEvidence, BootRetestTransaction};
+        let checkpoint = self.broker.native_store.tuning_checkpoint();
+        let journal = boot_journal_evidence(self.broker.native_store.auto_oc_journal());
+        let unreadable = BootRetestEvidence {
+            document_readable: false, transaction: None,
+            journal: journal.clone(), takeover_blocks: false,
+        };
+        match checkpoint.read() {
+            Ok(None) => return BootRetestEvidence {
+                document_readable: true, transaction: None, journal, takeover_blocks: false },
+            Ok(Some(_)) => {}
+            Err(_) => return unreadable,
+        }
+        let inspected = match checkpoint.inspect_retest_document() {
+            Ok(inspected) => inspected,
+            Err(_) => return unreadable,
+        };
+        let takeover_blocks = inspected.document.takeover.as_ref()
+            .is_some_and(|takeover| takeover.blocks_tuning());
+        let transaction = match inspected.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref()) {
+            Some(transaction) => {
+                // The durable device key must still resolve to one adapter.
+                let device_key = transaction.candidate.identity.device_key.clone();
+                let resolved = RecoveryTarget::resolve(&device_key).ok();
+                let device_match = resolved.as_ref().is_some_and(|target| target.device_key() == device_key);
+                if device_match { self.target = resolved; }
+                Some(BootRetestTransaction {
+                    run_id: transaction.run_binding.run_id.clone(),
+                    phase: transaction.phase,
+                    restored_read: transaction.restored_read.is_some(),
+                    pre_tuple: transaction.pre_tuple.clone(),
+                    device_match,
+                })
+            }
+            None => None,
+        };
+        self.inspected = Some(inspected);
+        BootRetestEvidence { document_readable: true, transaction, journal, takeover_blocks }
+    }
+
+    fn restore_pre_tuple(&mut self, pre: &arc_power_tauri::backend::tuning_checkpoint::RawTuple)
+        -> Result<(), String> {
+        use arc_power_tauri::backend::tuning_checkpoint::RetestPhase;
+        let inspected = self.inspected.clone().ok_or("no retest record was inspected")?;
+        let store = self.broker.native_store.tuning_checkpoint();
+        let current = store.inspect_retest_document()?;
+        if current.document != inspected.document {
+            return Err("the retest record changed; reconciliation required".into());
+        }
+        let phase = current.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
+            .map(|transaction| transaction.phase).ok_or("no retest transaction")?;
+        let restoring = if phase == RetestPhase::Restoring {
+            current
+        } else {
+            store.transition_retest(&current, RetestPhase::Restoring)?
+        };
+        let target = self.target.clone().ok_or("the retest adapter is unavailable")?;
+        let broker = self.broker;
+        with_retest_gates(broker, |held| {
+            let mut io = GatedTupleIo { broker, target: target.clone(), held };
+            let verification = arc_power_tauri::backend::tuning_takeover::restore_and_verify(&mut io, pre);
+            if !verification.verified {
+                return Err(format!("the recorded pre-retest tuple was not verified: {:?}",
+                    verification.error.or_else(|| verification.mismatched_axes.first()
+                        .map(|axis| format!("mismatch on {}", axis.as_str())))));
+            }
+            Ok(())
+        })?;
+        self.restoring = Some(restoring);
+        Ok(())
+    }
+
+    fn settle_restore(&mut self) -> Result<(), String> {
+        let restoring = self.restoring.clone().ok_or("no verified restore to settle")?;
+        let target = self.target.clone().ok_or("the retest adapter is unavailable")?;
+        let broker = self.broker;
+        let store = broker.native_store.tuning_checkpoint();
+        with_retest_gates(broker, |_held| {
+            let mut reader = GatedRetestReader { broker, target };
+            store.settle_retest_restore(&restoring, &mut reader, crate::wall_clock_ms() as u64).map(|_| ())
+        })
+    }
+
+    fn clear_exact(&mut self) -> Result<(), String> {
+        let inspected = self.inspected.clone().ok_or("no retest record was inspected")?;
+        let store = self.broker.native_store.tuning_checkpoint();
+        let current = store.inspect_retest_document()?;
+        if current.document != inspected.document {
+            return Err("the retest record changed; reconciliation required".into());
+        }
+        let cleared = store.clear_retest(&current)?;
+        if store.inspect_retest_document().map(|observed| observed.document).ok()
+            != Some(cleared.document) {
+            return Err("the cleared retest record could not be verified".into());
+        }
+        Ok(())
+    }
+}
+
+/// Reconcile one durable retest record at boot. The caller either already holds
+/// the single recovery admission (already_admitted, the non-owner branch) or
+/// this takes it for the reconciliation. A blocked or failed reconciliation
+/// deliberately keeps ownership so tuning stays blocked with the evidence.
+pub(crate) fn reconcile_boot_retest(broker: &std::sync::Arc<crate::Broker>, already_admitted: bool)
+    -> Result<BootRetestOutcome, String> {
+    use arc_power_tauri::backend::{
+        stability_runtime::RecoveryOwner,
+        tuning_checkpoint::{boot_retest_action, BootRetestAction, BootRetestBlock},
+    };
+    let mut io = BrokerBootRetestIo { broker, inspected: None, target: None, restoring: None };
+    let evidence = io.evidence();
+    if matches!(boot_retest_action(&evidence), BootRetestAction::Nothing) {
+        return Ok(BootRetestOutcome::Nothing);
+    }
+    let flight = if already_admitted { None } else {
+        let Some(stability) = broker.stability.as_ref() else {
+            return Ok(BootRetestOutcome::Blocked(BootRetestBlock::Conflict));
+        };
+        match stability.begin_external_recovery(RecoveryOwner::RecoveredRetest) {
+            Ok(flight) => Some(flight),
+            Err(_) => return Ok(BootRetestOutcome::Blocked(BootRetestBlock::Conflict)),
+        }
+    };
+    match run_boot_retest_reconciliation(&mut io) {
+        Ok(outcome @ BootRetestOutcome::Blocked(_)) => {
+            if let Some(flight) = flight { std::mem::forget(flight); }
+            Ok(outcome)
+        }
+        Ok(outcome) => { drop(flight); Ok(outcome) }
+        Err(error) => {
+            // Preserve the record and keep the gate: a retest whose restore is
+            // unverified must never reopen tuning.
+            if let Some(flight) = flight { std::mem::forget(flight); }
+            Err(error)
+        }
+    }
+}
+
 /// Cadence the retest window samples at. The original window's cadence is not
 /// part of the checkpoint, so the retest uses one documented value instead of
 /// guessing from the duration.
@@ -229,7 +442,7 @@ fn retest_window_payload(candidate: &arc_power_tauri::backend::tuning_checkpoint
 }
 
 /// One host-owned retest attempt. Every step is a production piece; the worker
-/// in \`recovery_transaction\` only decides the order and the failure path.
+/// in `recovery_transaction` only decides the order and the failure path.
 struct HostRetestIo {
     broker: std::sync::Arc<crate::Broker>,
     runtime: std::sync::Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>,
@@ -416,7 +629,7 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
             recovery_run_id: inspected.document.journal_run_id.clone(),
             recovery_outcome: RecoveryOutcome::Restored,
             // The recovery target is the tuple proved for this adapter; the
-            // pre-tuple read in \`begin_retest\` is the live witness.
+            // pre-tuple read in `begin_retest` is the live witness.
             verified_target_digest: candidate.tuple.digest(),
             device_key: candidate.identity.device_key.clone(),
             host_session_id: session.session_id.clone(),
@@ -1788,6 +2001,100 @@ mod tests {
         let args = wire::encode_json(&serde_json::json!([0, {"gpuFreqOffsetMhz": 150.0}])).unwrap();
         let refusal = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap_err();
         assert!(refusal.contains("unreadable"), "{refusal}");
+    }
+
+    struct FakeBoot {
+        evidence: arc_power_tauri::backend::tuning_checkpoint::BootRetestEvidence,
+        log: Vec<&'static str>,
+        restore: Result<(), &'static str>,
+        settle: Result<(), &'static str>,
+        clear: Result<(), &'static str>,
+    }
+
+    impl BootRetestIo for FakeBoot {
+        fn evidence(&mut self) -> arc_power_tauri::backend::tuning_checkpoint::BootRetestEvidence {
+            self.evidence.clone()
+        }
+        fn restore_pre_tuple(&mut self, _pre: &arc_power_tauri::backend::tuning_checkpoint::RawTuple)
+            -> Result<(), String> {
+            self.log.push("restore");
+            self.restore.map_err(str::to_owned)
+        }
+        fn settle_restore(&mut self) -> Result<(), String> {
+            self.log.push("settle");
+            let result = self.settle.map_err(str::to_owned);
+            if result.is_ok() { self.evidence.transaction = None; }
+            result
+        }
+        fn clear_exact(&mut self) -> Result<(), String> {
+            self.log.push("clear");
+            let result = self.clear.map_err(str::to_owned);
+            if result.is_ok() { self.evidence.transaction = None; }
+            result
+        }
+    }
+
+    fn fake_boot(phase: arc_power_tauri::backend::tuning_checkpoint::RetestPhase) -> FakeBoot {
+        use arc_power_tauri::backend::tuning_checkpoint::{
+            BootJournalEvidence, BootRetestEvidence, BootRetestTransaction,
+        };
+        FakeBoot {
+            evidence: BootRetestEvidence {
+                document_readable: true,
+                transaction: Some(BootRetestTransaction {
+                    run_id: "retest-run".into(), phase, restored_read: false,
+                    pre_tuple: tuple(), device_match: true,
+                }),
+                journal: BootJournalEvidence::None,
+                takeover_blocks: false,
+            },
+            log: Vec::new(), restore: Ok(()), settle: Ok(()), clear: Ok(()),
+        }
+    }
+
+    #[test]
+    fn boot_retest_restores_uncommitted_and_clears_committed_without_rollback() {
+        use arc_power_tauri::backend::tuning_checkpoint::RetestPhase;
+        // Uncommitted work restores and settles, then a repeated boot is a no-op.
+        let mut uncommitted = fake_boot(RetestPhase::Running);
+        assert_eq!(run_boot_retest_reconciliation(&mut uncommitted).unwrap(), BootRetestOutcome::Restored);
+        assert_eq!(uncommitted.log, ["restore", "settle"]);
+        assert_eq!(run_boot_retest_reconciliation(&mut uncommitted).unwrap(), BootRetestOutcome::Nothing);
+        assert_eq!(uncommitted.log, ["restore", "settle"], "idempotent across boots");
+        // A committed success is only cleared: the pre-tuple is never written back.
+        let mut committed = fake_boot(RetestPhase::CommittedSuccess);
+        assert_eq!(run_boot_retest_reconciliation(&mut committed).unwrap(), BootRetestOutcome::Cleared);
+        assert_eq!(committed.log, ["clear"]);
+        assert_eq!(run_boot_retest_reconciliation(&mut committed).unwrap(), BootRetestOutcome::Nothing);
+    }
+
+    #[test]
+    fn boot_retest_preserves_conflicts_and_retries_a_failed_restore() {
+        use arc_power_tauri::backend::tuning_checkpoint::{
+            BootJournalEvidence, BootRetestBlock, RetestPhase,
+        };
+        // A pending journal, an unresolved takeover or an unreadable record
+        // blocks with nothing acted on and both records kept.
+        let mut conflict = fake_boot(RetestPhase::Running);
+        conflict.evidence.journal = BootJournalEvidence::Pending { run_id: Some("retest-run".into()) };
+        assert_eq!(run_boot_retest_reconciliation(&mut conflict).unwrap(),
+            BootRetestOutcome::Blocked(BootRetestBlock::Conflict));
+        assert!(conflict.log.is_empty());
+        assert!(conflict.evidence.transaction.is_some());
+        let mut unreadable = fake_boot(RetestPhase::Running);
+        unreadable.evidence.document_readable = false;
+        assert_eq!(run_boot_retest_reconciliation(&mut unreadable).unwrap(),
+            BootRetestOutcome::Blocked(BootRetestBlock::Unreadable));
+        assert!(unreadable.log.is_empty());
+        // A restore that cannot be verified keeps the record for the next boot.
+        let mut failing = fake_boot(RetestPhase::Applying);
+        failing.restore = Err("read-back mismatch");
+        assert!(run_boot_retest_reconciliation(&mut failing).is_err());
+        assert_eq!(failing.log, ["restore"], "never settles an unverified restore");
+        assert!(failing.evidence.transaction.is_some(), "evidence is preserved");
+        failing.restore = Ok(());
+        assert_eq!(run_boot_retest_reconciliation(&mut failing).unwrap(), BootRetestOutcome::Restored);
+        assert_eq!(failing.log, ["restore", "restore", "settle"]);
     }
 
     #[test]
