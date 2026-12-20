@@ -1547,6 +1547,12 @@ impl StabilityRuntime {
             return Ok(self.inner.finish(&run, "unavailable", Some(IMMEDIATE_UNAVAILABLE.into())));
         }
 
+        // A retest run is only reserved here. The candidate must be applied
+        // and independently verified before any telemetry or workload starts.
+        if is_retest {
+            return Ok(self.inner.status_of(&run));
+        }
+
         // Setup shares the tick gate with cancellation so a run cancelled
         // while the adapter/settings/WHEA/workload are opening cannot leak a
         // workload or a WHEA poll thread that finish already looked past.
@@ -8651,6 +8657,22 @@ mod tests {
         assert!(h.reports.reports.lock().unwrap().is_empty());
         assert!(h.runtime.start(&abort_payload("none", false)).is_err());
         assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn private_retest_waits_for_verified_candidate_before_starting_workload() {
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        assert_eq!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst), 0,
+            "a reserved retest must not start its workload before candidate read-back");
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
         *h.runtime.inner.active.lock().unwrap() = None;
         run.retained_flight.lock().unwrap().take();
     }
