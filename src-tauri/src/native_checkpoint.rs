@@ -136,6 +136,108 @@ pub struct GatedTupleIo<'a> {
     pub held: HeldWriteGates,
 }
 
+/// Retest candidate writes keep the full per-control reply and never enqueue
+/// onto the FIFO already held by the caller.
+struct GatedRetestIo<'a> {
+    broker: &'a std::sync::Arc<crate::Broker>,
+    target: RecoveryTarget,
+    before: RawTuple,
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RetestCandidateHardware for GatedRetestIo<'_> {
+    fn apply_patch(&mut self, patch: &Value, held: HeldWriteGates) -> Result<Value, String> {
+        let mut settings = patch.clone();
+        if settings.get("vfCurve").is_some() {
+            let baseline = self.before.vf_curve.as_ref().ok_or("retest VF baseline is missing")?;
+            settings["vfCurveBaseline"] = serde_json::to_value(baseline).map_err(|error| error.to_string())?;
+        }
+        crate::native_tuning_safety::BrokerHardware::new(self.broker)
+            .patch_with_gates_reply(&self.target, &settings, held)
+    }
+
+    fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+        let hardware = crate::native_tuning_safety::BrokerHardware::new(self.broker);
+        Ok(axis_read_from_state(&hardware.read_state(&self.target)?, axis))
+    }
+}
+
+/// Apply a previously persisted retest intent to the reserved run. No bridge
+/// channel exposes this host-only entry; the retained runtime flight and lease
+/// are checked before the writer drain closes and before any setter runs.
+pub(crate) fn apply_reserved_retest_candidate(
+    broker: &std::sync::Arc<crate::Broker>,
+    runtime: &arc_power_tauri::backend::stability_runtime::StabilityRuntime,
+    run_id: &str,
+    device_key: &str,
+    owner: &arc_power_tauri::backend::stability_runtime::RecoveryOwner,
+    lease: &RunnerLease,
+    target: RecoveryTarget,
+    inspected: &arc_power_tauri::backend::tuning_checkpoint::InspectedCheckpoint,
+) -> Result<(), String> {
+    use arc_power_tauri::backend::{recovery_transaction::apply_retest_candidate_under_gates,
+        tuning_checkpoint::RetestPhase};
+    runtime.with_reserved_retest_apply(run_id, device_key, owner, lease, |permit| {
+        let store = broker.native_store.tuning_checkpoint();
+        // A failed or uncertain intent transition never authorizes a write.
+        let applying = store.transition_retest(inspected, RetestPhase::Applying)?;
+        let transaction = applying.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref())
+            .ok_or("retest intent is missing")?;
+        if transaction.run_binding.run_id != run_id
+            || transaction.candidate.identity.device_key != device_key
+            || transaction.run_binding.write_generation != applying.document.ledger.generation {
+            return Err("retest intent binding changed".into());
+        }
+        let before = transaction.pre_tuple.clone();
+        let candidate = transaction.candidate.tuple.clone();
+        let mut verified_applying = store.inspect_retest_document()?;
+        if verified_applying.document != applying.document {
+            return Err("retest applying intent could not be verified".into());
+        }
+        with_retest_gates(broker, |held| {
+            let hardware = crate::native_tuning_safety::BrokerHardware::new(broker);
+            let rows = hardware.inventory()?;
+            target.revalidate_in(&rows)?;
+            if !arc_power_tauri::backend::tuning_recovery::same_physical_device_in(
+                &rows, target.device_key(), device_key) {
+                return Err("retest target changed".into());
+            }
+            let state = hardware.read_state(&target)?;
+            let fresh = tuple_from_state(&state);
+            fresh.validate()?;
+            if !fresh.matches(&before) { return Err("pre-retest tuple changed before apply".into()); }
+            let mut io = GatedRetestIo { broker, target: target.clone(), before: before.clone() };
+            apply_retest_candidate_under_gates(permit, &mut io, held, &before, &candidate)
+        })?;
+        let running = store.transition_retest(&verified_applying, RetestPhase::Running)?;
+        verified_applying = store.inspect_retest_document()?;
+        if verified_applying.document != running.document {
+            return Err("verified retest state could not be persisted".into());
+        }
+        // Admission remains closed and the run stays reserved. The next
+        // lifecycle slice will start and settle the validated window.
+        Ok(())
+    })
+}
+
+fn with_retest_gates<T>(broker: &std::sync::Arc<crate::Broker>,
+    body: impl FnOnce(HeldWriteGates) -> Result<T, String>) -> Result<T, String> {
+    use arc_power_tauri::backend::{apply_lock, settings_patch, stability_runtime::process_tuning_admissions};
+    settings_patch::with_save_queue(|| {
+        if !process_tuning_admissions().wait(std::time::Duration::from_secs(3)).drained()
+            || !crate::native_apply_wait_idle(std::time::Duration::from_secs(3)) {
+            return Err("a GPU write did not finish draining; the retest did not start".into());
+        }
+        let fifo = broker.apply_transactions.acquire_internal("tuning-retest", None)?;
+        let lock = apply_lock::acquire()?;
+        let fence = crate::native_tuning_safety::acquire_write_fence()?;
+        let result = body(HeldWriteGates::held_by_gate_owner());
+        drop(fence);
+        drop(lock);
+        drop(fifo);
+        result
+    })
+}
+
 impl TupleIo for GatedTupleIo<'_> {
     fn write_tuple(&mut self, tuple: &RawTuple) -> Result<(), String> {
         let settings = Value::Object(axis_settings(tuple));

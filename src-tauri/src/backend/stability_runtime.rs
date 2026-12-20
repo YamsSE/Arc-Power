@@ -358,9 +358,29 @@ struct Run {
     tick: Mutex<()>,
     /// Retests retain the original recovery flight until their own settlement.
     retained_flight: Mutex<Option<RecoveryFlight>>,
+    retest_apply_started: Mutex<bool>,
+    /// The closed process writer admission transferred with this retest.
+    retest_writer_admission: Mutex<Option<WriteAdmissions>>,
     /// The runtime that owns this run, so the finalize task can re-publish and
     /// re-append without taking the run's tick gate.
     inner: std::sync::Weak<RuntimeInner>,
+}
+
+/// Scoped proof that the host owns an installed retest and its closed writer
+/// admission. Only `with_reserved_retest_apply` can construct this capability.
+pub struct RetestApplyPermit { used: std::sync::atomic::AtomicBool }
+
+impl RetestApplyPermit {
+    pub(crate) fn claim(&self) -> Result<(), String> {
+        if self.used.swap(true, Ordering::SeqCst) {
+            Err("retest apply permit was already used".into())
+        } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+impl RetestApplyPermit {
+    pub(crate) fn for_test() -> Self { Self { used: std::sync::atomic::AtomicBool::new(false) } }
 }
 
 struct PrivateRetestAdmission<'a> {
@@ -1282,6 +1302,64 @@ impl StabilityRuntime {
         begin_recovery(&self.inner, owner)
     }
 
+    /// Retest ownership closes ordinary writer admission BEFORE the flight is
+    /// taken, so no writer can dispatch between ownership and the drain. The
+    /// caller reopens admission only after settlement; a failed flight leaves
+    /// admission open, and an unreopenable drain fails closed.
+    pub fn begin_retest_recovery_using(&self, owner: RecoveryOwner, admissions: &WriteAdmissions)
+        -> Result<RecoveryFlight, String> {
+        if !admissions.begin_drain() && !admissions.draining() {
+            return Err("another tuning drain owns admission".into());
+        }
+        match begin_recovery(&self.inner, owner) {
+            Ok(flight) => Ok(flight),
+            Err(error) => { let _ = admissions.cancel_drain(); Err(error) }
+        }
+    }
+
+    /// Host-internal retest apply scope; never routed through a bridge channel.
+    /// Writer admission stays closed after every outcome for the finalizer.
+    pub fn with_reserved_retest_apply<T>(&self, run_id: &str, device_key: &str,
+        owner: &RecoveryOwner, lease: &RunnerLease,
+        apply: impl FnOnce(&RetestApplyPermit) -> Result<T, String>) -> Result<T, String> {
+        self.inner.leases.with_action(|| {
+            let run = self.inner.active.lock().map_err(|_| "Stability test lock failed")?
+                .clone().ok_or("retest run is not active")?;
+            let _tick = run.tick.lock().map_err(|_| "retest tick lock failed")?;
+            let active = self.inner.active.lock().map_err(|_| "Stability test lock failed")?;
+            let slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+            let flight = run.retained_flight.lock().map_err(|_| "retest flight storage failed")?;
+            let state = run.state.lock().map_err(|_| "retest state lock failed")?;
+            let retained = flight.as_ref().ok_or("retest flight is missing")?;
+            if !active.as_ref().is_some_and(|active| Arc::ptr_eq(active, &run))
+                || !Arc::ptr_eq(&retained.inner, &self.inner) || &retained.owner != owner
+                || slot.as_ref() != Some(owner) || run.id != run_id || lease.run_id != run_id
+                || state.target.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+                || state.runner_lease.as_ref() != Some(lease) || state.finished {
+                return Err("retest apply binding is no longer active".into());
+            }
+            self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+            let mut started = run.retest_apply_started.lock().map_err(|_| "retest apply lock failed")?;
+            let mut writer_admission = run.retest_writer_admission.lock()
+                .map_err(|_| "retest writer admission lock failed")?;
+            if *started { return Err("retest apply was already attempted".into()); }
+            *started = true;
+            if !process_tuning_admissions().begin_drain() && !process_tuning_admissions().draining() {
+                return Err("another tuning drain owns admission".into());
+            }
+            *writer_admission = Some(process_tuning_admissions().clone());
+            drop(writer_admission);
+            drop(started);
+            drop(state);
+            drop(flight);
+            drop(slot);
+            drop(active);
+            let permit = RetestApplyPermit { used: std::sync::atomic::AtomicBool::new(false) };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&permit)))
+                .unwrap_or_else(|_| Err("retest apply panicked; recovery remains owned".into()))
+        })
+    }
+
     pub fn start(&self, payload: &Value) -> Result<Value, String> {
         self.start_internal(payload, None)
     }
@@ -1427,6 +1505,8 @@ impl StabilityRuntime {
                 id: retest.as_ref().map(|binding| binding.run_id.to_owned()).unwrap_or_else(new_run_id),
                 tick: Mutex::new(()),
                 retained_flight: Mutex::new(None),
+                retest_apply_started: Mutex::new(false),
+                retest_writer_admission: Mutex::new(None),
                 inner: Arc::downgrade(&self.inner),
                 state: Mutex::new(RunState {
                     state: "running",
@@ -8675,6 +8755,178 @@ mod tests {
         let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
         *h.runtime.inner.active.lock().unwrap() = None;
         run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn retest_apply_keeps_writer_admission_and_flight_on_failure() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        let result = h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease, |_permit| {
+            assert!(process_tuning_admissions().admit().is_err());
+            assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+            assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+            Err::<(), String>("fake setter failure".into())
+        });
+        assert!(result.is_err());
+        assert!(process_tuning_admissions().draining());
+        assert!(h.runtime.inner.active.lock().unwrap().is_some());
+        assert!(h.runtime.inner.active.lock().unwrap().as_ref().unwrap()
+            .retest_writer_admission.lock().unwrap().is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease,
+            |_permit| Ok(())).is_err(), "a failed apply cannot be dispatched twice");
+        let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+        run.retained_flight.lock().unwrap().take();
+        process_tuning_admissions().cancel_drain().unwrap();
+    }
+
+    static RETEST_APPLY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn retest_recovery_closes_writer_admission_before_owning_the_flight() {
+        let h = default_harness();
+        let admissions = WriteAdmissions::new();
+        let flight = h.runtime.begin_retest_recovery_using(RecoveryOwner::BootRecovery, &admissions).unwrap();
+        assert!(admissions.admit().is_err());
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        drop(flight);
+        // The drain stays closed until settlement reopens it; it is never
+        // silently reopened by dropping a guard.
+        assert!(admissions.draining());
+        assert!(admissions.admit().is_err());
+        admissions.cancel_drain().unwrap();
+        assert!(admissions.admit().is_ok());
+    }
+
+    #[test]
+    fn retained_retest_fake_apply_refuses_failures_without_a_second_turn() {
+        use super::super::{recovery_transaction::{apply_retest_candidate_under_gates, RetestCandidateHardware},
+            tuning_checkpoint::{self, Axis, AxisRead, RawTuple}, tuning_recovery::HeldWriteGates};
+        use std::{cell::Cell, collections::BTreeMap};
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        struct Reader(RawTuple);
+        impl tuning_checkpoint::TupleReader for Reader {
+            fn read_complete_tuple(&mut self) -> Result<RawTuple, String> { Ok(self.0.clone()) }
+        }
+        struct Windows;
+        impl tuning_checkpoint::StabilityWindowRunner for Windows {
+            fn run_qualifying_window(&mut self, identity: &tuning_checkpoint::CheckpointIdentity,
+                binding: &tuning_checkpoint::CheckpointBinding, axes: &std::collections::BTreeSet<Axis>)
+                -> Result<tuning_checkpoint::StabilityWindow, String> {
+                let facts = tuning_checkpoint::HostWindowFacts {
+                    window_id: "window-1".into(), identity: identity.clone(), binding: binding.clone(),
+                    observed_axes: axes.clone(), required_axes: axes.clone(), artifact_checks: 12,
+                    required_artifact_checks: 1, whea_available: true, other_coverage_complete: true,
+                    duration_ms: 30_000, required_duration_ms: 30_000, started_at_ms: 1000, finished_at_ms: 31_000,
+                };
+                tuning_checkpoint::qualify_host_window(facts, &json!({"sampleCount":10,"workloadEvidence":true,
+                    "artifactChecks":12,"wheaAvailable":true})).map_err(|error| error.to_string())
+            }
+        }
+        struct Fake<'a> {
+            store: &'a tuning_checkpoint::TuningCheckpointStore, writes: usize, reads: usize, fail: bool, mismatch: bool,
+            values: BTreeMap<Axis, f64>,
+        }
+        impl RetestCandidateHardware for Fake<'_> {
+            fn apply_patch(&mut self, patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                let document = self.store.inspect_retest_document()?;
+                assert_eq!(document.document.retest.unwrap().transaction.unwrap().phase,
+                    tuning_checkpoint::RetestPhase::Applying, "setter preceded durable intent");
+                assert!(patch.get("vramFreqOffsetGts").is_none());
+                self.writes += 1;
+                Ok(json!({"result":{"ok":true,"perControl":{
+                    "powerLimitW":{"ok":!self.fail},"gpuFreqOffsetMhz":{"ok":true}}}}))
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                self.reads += 1;
+                let value = if self.mismatch && axis == Axis::Core { Some(-1.0) }
+                    else { self.values.get(&axis).copied() };
+                Ok(AxisRead::scalar(axis, value))
+            }
+        }
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        for scenario in ["success", "setter", "readback"] {
+            let h = default_harness();
+            let owner = RecoveryOwner::BootRecovery;
+            let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+            let lease = h.runtime.leases().issue("retest-run").unwrap();
+            super::super::recovery_transaction::admit_retest_stability(
+                &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+                "gpu-a", "retest-run", &lease).unwrap();
+            let before = RawTuple { power_limit_raw: Some(100.0), core_offset_mhz: Some(20.0),
+                vram_freq_raw: Some(125.0), retained_axes: [Axis::Power, Axis::Core, Axis::Vram].into(),
+                ..RawTuple::default() };
+            let candidate = RawTuple { core_offset_mhz: Some(50.0), ..before.clone() };
+            let root = std::env::temp_dir().join(format!("arc-retest-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&root).unwrap();
+            let _temp = Temp(root.clone());
+            let store = tuning_checkpoint::TuningCheckpointStore::new(root).unwrap();
+            let identity = tuning_checkpoint::CheckpointIdentity { device_key: "gpu-a".into(),
+                capability_fingerprint: "a".repeat(64), unit_fingerprint: "b".repeat(64) };
+            let mut binding = tuning_checkpoint::CheckpointBinding { run_id: "retest-run".into(),
+                session_id: "test-session".into(), session_epoch: 1, write_generation: 0 };
+            store.capture_pre_sweep(&identity, &binding, &before, 10).unwrap();
+            let write = store.begin_write(tuning_checkpoint::BeginWriteRequest {
+                axes: candidate.retained_axes.clone(), target: candidate.clone(), reason: "test".into(),
+                binding: binding.clone(), at_ms: 100,
+            }).unwrap();
+            store.complete_write(&write, tuning_checkpoint::WriteOutcome::Completed, Some(&candidate), 200).unwrap();
+            binding.write_generation = 1;
+            let checkpoint = tuning_checkpoint::run_candidate(&store, &mut Reader(candidate.clone()), &mut Windows,
+                &identity, &binding, 1, "checkpoint-1", 1000).unwrap();
+            store.publish(&checkpoint).unwrap();
+            let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+            let recovery = tuning_checkpoint::RetestRecoveryProvenance {
+                recovery_kind: tuning_checkpoint::RecoveryKind::Journal,
+                recovery_run_id: Some("retest-run".into()),
+                recovery_outcome: tuning_checkpoint::RecoveryOutcome::Restored,
+                verified_target_digest: before.digest(), device_key: "gpu-a".into(),
+                host_session_id: "test-session".into(), host_session_epoch: 1, write_generation: 1,
+            };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "revision", &binding,
+                &recovery, &mut Reader(before.clone()), 32_000).unwrap();
+            let fifo_turns = Cell::new(0);
+            let mut hardware = Fake { store: &store, writes: 0, reads: 0,
+                fail: scenario == "setter", mismatch: scenario == "readback",
+                values: [(Axis::Power,100.0),(Axis::Core,50.0),(Axis::Vram,125.0)].into() };
+            let result = h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease, |permit| {
+                let applying = store.transition_retest(&intent, tuning_checkpoint::RetestPhase::Applying)?;
+                fifo_turns.set(fifo_turns.get() + 1);
+                assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+                assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+                apply_retest_candidate_under_gates(permit, &mut hardware,
+                    HeldWriteGates::held_by_gate_owner(), &before, &candidate)?;
+                store.transition_retest(&applying, tuning_checkpoint::RetestPhase::Running)?;
+                Ok(())
+            });
+            match scenario {
+                "success" => assert!(result.is_ok(), "{result:?}"),
+                "setter" => assert!(result.unwrap_err().contains("setter")),
+                _ => assert!(result.unwrap_err().contains("mismatch")),
+            }
+            let persisted = store.inspect_retest_document().unwrap();
+            assert_eq!(persisted.document.retest.unwrap().transaction.unwrap().phase,
+                if scenario == "success" { tuning_checkpoint::RetestPhase::Running }
+                else { tuning_checkpoint::RetestPhase::Applying });
+            assert_eq!(fifo_turns.get(), 1);
+            assert_eq!(hardware.writes, 1);
+            assert_eq!(hardware.reads, if scenario == "success" { 3 } else if scenario == "setter" { 0 } else { 2 });
+            assert_eq!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst), 0);
+            assert!(h.runtime.inner.active.lock().unwrap().is_some());
+            assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+            assert!(process_tuning_admissions().draining());
+            let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+            run.retained_flight.lock().unwrap().take();
+            process_tuning_admissions().cancel_drain().unwrap();
+        }
     }
 
     #[test]

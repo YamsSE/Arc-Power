@@ -937,6 +937,38 @@ impl<'a> BrokerHardware<'a> {
         refuse_mock(self.broker.mock_mode)?;
         Ok(self.broker)
     }
+
+    /// Inline held-gate apply preserving every per-control outcome. The
+    /// retest caller must inspect this reply and independently re-read state.
+    pub(crate) fn patch_with_gates_reply(&self, t: &RecoveryTarget, settings: &Value,
+        _held: HeldWriteGates) -> Result<Value, String> {
+        let broker = self.host()?;
+        let args = arc_power_tauri::backend::wire::encode_json(&json!([
+            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
+        ]))?;
+        let store = broker.native_store.clone();
+        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            services::invoke("apply-settings", &args, services::ServiceContext {
+                build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &store,
+            })
+        }));
+        match native {
+            Ok(Some(Ok(encoded))) => {
+                crate::native_checkpoint::note_unaccounted_mutation(
+                    broker.native_store.tuning_checkpoint(), "gated recovery patch",
+                    crate::wall_clock_ms() as u64);
+                arc_power_tauri::backend::wire::decode(&encoded)?.into_json()
+            }
+            Ok(Some(Err(error))) => {
+                if crate::is_device_lost_error(&error) {
+                    arc_power_tauri::backend::stability_runtime::note_device_lost_during_apply();
+                }
+                Err(error)
+            }
+            Ok(None) => Err("recovery: the native apply declined the restore before any write".into()),
+            Err(_) => Err("recovery: the native apply panicked before completion".into()),
+        }
+    }
 }
 
 /// True when an identity-bound state read already carries the recorded
@@ -1025,44 +1057,10 @@ impl RecoveryHardware for BrokerHardware<'_> {
         &self,
         t: &RecoveryTarget,
         settings: &Value,
-        _held: HeldWriteGates,
+        held: HeldWriteGates,
     ) -> Result<Value, String> {
-        let broker = self.host()?;
-        let args = arc_power_tauri::backend::wire::encode_json(&json!([
-            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
-        ]))?;
-        // Never submit to the apply worker while this thread owns its FIFO
-        // turn: the worker would wait on the turn we hold. The setter runs
-        // inline under the gates the caller already owns.
-        let store = broker.native_store.clone();
-        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            services::invoke("apply-settings", &args, services::ServiceContext {
-                build_kind: broker.build_kind,
-                mock_mode: broker.mock_mode,
-                store: &store,
-            })
-        }));
-        match native {
-            Ok(Some(Ok(encoded))) => {
-                // This lane bypasses the apply worker, so the checkpoint
-                // ledger never saw the write: record it as unaccounted
-                // instead of letting a later tuple look untouched.
-                crate::native_checkpoint::note_unaccounted_mutation(
-                    broker.native_store.tuning_checkpoint(), "gated recovery patch",
-                    crate::wall_clock_ms() as u64);
-                let reply = arc_power_tauri::backend::wire::decode(&encoded)?.into_json()?;
-                Ok(reply.get("state").cloned().unwrap_or(reply))
-            }
-            Ok(Some(Err(error))) => {
-                if crate::is_device_lost_error(&error) {
-                    arc_power_tauri::backend::stability_runtime::note_device_lost_during_apply();
-                }
-                Err(error)
-            }
-            Ok(None) =>
-                Err("recovery: the native apply declined the restore before any write".to_owned()),
-            Err(_) => Err("recovery: the native apply panicked before completion".to_owned()),
-        }
+        let reply = self.patch_with_gates_reply(t, settings, held)?;
+        Ok(reply.get("state").cloned().unwrap_or(reply))
     }
 
     fn patch_temperature(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String> {
