@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRecoveredRetestNotice, recoveredRetestMessage } from '../../src/renderer/recovered-retest.ts';
-import type { RecoveredRetestStatus } from '../../src/renderer/arcpower.d.ts';
+import {
+  createRecoveredRetestFlow, createRecoveredRetestNotice, RECOVERED_RETEST_CONFIRM,
+  RECOVERED_RETEST_LABEL, recoveredRetestMessage,
+} from '../../src/renderer/recovered-retest.ts';
+import type {
+  RecoveredRetestStatus, StartRecoveredRetestResult,
+} from '../../src/renderer/arcpower.d.ts';
 // @ts-expect-error - shared role table is plain JavaScript.
 import { TAURI_ROLE_CHANNELS } from '../../src/shared/tauri-roles.js';
 
@@ -75,4 +80,122 @@ test('recovered retest channels are limited to the main role', () => {
       if (role !== 'main') assert.ok(!(channels as string[]).includes(channel));
     }
   }
+});
+
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('an available offer renders exactly one action and a duplicate click is inert', async () => {
+  const started = deferred<StartRecoveredRetestResult>();
+  let starts = 0;
+  let status: RecoveredRetestStatus = { state: 'available', offerId: 'offer', revision: 'rev' };
+  const notices: { message: string; action?: { label: string } }[] = [];
+  const refresh = createRecoveredRetestFlow({
+    read: async () => status,
+    start: () => { starts++; return started.promise; },
+    render: notice => notices.push(notice),
+    confirm: () => true,
+    schedule: () => {},
+  });
+  await refresh();
+  assert.equal(notices.at(-1)?.action?.label, RECOVERED_RETEST_LABEL);
+  const action = notices.at(-1)!.action as unknown as { run: () => Promise<void> };
+  const first = action.run();
+  const second = action.run();
+  // The claim is taken before the confirmation await, so the second click is
+  // already inert even before the first start reaches the bridge.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(starts, 1, 'a duplicate click never starts twice');
+  status = { state: 'in_progress', phase: 'running' };
+  started.resolve({ outcome: 'started' });
+  await Promise.all([first, second]);
+  assert.equal(notices.at(-1)?.action, undefined, 'a running phase offers no action');
+  assert.match(notices.at(-1)?.message ?? '', /running/);
+});
+
+test('a superseded offer is never submitted and stale replies are ignored', async () => {
+  let status: RecoveredRetestStatus = { state: 'available', offerId: 'one', revision: 'r1' };
+  let starts = 0;
+  const notices: { message: string; action?: { run: () => Promise<void> } }[] = [];
+  const refresh = createRecoveredRetestFlow({
+    read: async () => status,
+    start: async () => { starts++; return { outcome: 'rejected', status: { state: 'stale' } }; },
+    render: notice => notices.push(notice),
+    confirm: () => true,
+    schedule: () => {},
+  });
+  await refresh();
+  const stale = notices.at(-1)!.action!;
+  status = { state: 'available', offerId: 'two', revision: 'r2' };
+  await refresh();
+  await stale.run();
+  assert.equal(starts, 0, 'the old offer is inert after a newer status');
+
+  // Two overlapping reads: the slow first answer must not replace the second.
+  const first = deferred<RecoveredRetestStatus>();
+  const second = deferred<RecoveredRetestStatus>();
+  const replies = [first.promise, second.promise];
+  let index = 0;
+  const ordered: string[] = [];
+  const racing = createRecoveredRetestFlow({
+    read: () => replies[index++],
+    start: async () => ({ outcome: 'rejected', status: { state: 'stale' } }),
+    render: notice => ordered.push(notice.message),
+    schedule: () => {},
+  });
+  const slow = racing();
+  const fast = racing();
+  second.resolve({ state: 'stale' });
+  await fast;
+  first.resolve({ state: 'available', offerId: 'late', revision: 'late' });
+  await slow;
+  assert.equal(ordered.length, 1, 'only the newest reply renders');
+  assert.match(ordered[0], /out of date/);
+});
+
+test('blocked, unavailable, consumed and settled states never offer an action', async () => {
+  const statuses: RecoveredRetestStatus[] = [
+    { state: 'blocked', reason: 'recovery_pending' },
+    { state: 'blocked', reason: 'gate_candidateEligible_unproven' },
+    { state: 'unavailable', reason: 'no_proven_candidate' },
+    { state: 'consumed' }, { state: 'stale' }, { state: 'committed' },
+    { state: 'in_progress', phase: 'applying' },
+    { state: 'recovery_blocked', reason: 'restore_verified_pending_clear' },
+  ];
+  for (const status of statuses) {
+    const notices: { message: string; action?: unknown }[] = [];
+    const refresh = createRecoveredRetestFlow({
+      read: async () => status,
+      start: async () => ({ outcome: 'rejected', status }),
+      render: notice => notices.push(notice),
+      schedule: () => {},
+    });
+    await refresh();
+    assert.equal(notices.at(-1)?.action, undefined, JSON.stringify(status));
+    assert.ok((notices.at(-1)?.message ?? '').length > 10, JSON.stringify(status));
+  }
+});
+
+test('the confirmation describes an unverified historical candidate and both outcomes', async () => {
+  assert.match(RECOVERED_RETEST_CONFIRM, /UNVERIFIED HISTORICAL/);
+  assert.match(RECOVERED_RETEST_CONFIRM, /passes[\s\S]*kept/);
+  assert.match(RECOVERED_RETEST_CONFIRM, /restore the settings captured just before/);
+  assert.doesNotMatch(RECOVERED_RETEST_CONFIRM, /successfully (recovered|validated)|is verified/i);
+  let starts = 0;
+  const notices: { message: string }[] = [];
+  const refresh = createRecoveredRetestFlow({
+    read: async () => ({ state: 'available', offerId: 'offer', revision: 'rev' }),
+    start: async () => { starts++; return { outcome: 'started' }; },
+    render: notice => notices.push(notice),
+    confirm: () => false,
+    schedule: () => {},
+  });
+  await refresh();
+  const action = notices.at(-1) as unknown as { action: { run: () => Promise<void> } };
+  await action.action.run();
+  assert.equal(starts, 0, 'a declined confirmation starts nothing');
 });

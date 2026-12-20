@@ -125,18 +125,37 @@ export const SUITES = {
             await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`,
               { timeoutMs: ctx.timeoutMs, description: `retest ${fixture} after reload` });
           }
-          const hasAction = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button')).some(b => (b.textContent ?? '').includes('Retest recovered settings'))`);
-          if (hasAction) throw new Error(`unexpected retest button for ${fixture}`);
+          const actions = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button.toast-action')).filter(b => (b.textContent ?? '').trim() === 'Re-test recovered settings').length`);
+          if (fixture === 'available' ? actions !== 1 : actions !== 0) throw new Error(`retest action count ${actions} for ${fixture}`);
         }
         ctx.setRecoveredRetestFixture('available');
-        const results = await ctx.cdp.evaluate(`Promise.all([
-          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'old'}),
-          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'}),
-          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'})])`);
-        if (results.some(result => result.outcome !== 'rejected') || results[0].status.state !== 'stale') {
-          throw new Error(`retest rejection mismatch: ${JSON.stringify(results)}`);
+        const loaded = new Promise(resolve => {
+          const off = ctx.cdp.on('Page.loadEventFired', () => { off(); resolve(); });
+        });
+        await ctx.cdp.send('Page.reload');
+        await loaded;
+        await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('button.toast-action')).some(b => (b.textContent ?? '').trim() === 'Re-test recovered settings')`,
+          { timeoutMs: ctx.timeoutMs, description: 'recovered retest CTA' });
+        const clicked = await ctx.cdp.evaluate(`(async () => {
+          window.confirm = () => true;
+          const calls = [];
+          const original = window.arcPower.startRecoveredRetest.bind(window.arcPower);
+          window.arcPower.startRecoveredRetest = async (request) => {
+            const result = await original(request);
+            calls.push({ request, result });
+            return result;
+          };
+          const button = () => Array.from(document.querySelectorAll('button.toast-action')).find(b => (b.textContent ?? '').trim() === 'Re-test recovered settings');
+          button()?.click();
+          button()?.click();
+          for (let i = 0; i < 100 && calls.length === 0; i++) await new Promise(done => setTimeout(done, 50));
+          return calls;
+        })()`);
+        if (clicked.length !== 1 || clicked[0].result.outcome !== 'rejected'
+          || clicked[0].request.offerId !== 'mock-offer' || clicked[0].request.revision !== 'mock-revision') {
+          throw new Error(`retest start mismatch: ${JSON.stringify(clicked)}`);
         }
-        return 'all nine statuses read on reload; ordinary unsupported startup stays quiet; no CTA; stale identity and repeated start reject';
+        return 'all nine statuses read on reload; only available renders one CTA; a duplicate click issues one start carrying offerId/revision; the mock host rejects it; ordinary unsupported startup stays quiet';
       },
     }],
   },

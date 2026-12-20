@@ -1404,9 +1404,9 @@ export function showAutoOcModal(
     panel.focus();
   }
 
-  // Phase 1 never derives a retest tuple from the untrusted restart notice.
-  // Keep the existing runner machinery unreachable until native admission is
-  // implemented in a later phase.
+  // This modal's retest derives a tuple for the runner, so it never acts on
+  // the untrusted restart notice. The host-owned recovered-settings offer is
+  // presented by the recovered-retest status flow (offerId/revision), not here.
   function phaseOneRetest(): RetestCandidate | null { return null; }
 
   /**

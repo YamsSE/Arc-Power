@@ -123,9 +123,16 @@ export interface RenderProcessRestartedPayload {
 /** Host-generated correlation values, never authorization credentials. */
 export type RecoveredRetestStatus =
   | { state: 'available'; offerId: string; revision: string }
-  | { state: 'blocked'; reason: 'recovery_pending' | 'authority_unproven' | 'reconciliation_required' | 'device_unavailable' }
+  // The host names the gate that is unproven; the renderer never maps it to an
+  // action it was not offered.
+  | { state: 'blocked'; reason: 'recovery_pending' | 'authority_unproven' | 'reconciliation_required' | 'device_unavailable' | (string & {}) }
   | { state: 'unavailable'; reason: 'no_proven_candidate' | 'not_supported' }
-  | { state: 'consumed' } | { state: 'stale' };
+  | { state: 'consumed' } | { state: 'stale' }
+  // Durable phases reported after a start: a reload maps them to the same
+  // honest state and never claims success before the committed marker.
+  | { state: 'committed' }
+  | { state: 'in_progress'; phase?: 'intent' | 'applying' | 'running' }
+  | { state: 'recovery_blocked'; reason?: 'recovery_pending' | 'restore_verified_pending_clear' };
 export interface StartRecoveredRetestRequest { offerId: string; revision: string }
 export type StartRecoveredRetestResult = { outcome: 'started' } | { outcome: 'rejected'; status: RecoveredRetestStatus };
 
