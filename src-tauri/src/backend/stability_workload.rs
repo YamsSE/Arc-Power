@@ -5630,6 +5630,10 @@ mod tests {
         // a zero wait: an absent key must never read as "no probes".
         expected["workloadProbeInterval"] = json!(ARTIFACT_CHECK_INTERVAL);
         expected["workloadProbeWaitMsMax"] = json!(0);
+        // One full (target, band) cycle over zero verification targets is
+        // zero submissions and zero checks: published, never absent.
+        expected["workloadProbeCycleSubmissions"] = json!(0);
+        expected["workloadProbeCycleChecks"] = json!(0);
         expected["mode"] = Value::Null;
         expected["segmentIndex"] = json!(0);
         expected["segmentElapsedMs"] = json!(0);
