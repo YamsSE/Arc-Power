@@ -4311,6 +4311,25 @@ pub fn native_profile_apply_candidate(args: &Value) -> Result<Option<NativeApply
     native_apply_payload_of_shape(args, NativeApplyShape::Profile)
 }
 
+/// The additive options a proven Direct or leased-temperature apply may
+/// carry beside `expectedTarget`. `stressTest` must be a real boolean.
+/// `runnerLease` is admitted by presence, not validated here: its contents
+/// are checked against the live lease book by `MediationTicket::begin`, and
+/// a malformed lease must reach that refusal instead of falling back to the
+/// compatibility broker as if no fence had been presented. Any other key is a
+/// future apply policy that may need broker-specific preparation, so it
+/// keeps its broker route.
+fn admits_apply_options(options: &[(String, WireValue)]) -> bool {
+    let stress_test = options.iter().find(|(key, _)| key == "stressTest");
+    if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
+        return false;
+    }
+    let allowed = 1 + usize::from(stress_test.is_some())
+        + usize::from(options.iter().any(|(key, _)| key == "runnerLease"));
+    options.len() == allowed
+        && options.iter().all(|(key, _)| matches!(key.as_str(), "expectedTarget" | "stressTest" | "runnerLease"))
+}
+
 fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Result<Option<NativeApplyPayload>, String> {
     let decoded = decode(args).map_err(|_| "apply-settings requires a stable GPU key and physical proof".to_owned())?;
     let WireValue::Array(items) = decoded else {
@@ -4362,36 +4381,15 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
 
     match shape {
         NativeApplyShape::Direct => {
-            // The ONE additive option is the supervised-apply opt-in the
-            // renderer sends with the same expectedTarget. It must be a real
-            // boolean; any other extra key keeps its broker route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            // Any future apply policy may include broker-specific preparation
-            // or partial-apply behavior. Keep it brokered after proof.
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // Direct and leased-temperature applies share one additive-option
+            // policy; the profile shape below stays strict.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::LeasedTemperature => {
             // Tuning sends the supervised-apply opt-in with the same
             // expectedTarget proof as Direct; mirror that admission here so
-            // a lone tempLimitC apply is not rejected for carrying it. It
-            // must be a real boolean; any other extra key keeps its broker
-            // route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // a lone tempLimitC apply is not rejected for carrying it.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::Profile => {
             // A profile apply is exactly {profileApply: true, expectedTarget};
@@ -7357,6 +7355,45 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let bad_target = encode_json(&json!([0, {"tempLimitC": 90},
             {"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {}}, "stressTest": true}])).unwrap();
         assert!(native_temperature_apply_candidate(&bad_target).is_err());
+    }
+
+    #[test]
+    fn native_apply_payload_admits_the_runner_lease_option() {
+        let key = "pci:0x00008086:0x0000e20b@3:0.0";
+        let expected = apply_target(key, 3);
+        let lease = json!({"runId": "run-7", "generation": 3});
+        // The renderer shape Auto Tuning sends: [deviceId, patch,
+        // {expectedTarget, runnerLease}].
+        let renderer = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert_eq!(native_apply_payload(&renderer).unwrap().unwrap().device_id, 0,
+            "the runner lease is admitted beside the target proof");
+        // The lease composes with the supervised-apply opt-in.
+        let with_stress = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "stressTest": true, "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&with_stress).unwrap().is_some());
+        // The lease is admitted by presence: a malformed one reaches the
+        // mediation refusal instead of taking the broker route as if absent.
+        let malformed = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": {"runId": "run-7"}}])).unwrap();
+        assert!(native_apply_payload(&malformed).unwrap().is_some());
+        // A future option still declines, even beside a lease.
+        let unknown = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone(), "futureOption": true}])).unwrap();
+        assert!(native_apply_payload(&unknown).unwrap().is_none());
+        // A lease alone is never the target proof.
+        let lease_only = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&lease_only).unwrap().is_none());
+        // The leased-temperature shape mirrors Direct.
+        let leased_temperature = encode_json(&json!([0, {"tempLimitC": 90},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_temperature_apply_candidate(&leased_temperature).unwrap().is_some(),
+            "a leased single-temperature apply admits the runner lease");
+        // Profiles stay strict: the Profiles page sends no lease.
+        let profile = encode_json(&json!([0, {"powerLimitW": 200},
+            {"profileApply": true, "expectedTarget": expected, "runnerLease": lease}])).unwrap();
+        assert!(native_apply_payload(&profile).unwrap().is_none());
     }
 
     #[test]

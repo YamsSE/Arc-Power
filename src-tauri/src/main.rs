@@ -4520,6 +4520,14 @@ fn handle_native_tray_rebuild(
     Some(rebuild())
 }
 
+/// In a native-only build an apply shape no native seam claimed has no
+/// compatibility handler to take it. Name the refusal instead of leaking the
+/// broker transport error; a build with a broker keeps the existing route.
+fn unclaimed_apply_refusal(channel: &str, role: &str, has_compatibility_writer: bool) -> Option<&'static str> {
+    (role == "main" && channel == "apply-settings" && !has_compatibility_writer)
+        .then_some("This control is not supported by this build; no GPU settings were written.")
+}
+
 #[tauri::command]
 async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc<Broker>>, channel: String, args: Value) -> Reply {
     authorize(&window)?;
@@ -5165,6 +5173,10 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         // use. A channel it does not serve fails closed here instead of
         // waiting on a compatibility broker that mock no longer spawns.
         return Err(format!("{channel} is not available in mock mode"));
+    }
+    if let Some(refusal) = unclaimed_apply_refusal(&channel, role,
+        recovered_lock(&broker.writer).is_some()) {
+        return Err(refusal.into());
     }
     let active_invocation = active_invocation.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -7751,6 +7763,16 @@ mod tests {
             assert_eq!(native_fps_poll_owned(role, channel, mock), expected,
                 "{role}/{channel}/mock={mock}");
         }
+    }
+
+    #[test]
+    fn an_unclaimed_apply_in_a_native_only_build_names_the_refusal() {
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "main", false),
+            Some("This control is not supported by this build; no GPU settings were written."));
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "main", true), None,
+            "a compatibility writer takes the declined shape");
+        assert_eq!(unclaimed_apply_refusal("get-capabilities", "main", false), None);
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "overlay", false), None);
     }
 
     #[test]
