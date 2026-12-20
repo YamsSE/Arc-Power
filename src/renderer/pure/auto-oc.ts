@@ -1,6 +1,6 @@
 import { controlDisplay } from './slider.ts';
-import type { RangeInfo } from '../types.ts';
-import { coreOffsetCurveRefusal } from './vf-scan.ts';
+import type { RangeInfo, VfCurveRange } from '../types.ts';
+import { coreOffsetCurveRefusal, evaluateVfCurveTables, vfCurveRangeValid } from './vf-scan.ts';
 import type { VfCurvePoint } from './vf-curve.ts';
 
 // Auto Tuning staged planning and soak classification (pure, DOM-free).
@@ -686,7 +686,7 @@ export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
     return { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
   }
   if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not available on integrated, mobile or hybrid graphics.' };
-  if (!facts.offsetSupported || !facts.offsetRange || !Number.isFinite(facts.offsetRange.max) || facts.offsetRange.max <= 0) {
+  if (!autoOcCoreOffsetUsable(facts.offsetSupported, facts.offsetRange)) {
     return { code: 'no-frequency-offset', message: 'This GPU has no writable frequency offset.' };
   }
   if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
@@ -695,6 +695,132 @@ export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
   if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
   if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test run to finish.' };
   return null;
+}
+
+/** One shared Undervolt/Overclock preflight row. */
+export type AutoOcPreflightState = 'ready' | 'not-ready' | 'unknown' | 'skipped';
+
+export type AutoOcSharedPreflightRowId =
+  | 'b-series' | 'discrete' | 'vf-curve' | 'curve-range' | 'stock-curve'
+  | 'live-curve' | 'curve-reference' | 'zero-core-offsets' | 'fan-auto'
+  | 'no-active-profile' | 'arc-sleep-idle' | 'stability-idle'
+  | 'elevated-host' | 'live-gate';
+
+export interface AutoOcPreflightRow {
+  id: AutoOcSharedPreflightRowId;
+  label: string;
+  state: AutoOcPreflightState;
+  /** Optional stage / preview exemption: a non-ready state does not block. */
+  optional?: boolean;
+}
+
+export interface AutoOcSharedPreflightInput {
+  battlemage: boolean;
+  /** Resolved B570/B580 model; null is a blocking refusal. */
+  autoTuningModel?: 'B570' | 'B580' | null;
+  integrated: boolean;
+  mobile: boolean;
+  /** The capabilities read succeeded; false makes controls UNKNOWN, never unsupported. */
+  capsReadable: boolean;
+  vfSupported: boolean;
+  vfRange: VfCurveRange | null | undefined;
+  stockCurve: VfCurvePoint[] | null | undefined;
+  liveCurve: VfCurvePoint[] | null | undefined;
+  freqOffsetMhz: number | null | undefined;
+  voltOffsetV: number | null | undefined;
+  fanControl: boolean;
+  fanMode: string | null;
+  activeProfile: boolean;
+  arcSleepActive: boolean;
+  stabilityRunning: boolean;
+  /** Native gate payload; null when the read is unavailable. */
+  gate: { enabled: boolean; elevated: boolean } | null;
+  /** Mock/preview host: Fan Auto, Elevated host and Live gate are exempt. */
+  preview: boolean;
+  /** A VF cleanup latch belongs to this GPU. */
+  cleanupPending?: boolean;
+}
+
+export interface AutoOcSharedPreflight {
+  rows: AutoOcPreflightRow[];
+  /** First refusal in the Undervolt preflight's order and messages. */
+  refusal: AutoOcRefusal | null;
+}
+
+/**
+ * ONE evaluation of the fourteen preflight predicates shared by the
+ * Undervolt and Overclock tabs. Both modes render these rows and both
+ * admission decisions consume this refusal, so the checklist and the CTA can
+ * never disagree. Unknown (an unreadable required value) blocks and is never
+ * green; skipped is reserved for an unsupported optional stage and the
+ * documented preview-only exemptions.
+ */
+export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput): AutoOcSharedPreflight {
+  const tables = evaluateVfCurveTables(input.vfRange, input.stockCurve, input.liveCurve);
+  const rangePresent = input.vfRange !== null && input.vfRange !== undefined;
+  const coreZero = coreOffsetsZero(input.freqOffsetMhz, input.voltOffsetV);
+  const curveState = (valid: boolean, table: VfCurvePoint[] | null | undefined): AutoOcPreflightState =>
+    !input.capsReadable ? 'unknown'
+      : !rangePresent ? 'unknown'
+        : !tables.rangeOk ? 'not-ready'
+          : table === null || table === undefined ? 'unknown'
+            : valid ? 'ready' : 'not-ready';
+  const referenceState: AutoOcPreflightState = !input.capsReadable || !rangePresent ? 'unknown'
+    : !tables.rangeOk ? 'not-ready'
+      : input.stockCurve === null || input.stockCurve === undefined
+        || input.liveCurve === null || input.liveCurve === undefined ? 'unknown'
+        : !tables.stockOk || !tables.liveOk ? 'not-ready'
+          : tables.referenceOk ? 'ready' : 'not-ready';
+  const gateState = (ok: boolean): AutoOcPreflightState =>
+    input.gate === null
+      ? (input.preview ? 'skipped' : 'unknown')
+      : ok ? 'ready' : input.preview ? 'skipped' : 'not-ready';
+  const fanState: AutoOcPreflightState = !input.fanControl || input.fanMode === 'auto'
+    ? 'ready'
+    : input.preview ? 'skipped'
+      : input.fanMode === null ? 'unknown' : 'not-ready';
+  const rows: AutoOcPreflightRow[] = [
+    { id: 'b-series', label: 'B-series GPU', state: input.battlemage ? 'ready' : 'not-ready' },
+    { id: 'discrete', label: 'Discrete GPU', state: !input.integrated && !input.mobile ? 'ready' : 'not-ready' },
+    { id: 'vf-curve', label: 'VF curve', state: !input.capsReadable ? 'unknown' : input.vfSupported ? 'ready' : 'not-ready' },
+    {
+      id: 'curve-range', label: 'Curve range',
+      state: !input.capsReadable ? 'unknown' : !rangePresent ? 'unknown' : tables.rangeOk ? 'ready' : 'not-ready',
+    },
+    { id: 'stock-curve', label: 'STOCK curve', state: curveState(tables.stockOk, input.stockCurve) },
+    { id: 'live-curve', label: 'Live curve', state: curveState(tables.liveOk, input.liveCurve) },
+    { id: 'curve-reference', label: 'Curve reference', state: referenceState },
+    {
+      id: 'zero-core-offsets', label: 'Zero core offsets',
+      state: coreZero === null ? 'unknown' : coreZero ? 'ready' : 'not-ready',
+    },
+    { id: 'fan-auto', label: 'Fan Auto', state: fanState, optional: input.preview },
+    { id: 'no-active-profile', label: 'No active profile', state: input.activeProfile ? 'not-ready' : 'ready' },
+    { id: 'arc-sleep-idle', label: 'Arc Sleep idle', state: input.arcSleepActive ? 'not-ready' : 'ready' },
+    { id: 'stability-idle', label: 'Stability test idle', state: input.stabilityRunning ? 'not-ready' : 'ready' },
+    { id: 'elevated-host', label: 'Elevated host', state: gateState(input.gate?.elevated === true), optional: input.preview },
+    { id: 'live-gate', label: 'Live gate', state: gateState(input.gate?.enabled === true), optional: input.preview },
+  ];
+
+  let refusal: AutoOcRefusal | null = null;
+  if (!input.battlemage) refusal = { code: 'not-b-series', message: 'VF Auto Tuning needs an Intel Arc B-series GPU.' };
+  else if (input.autoTuningModel === null) refusal = { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
+  else if (input.integrated || input.mobile) refusal = { code: 'integrated-mobile', message: 'Not for integrated, mobile or hybrid graphics.' };
+  else if (!input.vfSupported) refusal = { code: 'no-vf-curve', message: 'This GPU has no writable VF curve.' };
+  else if (!tables.rangeOk) refusal = { code: 'no-vf-range', message: 'The VF curve range is unavailable.' };
+  else if (input.cleanupPending === true) refusal = { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
+  else if (!tables.stockOk) refusal = { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
+  else if (!tables.liveOk) refusal = { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
+  else if (!tables.referenceOk) refusal = { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
+  else if (coreZero === null) refusal = { code: 'core-offsets-unknown', message: 'The core offsets could not be read. Refresh the GPU and try again.' };
+  else if (coreZero !== true) refusal = { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
+  else if (input.fanControl && input.fanMode !== 'auto' && !input.preview) refusal = { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
+  else if (input.activeProfile) refusal = { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  else if (input.arcSleepActive) refusal = { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
+  else if (input.stabilityRunning) refusal = { code: 'stability-active', message: 'Wait for the stability test to finish.' };
+  else if (!input.preview && input.gate?.elevated !== true) refusal = { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
+  else if (!input.preview && input.gate?.enabled !== true) refusal = { code: 'gate', message: 'Auto Tuning is not enabled for this host.' };
+  return { rows, refusal };
 }
 
 export interface CoreRunStartInput {
@@ -1623,6 +1749,29 @@ export interface AutoOcOffsetStatusInput {
 export function autoOcUsableRange(range: AutoOcRange | null | undefined): boolean {
   return !!range && Number.isFinite(Number(range.min)) && Number.isFinite(Number(range.max))
     && Number(range.max) > 0;
+}
+
+/**
+ * Tri-state capability of the core frequency offset control: the control is
+ * supported AND a range exists with a finite positive maximum.
+ *
+ * A true/false answer is only claimed from a successful capabilities read;
+ * an unreadable payload is null (unknown), never "unsupported". The
+ * Overclock preflight row and its admission predicate both call this.
+ */
+export function autoOcCoreOffsetUsable(supported: boolean, range: AutoOcRange | null | undefined): boolean {
+  return supported && !!range
+    && Number.isFinite(Number(range.max)) && Number(range.max) > 0;
+}
+
+/** The tri-state wrapper: an unreadable capabilities payload is unknown. */
+export function autoOcCoreOffsetCapability(input: {
+  capsReadable: boolean;
+  supported: boolean;
+  range: AutoOcRange | null | undefined;
+}): boolean | null {
+  if (!input.capsReadable) return null;
+  return autoOcCoreOffsetUsable(input.supported, input.range);
 }
 
 /**
