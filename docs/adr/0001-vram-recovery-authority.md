@@ -56,8 +56,9 @@ and `deny_unknown_fields`. A corrupt, torn, future or mismatched document
 grants no authority and is never overwritten. Any enabling slice must make the
 retest offer one-shot - consuming it is a single atomic transition - and must
 record the tuple under retest BEFORE the retest starts, so a crash cannot leave
-an offer that outlives its evidence or a retest whose tuple is unknown. Phase 1
-ships only the typed status contract; it creates no offer and starts nothing.
+an offer that outlives its evidence or a retest whose tuple is unknown. The
+typed status contract and persistence primitives create no offer and start no
+retest on their own.
 
 #### Schema-2 persistence and downgrade restriction
 
