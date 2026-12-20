@@ -734,7 +734,7 @@ export interface AutoOcSharedPreflightInput {
   arcSleepActive: boolean;
   stabilityRunning: boolean;
   /** Native gate payload; null when the read is unavailable. */
-  gate: { enabled: boolean; elevated: boolean } | null;
+  gate: { enabled: boolean; elevated: boolean; reason?: string | null } | null;
   /** Mock/preview host: Fan Auto, Elevated host and Live gate are exempt. */
   preview: boolean;
   /** A VF cleanup latch belongs to this GPU. */
@@ -819,8 +819,26 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput)
   else if (input.arcSleepActive) refusal = { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
   else if (input.stabilityRunning) refusal = { code: 'stability-active', message: 'Wait for the stability test to finish.' };
   else if (!input.preview && input.gate?.elevated !== true) refusal = { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
-  else if (!input.preview && input.gate?.enabled !== true) refusal = { code: 'gate', message: 'Auto Tuning is not enabled for this host.' };
+  else if (!input.preview && input.gate?.enabled !== true) refusal = { code: 'gate', message: input.gate?.reason || 'Auto Tuning is not enabled for this host.' };
   return { rows, refusal };
+}
+
+/**
+ * The composed admission refusal: the existing core/recovery decision first,
+ * then the shared preflight predicates. A VF retest deliberately runs while
+ * its verified custom curve is live, so only the two curve-divergence
+ * refusals are exempt for it - invalid or missing curve data and every other
+ * refusal still block, and a fresh (non-retest) divergent curve blocks.
+ */
+export function composeAutoOcAdmissionRefusal(
+  core: AutoOcRefusal | null,
+  shared: AutoOcRefusal | null,
+  retestVfCurve: boolean,
+): AutoOcRefusal | null {
+  const exempt = (entry: AutoOcRefusal | null): boolean => retestVfCurve
+    && (entry?.code === 'vf-curve-custom' || entry?.code === 'reference-mismatch');
+  if (exempt(core)) return exempt(shared) ? null : shared;
+  return core ?? shared;
 }
 
 export interface CoreRunStartInput {

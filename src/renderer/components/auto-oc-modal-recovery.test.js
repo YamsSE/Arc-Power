@@ -88,7 +88,7 @@ test('the fly-in final action runs the shared host transaction and never a rende
 });
 
 test('a proven recovery reply clears the VF latch and a latched retry is not offered', () => {
-  const reset = section(modal, 'async function resetPendingResult(): Promise<void> {', 'function vfRangeOk(');
+  const reset = section(modal, 'async function resetPendingResult(): Promise<void> {', 'function vfCleanupPendingNow(');
   const success = section(reset, 'if (outcome.success) {', '} else if (ui.busy) {');
   // Only the proven-success branch records the recovery; every refusal,
   // timeout or unproven read keeps the latch.

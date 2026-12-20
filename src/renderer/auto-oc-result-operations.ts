@@ -1,12 +1,12 @@
 import type { ArcPowerApi, AutoOcJournal } from './arcpower.d.ts';
-import type { ApplyResponse, Capabilities, DeviceState, Settings, VfCurveRange } from './types.ts';
+import type { ApplyResponse, Capabilities, DeviceState, Settings } from './types.ts';
 import type { ExpectedGpuApplyTarget } from './pure/gpu-apply-target.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
 import type { RunSnapshot } from './components/auto-oc-apply-flyin.ts';
 import { DEVICE_CHANGED_MESSAGE } from './components/auto-oc-apply-flyin.ts';
 import { resolveActiveProfile } from './pure/active-profile.ts';
 import { isValidNativeVfCurve, type VfCurvePoint } from './pure/vf-curve.ts';
-import { vfCurveRestoreWrite, vfRestoreMatches } from './pure/vf-scan.ts';
+import { vfCurveRangeValid, vfCurveRestoreWrite, vfRestoreMatches } from './pure/vf-scan.ts';
 import { targetWritePlan, withinControlStep, clearJournalWithRetry, type TuningTarget } from './pure/auto-tuning-apply.ts';
 import type { VfUndervoltStatus } from './vf-undervolt-runner.ts';
 import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
@@ -54,14 +54,6 @@ export function createDeferredResultOperations(deps: {
       && snapshot.expectedTarget !== null && sameApplyTarget(selection.expectedTarget, snapshot.expectedTarget);
   }
 
-  function vfRangeOk(range: VfCurveRange | null | undefined): range is VfCurveRange {
-    return !!range
-      && Number.isFinite(range.voltageMinV) && Number.isFinite(range.voltageMaxV)
-      && Number.isFinite(range.freqMinMhz) && Number.isFinite(range.freqMaxMhz)
-      && range.voltageMinV <= range.voltageMaxV && range.freqMinMhz <= range.freqMaxMhz
-      && Number.isFinite(range.maxPoints) && range.maxPoints >= 2;
-  }
-
   /** Make the target tuple live, writing only the controls that differ. */
   async function ensureTargetLive(
     snapshot: RunSnapshot,
@@ -98,7 +90,7 @@ export function createDeferredResultOperations(deps: {
     const curve = target.vfCurve;
     if (!curve) throw new Error('The tuned VF curve is unavailable.');
     const range = snapshot.caps?.vfCurveRange;
-    if (!vfRangeOk(range)) throw new Error('The VF range is unavailable.');
+    if (!vfCurveRangeValid(range)) throw new Error('The VF range is unavailable.');
     target.vfCurve = await applyVerifiedVfResult({
       target: curve, baseline: snapshot.baseline.vfCurve, range,
       readLive: async () => {
