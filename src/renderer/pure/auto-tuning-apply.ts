@@ -68,6 +68,8 @@ export interface TuningComparison {
   safeDisabledReason: string | null;
   safeNotes: string[];
   exactNotes: string[];
+  /** Proven identity of a VF safer curve, relative to the run snapshot. */
+  safeCurveOrigin?: 'stock' | 'before-test';
 }
 
 export interface OcComparisonInput {
@@ -165,7 +167,7 @@ function curveTopMhz(curve: VfCurvePoint[] | null): number | null {
   return finite(curve[curve.length - 1]?.freqMhz);
 }
 
-function sameCurve(a: VfCurvePoint[] | null, b: VfCurvePoint[] | null): boolean {
+export function sameCurve(a: VfCurvePoint[] | null, b: VfCurvePoint[] | null): boolean {
   if (!a || !b) return a === b;
   return a.length === b.length
     && a.every((point, index) => point.voltageV === b[index].voltageV && point.freqMhz === b[index].freqMhz);
