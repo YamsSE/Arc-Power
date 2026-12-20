@@ -1166,6 +1166,68 @@ where
     }
 }
 
+/// One retest worker over injected host operations. The worker never touches
+/// hardware directly, so the chain order and every failure path are testable.
+pub trait RetestWorkerIo {
+    /// Install the retained flight and close writer admission.
+    fn retain_flight(&mut self) -> Result<(), String>;
+    /// Apply the candidate inline under the held gates and verify read-back.
+    fn apply_candidate(&mut self) -> Result<(), String>;
+    /// Start the fresh validation window.
+    fn start_window(&mut self) -> Result<(), String>;
+    /// Wait for the window and report whether it qualified.
+    fn await_window(&mut self) -> Result<bool, String>;
+    /// Persist and verify the committed success marker.
+    fn commit_success(&mut self) -> Result<(), String>;
+    /// Restore the captured pre-tuple, verify every axis and durably settle.
+    fn finalize_restore(&mut self) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetestWorkerOutcome {
+    Committed,
+    /// The candidate failed and the captured tuple was restored and verified.
+    Restored,
+}
+
+impl RetestWorkerOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Committed => "committed", Self::Restored => "restored" }
+    }
+}
+
+/// Run exactly one retest attempt. Any failure after the candidate may have
+/// been written restores and verifies; an unverified restore is an error that
+/// keeps ownership blocked, never a success.
+pub fn run_retest_worker(io: &mut dyn RetestWorkerIo) -> Result<RetestWorkerOutcome, String> {
+    io.retain_flight()?;
+    let applied = io.apply_candidate();
+    if let Err(error) = applied {
+        return io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest apply failed ({error}) and restore is unverified: {restore}"));
+    }
+    if let Err(error) = io.start_window() {
+        return io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window did not start ({error}) and restore is unverified: {restore}"));
+    }
+    match io.await_window() {
+        Ok(true) => match io.commit_success() {
+            Ok(()) => Ok(RetestWorkerOutcome::Committed),
+            Err(error) => io.finalize_restore()
+                .map(|()| RetestWorkerOutcome::Restored)
+                .map_err(|restore| format!("retest commit failed ({error}) and restore is unverified: {restore}")),
+        },
+        Ok(false) => io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window did not qualify and restore is unverified: {restore}")),
+        Err(error) => io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window failed ({error}) and restore is unverified: {restore}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,6 +1240,38 @@ mod tests {
     use super::super::tuning_recovery::{
         ControlRead, FanSupport, RecoveryEvidence, RecoveryWitness, VfDefault,
     };
+
+    #[test]
+    fn retest_worker_commits_once_or_restores_on_every_failure() {
+        struct Fake {
+            log: Vec<&'static str>, apply: Result<(), &'static str>, window: Result<bool, &'static str>,
+            commit: Result<(), &'static str>, restore: Result<(), &'static str>,
+        }
+        impl RetestWorkerIo for Fake {
+            fn retain_flight(&mut self) -> Result<(), String> { self.log.push("retain"); Ok(()) }
+            fn apply_candidate(&mut self) -> Result<(), String> { self.log.push("apply"); self.apply.map_err(str::to_owned) }
+            fn start_window(&mut self) -> Result<(), String> { self.log.push("start"); Ok(()) }
+            fn await_window(&mut self) -> Result<bool, String> { self.log.push("await"); self.window.map_err(str::to_owned) }
+            fn commit_success(&mut self) -> Result<(), String> { self.log.push("commit"); self.commit.map_err(str::to_owned) }
+            fn finalize_restore(&mut self) -> Result<(), String> { self.log.push("restore"); self.restore.map_err(str::to_owned) }
+        }
+        let fake = |apply, window, commit, restore| Fake { log: Vec::new(), apply, window, commit, restore };
+        let mut success = fake(Ok(()), Ok(true), Ok(()), Ok(()));
+        assert_eq!(run_retest_worker(&mut success).unwrap(), RetestWorkerOutcome::Committed);
+        assert_eq!(success.log, ["retain", "apply", "start", "await", "commit"]);
+        for (mut fake, expected) in [
+            (fake(Err("setter"), Ok(true), Ok(()), Ok(())), "retest apply failed"),
+            (fake(Ok(()), Ok(false), Ok(()), Ok(())), "did not qualify"),
+            (fake(Ok(()), Err("timeout"), Ok(()), Ok(())), "window failed"),
+            (fake(Ok(()), Ok(true), Err("commit"), Ok(())), "commit failed"),
+        ] {
+            assert_eq!(run_retest_worker(&mut fake).unwrap(), RetestWorkerOutcome::Restored);
+            assert_eq!(fake.log.last(), Some(&"restore"), "{expected}");
+        }
+        let mut uncertain = fake(Ok(()), Ok(true), Err("commit"), Err("mismatch"));
+        let error = run_retest_worker(&mut uncertain).unwrap_err();
+        assert!(error.contains("restore is unverified"), "{error}");
+    }
 
     #[test]
     fn retest_candidate_patch_never_writes_vram_and_refuses_a_mismatch() {
