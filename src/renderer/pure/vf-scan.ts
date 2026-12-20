@@ -70,6 +70,8 @@ export interface VfApplyResponse {
   topDeltaMhz?: number | null;
   /** Largest absolute per-point frequency divergence (MHz). */
   maxFrequencyDeltaMhz?: number | null;
+  searchAdmission?: boolean;
+  originDriftMv?: number | null;
   /** The driver changed a valid curve; the read-back is its own solution. */
   driverAdjusted?: boolean | null;
   /** The native per-control message, surfaced verbatim for the row/abort. */

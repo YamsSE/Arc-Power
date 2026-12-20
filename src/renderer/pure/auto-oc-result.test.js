@@ -4,6 +4,18 @@ import { baselineCaptureComplete, applyVerifiedVfResult, verifyResultRestore, ba
 import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from './vf-apply-outcome.ts';
 
 const requested = [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1, freqMhz: 2000 }];
+test('written search admission adopts native top verdict but rejects excessive top and cleanup', async () => {
+  const target = [{ voltageV: .8, freqMhz: 2000 }, { voltageV: 1, freqMhz: 2500 }, { voltageV: 1.2, freqMhz: 3000 }];
+  const baseline = target.map(p => ({ ...p, freqMhz: p.freqMhz - 10 }));
+  const readBackCurve = [{ voltageV: .81, freqMhz: 2010 }, { voltageV: 1.05, freqMhz: 2560 }, { voltageV: 1.21, freqMhz: 3010 }];
+  const range = { voltageMinV: .4, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 4000, maxPoints: 8 };
+  const run = (per) => applyVerifiedVfResult({ target, baseline, range, readLive: async () => baseline,
+    cleanupPending: () => false, write: async () => vfResultResponse({ result: { ok: true, perControl: { vfCurve: per } } }) });
+  const per = { ok: true, driverAdjusted: true, searchAdmission: true, topDeltaMhz: 10, maxFrequencyDeltaMhz: 60, readBackCurve };
+  assert.deepEqual(await run(per), readBackCurve);
+  await assert.rejects(run({ ...per, topDeltaMhz: 51, readBackCurve: [...readBackCurve.slice(0, 2), { ...readBackCurve[2], freqMhz: 3051 }] }));
+  await assert.rejects(run({ ...per, cleanupPending: true }));
+});
 test('a missing applicable scalar or curve cannot prove a baseline restore', () => {
   const baseline = { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vramFreqOffsetGts: 2000, vfCurve: requested };
   const all = { core: true, voltage: true, pl: true, vram: true, curve: true };
@@ -226,6 +238,15 @@ async function resultRig(options = {}) {
       state.unstableAfterWrite = false;
       return { result: { ok: false, perControl: { vfCurve: { ok: false, errorCode: 'readback-unstable', readBackCurve: structuredClone(adjusted), message: 'unstable read-back' } } } };
     }
+    if (state.unstableVerifiedRollback && patch.vfCurveSearchAdmission) {
+      return { result: { ok: false, perControl: { vfCurve: {
+        ok: false, errorCode: 'readback-unstable', deviceKey: 'gpu', cleanupPending: false,
+        readBackEqual: false, silentNoop: false, restored: true,
+        rollback: { attempted: true, ok: true, setResult: 0, readBackCurve: structuredClone(baselineCurve),
+          message: 'the captured LIVE curve was restored and verified' },
+        message: 'read-back did not stabilize; the previously applied LIVE curve was restored and verified, so no profile settings were committed',
+      } } } };
+    }
     if (state.reject && patch.vfCurveSearchAdmission) { state.reject = false; return { result: { ok: true, perControl: { vfCurve: { ok: false, message: 'refused' } } } }; }
     if (state.rejectCore && patch.gpuFreqOffsetMhz === 100) return { result: { ok: true, perControl: { gpuFreqOffsetMhz: { ok: false } } } };
     if (state.rejectVram && patch.vramFreqOffsetGts === 10) return { result: { ok: true, perControl: { vramFreqOffsetGts: { ok: false } } } };
@@ -287,9 +308,20 @@ test('a post-write readback refusal is never silently re-written', async () => {
   const r = await resultRig(); r.state.unstableAfterWrite = true;
   const result = await r.run();
   assert.equal(result.transaction.kind, 'write-error');
+  assert.equal(result.transaction.postWriteMismatch, true);
   assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 1);
   assert.equal(r.state.profiles.length, 0);
   assert.equal(r.state.journal, true);
+});
+
+test('verified rollback after unstable readback neither rewrites nor offers Retry Apply', async () => {
+  const r = await resultRig(); r.state.unstableVerifiedRollback = true;
+  const { transaction } = await r.run();
+  assert.equal(transaction.kind, 'write-error');
+  assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 1);
+  assert.equal(transaction.profileActive, false);
+  assert.equal(transaction.postWriteMismatch, true); // modal suppresses Retry Apply
+  assert.equal(r.state.profiles.length, 0);
 });
 
 test('real deferred control refusal retains the journal without automatic restore', async () => {

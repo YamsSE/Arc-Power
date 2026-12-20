@@ -258,7 +258,11 @@ read-back is no longer rejected by exact relative-shape equality: the guard
 uses the apply's own policy (10 MHz per point for bounded/adaptive, exact for
 strict, the 50 MHz resolved-top allowance for search admission), while the
 envelope verdict keeps the upward, plateau, ignored-edit and 1 mV voltage
-refusals.
+refusals for the non-search envelope policies. A written search-admission
+result instead follows the native resolved-top verdict, without reapplying a
+per-point frequency or voltage-residual bound in the renderer; already-live
+skips retain their strict normalized proof. Cleanup-pending results and a top
+more than 50 MHz above the request are never adopted.
 
 Restore verification retries a transient native read error a bounded number of
 times and judges the final read-back with the same normalized model, keeping

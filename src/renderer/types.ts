@@ -246,6 +246,8 @@ export interface PerControlResult {
   topDeltaMhz?: number;
   /** Largest absolute frequency divergence from the requested curve (MHz). */
   maxFrequencyDeltaMhz?: number;
+  searchAdmission?: boolean;
+  originDriftMv?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
   silentNoop?: boolean;
   /** The driver saved the requested GPU scaler preference while the active
