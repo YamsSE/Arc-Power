@@ -1151,7 +1151,8 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             .filter(|mode|["exact-alu","not-measured"].contains(mode)) {
             clean.insert("computeOracle".into(),json!(mode));
         }
-        for (key,bound) in [("lagSubmissions",64.0),("bandsPerCheck",16.0),("verificationTargets",8.0),("aluBands",8.0)] {
+        for (key,bound) in [("lagSubmissions",64.0),("bandsPerCheck",16.0),("verificationTargets",8.0),("aluBands",8.0),
+            ("cycleSubmissions",4096.0),("cycleChecks",4096.0)] {
             if let Some(value)=finite(coverage.get(key)).filter(|value|*value>=0.0&&*value<=bound) {
                 clean.insert(key.into(),json!(js_round(value)));
             }
@@ -1168,6 +1169,24 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             clean.insert("probeWaitMsMax".into(),json!(js_round(value)));
         }
         if !clean.is_empty() { normalized["probeCoverage"]=Value::Object(clean); }
+    }
+    // First render-integrity failure attribution: which half of the probe
+    // failed and where. Additive - a clean run writes no key, and a report from
+    // before the field keeps its exact shape.
+    if let Some(failure)=report.get("workloadArtifactFailure").filter(|value|value.is_object()) {
+        let mut clean=serde_json::Map::new();
+        for key in ["bandProbeFailed","aluOracleFailed"] {
+            if let Some(value)=failure.get(key).and_then(Value::as_bool) { clean.insert(key.into(),json!(value)); }
+        }
+        for key in ["bandProbeMismatchedBytes","aluOracleMismatchedBytes"] {
+            if let Some(value)=finite(failure.get(key)).filter(|value|*value>=0.0) { clean.insert(key.into(),json!(js_round(value))); }
+        }
+        for (key,bound) in [("target",4096.0),("bandStart",4096.0),("bandTick",1e15),("tick",1e15),("seed",4_294_967_296.0)] {
+            if let Some(value)=finite(failure.get(key)).filter(|value|*value>=0.0&&*value<=bound) {
+                clean.insert(key.into(),json!(js_round(value)));
+            }
+        }
+        if !clean.is_empty() { normalized["workloadArtifactFailure"]=Value::Object(clean); }
     }
     // Sysman health: read-only evidence, bounded to the fields the verdict and
     // the UI use.
@@ -1906,6 +1925,38 @@ mod tests {
             "outcome":"passed","workloadProbeInFlight":"false","workloadProbeWaitMs":-1}),&clock).unwrap().unwrap();
         assert!(invalid.get("workloadProbeInFlight").is_none(),"{invalid}");
         assert!(invalid.get("workloadProbeWaitMs").is_none(),"{invalid}");
+    }
+
+    /// The coverage unit and the first-failure attribution are additive report
+    /// fields: a stored run can now say whether the band probe or the exact-ALU
+    /// oracle failed and which target/band/tick it came from. Old reports keep
+    /// their exact shape, and out-of-vocabulary values are dropped, not clamped.
+    #[test]
+    fn the_probe_cycle_and_artifact_failure_attribution_normalize_additively() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","abortReason":"artifact-error",
+            "workloadArtifactFailure":{"bandProbeFailed":true,"aluOracleFailed":false,
+                "bandProbeMismatchedBytes":1,"aluOracleMismatchedBytes":0,
+                "target":279,"bandStart":256,"bandTick":4,"tick":7,"seed":42},
+            "probeCoverage":{"checks":47,"cycleSubmissions":188,"cycleChecks":47}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["workloadArtifactFailure"],json!({
+            "bandProbeFailed":true,"aluOracleFailed":false,
+            "bandProbeMismatchedBytes":1.0,"aluOracleMismatchedBytes":0.0,
+            "target":279.0,"bandStart":256.0,"bandTick":4.0,"tick":7.0,"seed":42.0}));
+        assert_eq!(report["probeCoverage"],json!({"checks":47.0,"cycleSubmissions":188.0,"cycleChecks":47.0}));
+        // Re-normalising the stored shape is byte-identical.
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+
+        // A non-boolean flag and an unbounded cycle are not evidence: dropped.
+        let bad=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed",
+            "workloadArtifactFailure":{"bandProbeFailed":"yes","target":-1,"seed":1e30},
+            "probeCoverage":{"checks":1,"cycleSubmissions":99999}}),
+            &clock).unwrap().unwrap();
+        assert!(bad.get("workloadArtifactFailure").is_none(),"{bad}");
+        assert!(bad["probeCoverage"].get("cycleSubmissions").is_none(),"{bad}");
     }
 
     /// AC-A7: the probe residency contract and the run's VRAM temperature are
