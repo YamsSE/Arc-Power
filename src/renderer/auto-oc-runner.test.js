@@ -13,10 +13,14 @@ const baseline = { gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, powerLimitW: 150, vra
 
 async function scenario(retests = ['passed'], options = {}) {
   let time = 0, seq = 0, vram = 2400, injected = false, retestCount = 0, restored = false, recoveryCoreApplies = 0, saved = 0;
-  const runs = new Map(), states = [];
+  const runs = new Map(), states = [], applies = [];
+  const runPlan = options.vramSteps
+    ? { ...plan, stages: [plan.stages[0], { ...plan.stages[1], steps: options.vramSteps }] }
+    : plan;
+  const tdrAt = options.tdrAt ?? 2500;
   const api = {
     journal: async () => {}, clearJournal: async () => {},
-    applyControl: async (stage, value) => { if (stage === 'vram') vram = value; if (stage === 'core' && injected) recoveryCoreApplies++; },
+    applyControl: async (stage, value) => { applies.push({ stage, value }); if (stage === 'vram') vram = value; if (stage === 'core' && injected) recoveryCoreApplies++; },
     readVram: async () => options.missingReadback && injected ? null : vram,
     startSoak: async (seconds, startOptions) => {
       const validation = !!startOptions?.validation;
@@ -28,9 +32,10 @@ async function scenario(retests = ['passed'], options = {}) {
       const run = runs.get(id); if (!run) return null;
       if (run.cancelled) return { state: 'aborted', outcome: 'cancelled' };
       run.polls++;
-      const initialTdr = vram === 2500 && !run.validation && run.polls >= 3 && !injected;
+      const initialTdr = vram === tdrAt && !run.validation && run.polls >= 3 && !injected;
       if (initialTdr) injected = true;
-      const tdr = initialTdr || (run.recovery && run.result === 'tdr' && run.polls >= 3);
+      const recoveryFail = options.failRecoveryValidation === true && injected && run.seconds >= 60 && run.polls >= 3;
+      const tdr = initialTdr || recoveryFail || (run.recovery && run.result === 'tdr' && run.polls >= 3);
       const stale = run.recovery && (run.result === 'stale' || run.result === 'stale-tdr' || run.result === 'stale-tdr-early');
       const continuous = !run.validation && run.seconds >= 60;
       const terminal = tdr || (!stale && !continuous && run.polls >= 4);
@@ -42,10 +47,11 @@ async function scenario(retests = ['passed'], options = {}) {
     cancelSoak: async (id) => { const run = runs.get(id); if (run) run.cancelled = true; if (options.dropEvidenceOnCancel && run?.result === 'stale-tdr') run.lostEvidence = true; }, restoreBaseline: async () => { restored = true; }, verifyBaseline: async () => options.verifiedRestore !== false,
     preserveCurve: async () => {}, restoreMode: async () => 'stock', setMode: async (mode) => mode,
     saveProfile: async () => { saved++; return { saved: true, activated: true, status: 'success' }; }, now: () => { time += 1000; return time; },
+    ...(options.tdrRecovery ? { tdrRecovery: async () => options.tdrRecovery() } : {}),
   };
-  const status = await runAutoOc(plan, baseline, api, { isCancelled: () => options.cancelRecovery === true && states.some((s) => s.steps.some((r) => r.chip === 'retest' && r.state === 'soaking')), sleep: async () => {}, pollMs: 100,
+  const status = await runAutoOc(runPlan, baseline, api, { isCancelled: () => options.cancelRecovery === true && states.some((s) => s.steps.some((r) => r.chip === 'retest' && r.state === 'soaking')), sleep: async () => {}, pollMs: 100,
     onStatus: (value) => states.push(structuredClone(value)), deferApply: options.immediate !== true });
-  return { status, states, injected, retestCount, restored, recoveryCoreApplies, saved };
+  return { status, states, injected, retestCount, restored, recoveryCoreApplies, saved, applies };
 }
 
 test('VRAM TDR is fatal and never starts a recovery retest or saves', async () => {
@@ -58,6 +64,72 @@ test('VRAM TDR is fatal and never starts a recovery retest or saves', async () =
   assert.equal(saved, 0);
   assert.equal(restored, true);
   assert.equal(status.steps.find((row) => row.stage === 'vram' && row.value === 2500)?.outcome, 'tdr');
+});
+
+const safeRecovery = () => ({
+  devicePresent: true, workerBusy: false, settingsReadable: true,
+  tdrPolicy: { state: 'safe', code: null, rebootPending: false, effective: null, observed: null, reasons: [], detail: '' },
+});
+
+test('VRAM TDR with a verified recovery re-validates the prior tuple as a capped result', async () => {
+  const { status, retestCount, saved, restored } = await scenario(['passed'], { tdrRecovery: safeRecovery });
+  assert.equal(status.phase, 'completed', status.message);
+  assert.equal(status.resultReady, true);
+  assert.equal(status.vramEffectiveMhz, 2400);
+  assert.equal(saved, 0);
+  assert.equal(restored, false);
+  assert.equal(status.validated, true);
+  assert.ok(status.steps.some((row) => row.finalValidation && row.state === 'passed'), 'the prior tuple was retested in a fresh validation session');
+  const failed = status.steps.find((row) => row.stage === 'vram' && row.value === 2500);
+  assert.equal(failed.outcome, 'tdr');
+  assert.match(failed.detail ?? '', /2500/);
+  assert.match(status.keptMessage ?? '', /capped at the last verified 2400 MHz/);
+  assert.match(status.keptMessage ?? '', /not a pass/);
+});
+
+test('VRAM TDR never continues the ladder past the failed rung', async () => {
+  const { status, applies } = await scenario(['passed'], {
+    tdrRecovery: safeRecovery, vramSteps: [2450, 2500], tdrAt: 2450,
+  });
+  assert.equal(status.phase, 'completed', status.message);
+  assert.ok(!applies.some((entry) => entry.stage === 'vram' && entry.value === 2500), 'the next rung was never written');
+  assert.equal(applies.filter((entry) => entry.stage === 'vram' && entry.value === 2450).length, 1, 'the failed rung is never retried');
+});
+
+test('VRAM TDR waits for a busy recovery worker before retesting', async () => {
+  let calls = 0;
+  const { status } = await scenario(['passed'], {
+    tdrRecovery: () => (++calls < 3 ? { ...safeRecovery(), workerBusy: true } : safeRecovery()),
+  });
+  assert.equal(status.phase, 'completed', status.message);
+  assert.ok(calls >= 3);
+});
+
+test('VRAM TDR without a verified device recovery aborts with the fatal reason', async () => {
+  const { status, retestCount } = await scenario(['passed'], {
+    tdrRecovery: () => ({ ...safeRecovery(), devicePresent: false }),
+  });
+  assert.equal(status.phase, 'failed');
+  assert.equal(status.resultReady, false);
+  assert.equal(retestCount, 0);
+  assert.match(status.abortReason ?? '', /Fatal hardware event ended the VRAM window|Recovery was not verified/);
+});
+
+test('VRAM TDR with an unknown TDR policy aborts instead of retesting', async () => {
+  const { status } = await scenario(['passed'], {
+    tdrRecovery: () => ({ ...safeRecovery(), tdrPolicy: null }),
+  });
+  assert.equal(status.phase, 'failed');
+  assert.equal(status.resultReady, false);
+  assert.match(status.message, /TDR policy state is unknown/);
+});
+
+test('VRAM TDR recovery retest failure aborts with the fatal reason', async () => {
+  const { status } = await scenario(['passed'], { tdrRecovery: safeRecovery, failRecoveryValidation: true });
+  assert.equal(status.phase, 'failed');
+  assert.equal(status.resultReady, false);
+  assert.match(status.message, /tdr/i);
+  assert.match(status.message, /2500/);
 });
 
 // ---------------------------------------------------------------------------
