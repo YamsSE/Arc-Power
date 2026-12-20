@@ -131,6 +131,34 @@ export interface VfProbeEvidence {
   artifactFailure: VfArtifactFailure | null;
 }
 
+/** Window-local, copy-only evidence. It never participates in a verdict. */
+export interface VfClockHoldEvidence {
+  window: 'baseline' | 'candidate' | 'validation';
+  label: string;
+  runId: string | null;
+  meanClockMhz: number | null;
+  baselineMeanMhz: number | null;
+  noiseBandMhz: number | null;
+  clockHolds: boolean | null;
+  state: string | null;
+  outcome: string | null;
+  abortReason: string | null;
+  clockLevels: number;
+  sliceIssue: string | null;
+  probe: { covered: boolean; reason: string | null; checks: number; requiredChecks: number; submits: number | null; requiredSubmits: number; submissionsKnown: boolean };
+}
+
+/** Bounded host codes/IDs only: do not copy arbitrary host error text. */
+function clockEvidenceCode(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value) ? value : null;
+}
+
+/** Snapshot is passed to the existing Copy diagnostics action, never persisted. */
+export function formatVfUndervoltClockDiagnostics(status: Pick<VfUndervoltStatus, 'clockHoldEvidence'>): string {
+  const entries = status.clockHoldEvidence ?? [];
+  return entries.length ? 'Undervolt clock-hold windows:\n' + entries.map((entry) => JSON.stringify(entry)).join('\n') : '';
+}
+
 export function buildVfWindowInput(before: VfUndervoltWindow | null | undefined, after: VfUndervoltWindow | null | undefined, context: WindowInputContext) {
   const counters = (sample: VfUndervoltWindow | null | undefined) => ({
     samples: sample?.sampleCount, checks: sample?.artifactChecks, artifactErrors: sample?.artifactErrorCount,
@@ -292,6 +320,8 @@ export interface VfUndervoltRowResult {
 }
 
 export interface VfUndervoltStatus {
+  /** Bounded snapshots of clock-hold windows, for diagnostics only. */
+  clockHoldEvidence?: VfClockHoldEvidence[];
   wheaWarningText?: string | null;
   wheaWarning?: import('./types.ts').WheaWarning | null;
   phase: 'idle' | 'running' | 'restoring' | 'completed' | 'failed' | 'cancelled';
@@ -479,6 +509,7 @@ export async function runVfUndervolt(
     }
     options.onStatus({
     ...status,
+    clockHoldEvidence: status.clockHoldEvidence?.map((entry) => ({ ...entry, probe: { ...entry.probe } })),
     rows: status.rows.map((row) => ({ ...row, curve: row.curve ? cloneCurve(row.curve) : null })),
     winner: status.winner ? cloneCurve(status.winner) : null,
     });
@@ -1112,13 +1143,38 @@ export async function runVfUndervolt(
       || (vramEvidence && tdrFailure(lastWindow, faultBoundary) && Number(lastWindow?.driverFaultCount ?? 0) > Number(faultBoundary?.driverFaultCount ?? 0));
     const hard = otherHard || (tdr && consecutiveFailures >= 3);
     if (verdict && !soft) abort(label + ': ' + verdict);
+    const meanClockMhz = mean(clocks);
+    const baselineWindow = label.startsWith('baseline ');
+    const candidateWindow = /^UV −\d+ mV$/.test(label) || label === 'retest' || label === 'coverage retest';
+    if (baselineWindow || candidateWindow || isFinalValidation) {
+      const baselineMeanMhz = status.baselineMeanMhz;
+      const noiseBandMhz = status.meanNoiseMhz;
+      const entry: VfClockHoldEvidence = {
+        window: isFinalValidation ? 'validation' : baselineWindow ? 'baseline' : 'candidate',
+        label: isFinalValidation ? (label === 'validation' ? 'validation' : 'validation retest') : label,
+        runId: clockEvidenceCode(sessionId), meanClockMhz, baselineMeanMhz, noiseBandMhz,
+        clockHolds: baselineWindow || meanClockMhz === null || baselineMeanMhz === null || noiseBandMhz === null
+          ? null : meanClockMhz >= baselineMeanMhz - noiseBandMhz,
+        state: clockEvidenceCode(lastWindow?.state), outcome: clockEvidenceCode(lastWindow?.outcome),
+        abortReason: clockEvidenceCode(lastWindow?.abortReason), clockLevels: levels,
+        sliceIssue: sliceReason,
+        probe: { covered: probe.covered, reason: probe.coverageReason, checks: probe.checks, requiredChecks: probe.requiredChecks,
+          submits: probe.submits, requiredSubmits: probe.requiredSubmits, submissionsKnown: probe.submissionsKnown },
+      };
+      const entries = status.clockHoldEvidence ?? (status.clockHoldEvidence = []);
+      if (entries.length >= 32) {
+        const oldestTuned = entries.findIndex((item) => item.window !== 'baseline');
+        entries.splice(oldestTuned < 0 ? 0 : oldestTuned, 1);
+      }
+      entries.push(entry);
+    }
     return {
       causes,
       sharedCause: shared.cause, sharedCauses,
       allocationFailed: shared.allocationFailed,
       windowEvidence: currentEvidence, throttled, clockLevels: levels,
       clockRangeMhz: range, loadProfile: lastWindow?.loadProfile ?? null,
-      meanClockMhz: mean(clocks), maxClockMhz: max(clocks),
+      meanClockMhz, maxClockMhz: max(clocks),
       spreadMhz: clocks.length > 1 ? Math.round((Math.max(...clocks) - Math.min(...clocks)) * 10) / 10 : null,
       measuredVoltageV: mean(volts), tempC: mean(temps), vramTempC: mean(vramTemps), observedVramMhz,
       samples, artifactChecks: checks, stress, elapsedMs, probe, renderFault,
@@ -1459,6 +1515,9 @@ export async function runVfUndervolt(
     status.baselineMeanMhz = obs0;
     status.noiseMhz = band;
     status.meanNoiseMhz = band;
+    for (const entry of status.clockHoldEvidence ?? []) {
+      if (entry.window === 'baseline') { entry.baselineMeanMhz = obs0; entry.noiseBandMhz = band; }
+    }
     status.clockRangeMhz = noise.clockRangeMhz;
     const anchor = vfUndervoltAnchor(stock, obs0);
     status.anchorIndex = anchor;

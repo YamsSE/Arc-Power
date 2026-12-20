@@ -1282,14 +1282,14 @@ async function boot() {
 
   // Every error toast offers "Copy diagnostics": version, platform, GPU,
   // startup state and the log tails, with the toast text at the top.
-  setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
+  setErrorDiagnosticsHandler(async ({ kind, title, message, detail }) => {
     const snapshot = await api.diagnosticsText();
     const header = `[${kind}] ${title}${message ? `: ${message}` : ''}`;
     const vfDiagnostic = lastVfDiagnostic();
     const vfText = vfDiagnostic
       ? `\n\nLast VF diagnostic:\n${JSON.stringify(vfDiagnostic).slice(0, 2048)}`
       : '';
-    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}`);
+    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}${detail ? `\n\n${detail}` : ''}`);
   });
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0
