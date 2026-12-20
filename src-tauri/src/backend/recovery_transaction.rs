@@ -127,6 +127,15 @@ pub fn apply_retest_candidate_under_gates(
             }
         }
     }
+    verify_retest_candidate_applied(hardware, candidate)
+}
+
+/// Independent post-window proof: one fresh identity-bound read per axis,
+/// compared with the normalized model. It writes nothing.
+pub fn verify_retest_candidate_applied(hardware: &mut dyn RetestCandidateHardware,
+    candidate: &super::tuning_checkpoint::RawTuple) -> Result<(), String> {
+    use super::tuning_checkpoint::Axis;
+    candidate.validate()?;
     // One fresh identity-bound read per axis, including unchanged VRAM. A
     // setter reply or a shared pre-write snapshot is not independent proof.
     for axis in &candidate.retained_axes {
@@ -1240,6 +1249,28 @@ mod tests {
         assert!(apply_retest_candidate_under_gates(&mismatch_permit, &mut mismatch, HeldWriteGates::held_by_gate_owner(), &before, &candidate).is_err());
         assert!(apply_retest_candidate_under_gates(&permit, &mut good, HeldWriteGates::held_by_gate_owner(), &before, &candidate).is_err());
         assert_eq!(good.writes.len(), 1, "one permit cannot dispatch twice");
+    }
+
+    #[test]
+    fn post_window_verification_reads_every_axis_without_writing() {
+        use super::super::tuning_checkpoint::{Axis, AxisRead, RawTuple};
+        struct Fake { values: std::collections::BTreeMap<Axis, f64>, writes: usize, reads: usize }
+        impl RetestCandidateHardware for Fake {
+            fn apply_patch(&mut self, _patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                self.writes += 1; Ok(Value::Null)
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                self.reads += 1; Ok(AxisRead::scalar(axis, self.values.get(&axis).copied()))
+            }
+        }
+        let tuple = RawTuple { power_limit_raw: Some(100.0), core_offset_mhz: Some(50.0),
+            retained_axes: [Axis::Power, Axis::Core].into(), ..RawTuple::default() };
+        let mut fake = Fake { values: [(Axis::Power, 100.0), (Axis::Core, 50.0)].into(), writes: 0, reads: 0 };
+        assert!(verify_retest_candidate_applied(&mut fake, &tuple).is_ok());
+        assert_eq!((fake.writes, fake.reads), (0, 2));
+        fake.values.insert(Axis::Core, 51.0);
+        assert!(verify_retest_candidate_applied(&mut fake, &tuple).is_err());
+        assert_eq!(fake.writes, 0);
     }
 
     #[test]
