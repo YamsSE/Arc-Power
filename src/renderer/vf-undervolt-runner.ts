@@ -17,6 +17,7 @@ import {
   buildVfUndervoltPlan, vfUndervoltCandidatesFor, vfUndervoltReachMhz, vfUndervoltReachTargetMhz,
   vfUndervoltSessionSeconds, vfUndervoltNoise, vfUndervoltCoverageEvidence, vramProbeCoverage,
   VF_UNDERVOLT_CURVE_MIN_LEVELS, VF_UNDERVOLT_CURVE_SPREAD_MIN_MHZ,
+  VRAM_PROBE_BANDS_PER_CHECK_FALLBACK, VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK,
   type VfCurveCoverage, type VfCurveSample,
 } from './pure/vf-undervolt.ts';
 import {
@@ -997,7 +998,8 @@ export async function runVfUndervolt(
       checkRate: coverage.checkRate, submits: coverage.submits,
       requiredChecks: coverage.requiredChecks, requiredSubmits: coverage.requiredSubmits,
       submissionsKnown: coverage.submissionsKnown,
-      bandsPerCheck: bandsPerCheck ?? 4, cycleSubmissions: cycleSubmissions ?? 188,
+      bandsPerCheck: bandsPerCheck ?? VRAM_PROBE_BANDS_PER_CHECK_FALLBACK,
+      cycleSubmissions: cycleSubmissions ?? VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK,
       computeOracle,
       // The native failure object is the FIRST of the run: attach it only to a
       // window that actually recorded a fresh artifact, never to a later
