@@ -1148,6 +1148,40 @@ mod tests {
     }
 
     #[test]
+    fn the_renderer_apply_shape_with_a_runner_lease_is_classified_and_then_mediated() {
+        use arc_power_tauri::backend::services::native_apply_transaction_candidate;
+        let (_temp, store) = prepared_store();
+        let leases = RunnerLeases::new();
+        let lease = leases.issue("run-7").unwrap();
+        let expected = serde_json::json!({
+            "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+            "physicalTarget": {
+                "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+                "pciVendorId": "0x00008086", "pciDeviceId": "0x0000e20b",
+                "bdf": {"bus": 3, "device": 0, "function": 0},
+                "luid": "0x00000001:0x00000002",
+            },
+        });
+        let payload = |lease: Value| wire::encode_json(&serde_json::json!(
+            [0, {"gpuFreqOffsetMhz": 25}, {"expectedTarget": expected, "runnerLease": lease}])).unwrap();
+        // The exact renderer shape: proof and lease in the third argument.
+        // The classifier must claim it before mediation can see it; the old
+        // strict opts check declined here and the write fell to the broker.
+        let args = payload(serde_json::json!({"runId": "run-7", "generation": lease.generation}));
+        assert!(native_apply_transaction_candidate(&args),
+            "the apply classifier must admit the runner lease");
+        let ticket = MediationTicket::begin(&store, &leases, "apply-settings", &args, 5).unwrap()
+            .expect("a classified payload is mediated");
+        ticket.complete(WriteOutcome::Completed, Some(&tuple()), 20);
+        // A malformed lease is still claimed, then refused by mediation -
+        // never treated as absent.
+        let malformed = payload(serde_json::json!({"runId": "run-7"}));
+        assert!(native_apply_transaction_candidate(&malformed));
+        let refusal = MediationTicket::begin(&store, &leases, "apply-settings", &malformed, 5).unwrap_err();
+        assert!(refusal.contains("no generation"), "{refusal}");
+    }
+
+    #[test]
     fn an_unreadable_checkpoint_refuses_a_mediated_apply() {
         let temp = Temp::new();
         std::fs::write(temp.0.join("tuning-checkpoint.json"), b"{not json").unwrap();
