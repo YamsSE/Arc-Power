@@ -220,6 +220,12 @@ Boot behavior (implemented):
   `BootApplyStatus::PreflightBlocked` with "An Auto-OC sweep journal is
   pending; the saved profile was not applied."; `maintenance_native_boot_ready`
   is released after the gate either way.
+- VF restore read-back uses the same normalized proof at the curve write and
+  final tuple check: exact point frequencies, a common voltage-origin shift of
+  at most 150 mV and at most 1 mV residual. A mismatching or failed read gets
+  up to three bounded attempts without repeating the write; failure keeps the
+  journal. This does not enable interrupted-run retests: native retest
+  admission remains unavailable as specified by `docs/adr/0001-vram-recovery-authority.md`.
 - **Compatibility:** `src/main/auto-oc-journal.js` is a read-only, fail-closed sidecar
   probe (it never writes or deletes the file). The window-path boot apply (`main.js`)
   and the `--boot-apply` logon mode (`boot-apply-mode.js`) skip their apply while the

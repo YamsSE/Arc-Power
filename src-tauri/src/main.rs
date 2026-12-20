@@ -5784,6 +5784,8 @@ impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJour
             // canonical identity (and skips the write when an identity-
             // bound read already proves the recorded value).
             self.hardware().patch_temperature(&target, patch)
+        }, &|| {
+            self.hardware().read_state(&target)
         })
     }
 
