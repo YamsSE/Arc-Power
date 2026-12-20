@@ -9,6 +9,16 @@ use super::store_file::{atomic_replace, reject_reparse_components};
 use serde_json::Value;
 use std::{fs::{self, OpenOptions}, io::Write, path::{Component, PathBuf}, sync::{Arc, Mutex, OnceLock}};
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReplaceFault { Before, After }
+#[cfg(test)]
+thread_local! { static CHECKPOINT_REPLACE_FAULT: std::cell::Cell<Option<ReplaceFault>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+pub(crate) fn fail_next_checkpoint_replace(fault: ReplaceFault) {
+    CHECKPOINT_REPLACE_FAULT.with(|slot| slot.set(Some(fault)));
+}
+
 #[derive(Clone, Copy)]
 pub enum Sidecar { Games, Recording, OverlayLayouts, Stability, FanResume, WindowState, ArcSyncRanges, GameSessions, AutoOc, AutoOcProvenance, SessionOpen, TuningLkg, TuningCheckpoint, RgbProfiles }
 impl Sidecar {
@@ -66,7 +76,16 @@ impl SidecarFile {
             drop(handle);
             reject_reparse_components(&temporary)?;
             reject_reparse_components(&destination)?;
-            atomic_replace(&temporary,&destination)
+            #[cfg(test)]
+            let fault = if matches!(self.file, Sidecar::TuningCheckpoint) {
+                CHECKPOINT_REPLACE_FAULT.with(|slot| slot.take())
+            } else { None };
+            #[cfg(test)]
+            if fault == Some(ReplaceFault::Before) { return Err("injected pre-replace failure".into()); }
+            atomic_replace(&temporary,&destination)?;
+            #[cfg(test)]
+            if fault == Some(ReplaceFault::After) { return Err("injected uncertain post-replace failure".into()); }
+            Ok(())
         })();
         if result.is_err() { let _ = fs::remove_file(&temporary); }
         // game-profiles.json feeds the game-session host loop (catalog).
