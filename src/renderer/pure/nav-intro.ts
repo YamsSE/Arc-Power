@@ -51,6 +51,18 @@ export function navIntroOpenAtMs(): number {
   return NAV_INTRO_TIMING.retractMs + NAV_INTRO_TIMING.holdMs;
 }
 
+/** Quiet beat after a boot waiver decision before the intro may play. */
+export const NAV_INTRO_WAIVER_DELAY_MS = 1000;
+
+/**
+ * Extra intro delay: only a waiver the user actually saw (accepted or
+ * declined) earns the post-decision beat; every other boot path keeps the
+ * intro on its normal timeline.
+ */
+export function navIntroWaiverDelayMs(waiverShown: boolean): number {
+  return waiverShown ? NAV_INTRO_WAIVER_DELAY_MS : 0;
+}
+
 /**
  * Per-item fade delay: 80 ms base plus 22 ms per item, with the stagger
  * capped after six items so a long hidden-tabs list never delays the tail.

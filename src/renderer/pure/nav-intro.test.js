@@ -7,6 +7,8 @@ import {
   navIntroHintText,
   navIntroItemDelayMs,
   navIntroOpenAtMs,
+  navIntroWaiverDelayMs,
+  NAV_INTRO_WAIVER_DELAY_MS,
 } from './nav-intro.ts';
 
 const idle = {
@@ -32,6 +34,12 @@ test('timeline matches the approved motion spec', () => {
   });
   assert.equal(navIntroOpenAtMs(), 440);
   assert.equal(NAV_INTRO_TIMING.cleanupMs, 1400);
+});
+
+test('the intro waits one second only after a shown waiver decision', () => {
+  assert.equal(NAV_INTRO_WAIVER_DELAY_MS, 1000);
+  assert.equal(navIntroWaiverDelayMs(true), 1000);
+  assert.equal(navIntroWaiverDelayMs(false), 0);
 });
 
 test('item stagger is 22 ms and caps after six items', () => {

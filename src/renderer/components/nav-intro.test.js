@@ -332,3 +332,12 @@ test('boot wiring starts the intro after version/theme and gates only the change
   assert.doesNotMatch(source, /await startNavIntro\(/);
   assert.doesNotMatch(source, /navIntroSeenVersion[^\n]*lastSeenChangelogVersion|lastSeenChangelogVersion[^\n]*navIntroSeenVersion/);
 });
+
+test('the intro waits for a shown waiver decision plus one beat', () => {
+  const source = readFileSync(new URL('../app.ts', import.meta.url), 'utf8');
+  const intro = source.slice(source.indexOf('async function startNavIntro'), source.indexOf('let changelogBootStarted'));
+  assert.match(intro, /await bootWaiverSettled;/);
+  assert.match(intro, /navIntroWaiverDelayMs\(bootWaiverShown\)/);
+  // The flag is raised only around the real boot prompt, before it awaits.
+  assert.match(source, /bootWaiverShown = true;\s*void \(async \(\) => \{\s*try \{\s*const decision = await promptWaiverAtBoot/);
+});
