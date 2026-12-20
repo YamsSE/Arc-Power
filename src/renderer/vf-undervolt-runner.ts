@@ -678,7 +678,11 @@ export async function runVfUndervolt(
   }): { ok: boolean; blocking: string | null; causes: RowCause[] } => {
     const blocking: string[] = [];
     const causes: RowCause[] = [];
-    if (!windowTerminalGate.ok && windowTerminalGate.blocking) { blocking.push(windowTerminalGate.blocking); causes.push({ kind: 'other', text: 'host validation not finished' }); }
+    if (!windowTerminalGate.ok && windowTerminalGate.blocking) {
+      blocking.push(windowTerminalGate.blocking);
+      causes.push({ kind: 'other', text: lastWindow?.state === 'completed' && typeof lastWindow.outcome === 'string' && lastWindow.outcome.trim()
+        ? 'host validation completed without a passing result' : 'host validation not finished' });
+    }
     if (input.samples > 0 && input.checks <= 0) {
       blocking.push('Coverage unverified: no artifact check.');
       causes.push({ kind: 'other', text: 'no artifact check' });
@@ -1057,18 +1061,21 @@ export async function runVfUndervolt(
           : range < VF_UNDERVOLT_CURVE_SPREAD_MIN_MHZ ? 'clock spread too small in this window' : null);
     const terminalMissing = isFinalValidation && !(lastWindow?.state === 'completed' && lastWindow.outcome === 'passed');
     const notes: string[] = [];
-    if (sliceReason) notes.push('sweep unverified (window slice: ' + sliceReason + ')');
+    if (lastWindow?.loadProfile === 'autonomous') notes.push('sweep not applicable (autonomous workload)');
+    else if (sliceReason) notes.push('sweep unverified (window slice: ' + sliceReason + ')');
     if (!nativeGate.covered) notes.push((isFinalValidation && !sliceReason ? 'native session gate disagreed: ' : 'native session: ') + nativeGate.note);
     if (lastWindow?.abortReason === 'curve-coverage-unverified') notes.push('native session reported incomplete coverage');
     const nativeCoverage = lastWindow?.curveCoverage;
-    notes.push('native ' + (nativeCoverage?.covered === true ? 'covered' : 'unverified')
+    notes.push('native ' + (lastWindow?.loadProfile === 'autonomous' ? 'sweep not applicable' : nativeCoverage?.covered === true ? 'covered' : 'unverified')
       + ' / ' + (nativeCoverage?.clockSpreadMhz ?? 'unknown') + ' MHz / '
       + (nativeCoverage?.clockLevels ?? 'unknown') + ' levels'
       + ' / samples h:' + (nativeCoverage?.samples?.h ?? '?') + ' m:' + (nativeCoverage?.samples?.m ?? '?') + ' l:' + (nativeCoverage?.samples?.l ?? '?')
       + ' / cycle ' + (nativeCoverage?.cycleMs ?? '?') + ' ms / intensity ' + (nativeCoverage?.intensity ?? '?'));
     currentEvidence = { sweep: notes.join('; '), reach: '' };
     windowTerminalGate = { ok: !terminalMissing, blocking: terminalMissing
-      ? 'Validation unverified: host validation not finished.' : null };
+      ? lastWindow?.state === 'completed' && typeof lastWindow.outcome === 'string' && lastWindow.outcome.trim()
+        ? 'Validation unverified: host validation completed without a passing result.'
+        : 'Validation unverified: host validation not finished.' : null };
     // Keep sample proof window-local, but bracket hardware counters from before the write.
     const shared = classifyWindow(buildVfWindowInput(faultBoundary, lastWindow, {
       tempC: maxGateTemp, temperatureLimitC: abortC,
@@ -2584,8 +2591,10 @@ export async function runVfUndervolt(
       }
       consecutiveFailures += 1;
       lastFailure = window.fatal
-        ?? (!coverage.ok ? coverage.blocking ?? 'the validation was not verified'
-          : 'the tuple did not hold the stock clock');
+        ?? (!holds ? (window.meanClockMhz === null ? 'the tuple clock hold could not be verified'
+          : 'the tuple did not hold the stock clock within the baseline noise band')
+          + (coverage.ok ? '' : '. ' + coverage.blocking)
+          : coverage.blocking ?? 'the validation was not verified');
     }
     if (!validated) {
       const salvage = tdrSalvageEvidence();
