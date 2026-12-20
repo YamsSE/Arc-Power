@@ -240,6 +240,8 @@ struct HostRetestIo {
     target: RecoveryTarget,
     payload: Value,
     flight: Option<arc_power_tauri::backend::stability_runtime::RecoveryFlight>,
+    /// The window was launched; only then can the full settlement run.
+    window_started: bool,
 }
 
 impl HostRetestIo {
@@ -302,7 +304,9 @@ impl arc_power_tauri::backend::recovery_transaction::RetestWorkerIo for HostRete
 
     fn start_window(&mut self) -> Result<(), String> {
         self.runtime.start_reserved_retest_window(&self.run_id, &self.device_key,
-            &self.owner, &self.lease).map(|_| ())
+            &self.owner, &self.lease)?;
+        self.window_started = true;
+        Ok(())
     }
 
     fn await_window(&mut self) -> Result<bool, String> {
@@ -331,12 +335,23 @@ impl arc_power_tauri::backend::recovery_transaction::RetestWorkerIo for HostRete
     fn finalize_restore(&mut self) -> Result<(), String> {
         let store = self.broker.native_store.tuning_checkpoint();
         let inspected = store.inspect_retest_document()?;
-        if inspected.document.retest.as_ref().and_then(|journal| journal.transaction.as_ref()).is_none() {
+        let Some(transaction) = inspected.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref()) else {
             // A commit or a verified restore already settled the record.
             return Ok(());
+        };
+        if self.window_started {
+            return settle_reserved_retest_candidate(&self.broker, &self.runtime, &self.run_id,
+                &self.device_key, &self.owner, &self.lease, self.target.clone()).map(|_| ());
         }
-        settle_reserved_retest_candidate(&self.broker, &self.runtime, &self.run_id,
-            &self.device_key, &self.owner, &self.lease, self.target.clone()).map(|_| ())
+        // No window ever ran (apply/read-back or window start failed): restore
+        // the captured pre-tuple under the held gates and settle the record,
+        // then release only if that restore is durable and verified.
+        let pre = transaction.pre_tuple.clone();
+        let broker = self.broker.clone();
+        let target = self.target.clone();
+        self.runtime.settle_reserved_retest_before_window(&self.run_id, &self.device_key,
+            &self.owner, &self.lease, || restore_captured_tuple(&broker, &target, &pre))
     }
 }
 
@@ -423,7 +438,8 @@ fn start_recovered_retest(broker: &std::sync::Arc<crate::Broker>,
     let payload = retest_window_payload(&candidate);
     let io = HostRetestIo {
         broker: broker.clone(), runtime: stability.clone(), owner,
-        run_id, device_key: candidate.identity.device_key.clone(), lease, target, payload, flight,
+        run_id, device_key: candidate.identity.device_key.clone(), lease, target, payload,
+        flight, window_started: false,
     };
     tauri::async_runtime::spawn_blocking(move || {
         let mut io = io;
@@ -663,6 +679,40 @@ pub(crate) fn settle_reserved_retest_candidate(
                 Ok(())
             })
         })
+}
+
+/// Restore the captured pre-tuple after a failed apply or window start, prove
+/// every axis by an independent read and settle the durable record. Runs as
+/// the restore closure of a retained-flight settlement, so it never releases
+/// ownership itself.
+fn restore_captured_tuple(broker: &std::sync::Arc<crate::Broker>,
+    target: &RecoveryTarget,
+    pre: &arc_power_tauri::backend::tuning_checkpoint::RawTuple) -> Result<(), String> {
+    use arc_power_tauri::backend::tuning_checkpoint::RetestPhase;
+    let store = broker.native_store.tuning_checkpoint();
+    let inspected = store.inspect_retest_document()?;
+    let Some(transaction) = inspected.document.retest.as_ref()
+        .and_then(|journal| journal.transaction.as_ref()) else { return Ok(()); };
+    if transaction.phase == RetestPhase::Restoring {
+        // A previous attempt already recorded restoring evidence: keep it
+        // blocking instead of overwriting the only record of that attempt.
+        return Err("the retest restore was already attempted but not settled".into());
+    }
+    if !matches!(transaction.phase, RetestPhase::Applying | RetestPhase::Running) {
+        return Err(format!("retest cannot restore from {:?}", transaction.phase));
+    }
+    let restoring = store.transition_retest(&inspected, RetestPhase::Restoring)?;
+    with_retest_gates(broker, |held| {
+        let mut io = GatedTupleIo { broker, target: target.clone(), held };
+        let verification = arc_power_tauri::backend::tuning_takeover::restore_and_verify(&mut io, pre);
+        if !verification.verified {
+            return Err(format!("the captured pre-retest tuple was not verified: {:?}",
+                verification.error.or_else(|| verification.mismatched_axes.first()
+                    .map(|axis| format!("mismatch on {}", axis.as_str())))));
+        }
+        let mut reader = GatedRetestReader { broker, target: target.clone() };
+        store.settle_retest_restore(&restoring, &mut reader, crate::wall_clock_ms() as u64).map(|_| ())
+    })
 }
 
 fn with_retest_gates<T>(broker: &std::sync::Arc<crate::Broker>,

@@ -1244,30 +1244,37 @@ mod tests {
     #[test]
     fn retest_worker_commits_once_or_restores_on_every_failure() {
         struct Fake {
-            log: Vec<&'static str>, apply: Result<(), &'static str>, window: Result<bool, &'static str>,
-            commit: Result<(), &'static str>, restore: Result<(), &'static str>,
+            log: Vec<&'static str>, apply: Result<(), &'static str>, start: Result<(), &'static str>,
+            window: Result<bool, &'static str>, commit: Result<(), &'static str>,
+            restore: Result<(), &'static str>,
         }
         impl RetestWorkerIo for Fake {
             fn retain_flight(&mut self) -> Result<(), String> { self.log.push("retain"); Ok(()) }
             fn apply_candidate(&mut self) -> Result<(), String> { self.log.push("apply"); self.apply.map_err(str::to_owned) }
-            fn start_window(&mut self) -> Result<(), String> { self.log.push("start"); Ok(()) }
+            fn start_window(&mut self) -> Result<(), String> { self.log.push("start"); self.start.map_err(str::to_owned) }
             fn await_window(&mut self) -> Result<bool, String> { self.log.push("await"); self.window.map_err(str::to_owned) }
             fn commit_success(&mut self) -> Result<(), String> { self.log.push("commit"); self.commit.map_err(str::to_owned) }
             fn finalize_restore(&mut self) -> Result<(), String> { self.log.push("restore"); self.restore.map_err(str::to_owned) }
         }
-        let fake = |apply, window, commit, restore| Fake { log: Vec::new(), apply, window, commit, restore };
-        let mut success = fake(Ok(()), Ok(true), Ok(()), Ok(()));
+        let fake = |apply, start, window, commit, restore| Fake {
+            log: Vec::new(), apply, start, window, commit, restore,
+        };
+        let mut success = fake(Ok(()), Ok(()), Ok(true), Ok(()), Ok(()));
         assert_eq!(run_retest_worker(&mut success).unwrap(), RetestWorkerOutcome::Committed);
         // A committed retest never restores: the marker is the final step.
         assert_eq!(success.log, ["retain", "apply", "start", "await", "commit"]);
         for (mut fake, expected_log, expected) in [
-            (fake(Err("setter"), Ok(true), Ok(()), Ok(())),
+            // Apply failed before any window existed: restore anyway.
+            (fake(Err("setter"), Ok(()), Ok(true), Ok(()), Ok(())),
                 &["retain", "apply", "restore"][..], "retest apply failed"),
-            (fake(Ok(()), Ok(false), Ok(()), Ok(())),
+            // Window start failed after a verified apply: restore.
+            (fake(Ok(()), Err("no window"), Ok(true), Ok(()), Ok(())),
+                &["retain", "apply", "start", "restore"][..], "window did not start"),
+            (fake(Ok(()), Ok(()), Ok(false), Ok(()), Ok(())),
                 &["retain", "apply", "start", "await", "restore"][..], "did not qualify"),
-            (fake(Ok(()), Err("timeout"), Ok(()), Ok(())),
+            (fake(Ok(()), Ok(()), Err("timeout"), Ok(()), Ok(())),
                 &["retain", "apply", "start", "await", "restore"][..], "window failed"),
-            (fake(Ok(()), Ok(true), Err("commit"), Ok(())),
+            (fake(Ok(()), Ok(()), Ok(true), Err("commit"), Ok(())),
                 &["retain", "apply", "start", "await", "commit", "restore"][..], "commit failed"),
         ] {
             assert_eq!(run_retest_worker(&mut fake).unwrap(), RetestWorkerOutcome::Restored);
@@ -1275,7 +1282,7 @@ mod tests {
             // the step that failed.
             assert_eq!(fake.log, expected_log, "{expected}");
         }
-        let mut uncertain = fake(Ok(()), Ok(true), Err("commit"), Err("mismatch"));
+        let mut uncertain = fake(Ok(()), Ok(()), Ok(true), Err("commit"), Err("mismatch"));
         let error = run_retest_worker(&mut uncertain).unwrap_err();
         assert!(error.contains("restore is unverified"), "{error}");
     }
