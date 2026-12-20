@@ -1,0 +1,236 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, } from './auto-oc.ts';
+import { evaluateVfCurveTables, vfCurveRangeValid, vfRestoreMatches, } from './vf-scan.ts';
+import { matchesVfCurveReference } from './vf-curve.ts';
+const RANGE = {
+    voltageMinV: 0.6,
+    voltageMaxV: 1.4,
+    freqMinMhz: 500,
+    freqMaxMhz: 2600,
+    maxPoints: 10,
+};
+const STOCK = [
+    { voltageV: 0.8, freqMhz: 1000 },
+    { voltageV: 0.9, freqMhz: 1800 },
+    { voltageV: 1.0, freqMhz: 2400 },
+];
+const LIVE = STOCK.map((point) => ({ ...point }));
+/** The 14 shared rows, in the exact order both tabs must render. */
+const SHARED_ROWS = [
+    ['b-series', 'B-series GPU'],
+    ['discrete', 'Discrete GPU'],
+    ['vf-curve', 'VF curve'],
+    ['curve-range', 'Curve range'],
+    ['stock-curve', 'STOCK curve'],
+    ['live-curve', 'Live curve'],
+    ['curve-reference', 'Curve reference'],
+    ['zero-core-offsets', 'Zero core offsets'],
+    ['fan-auto', 'Fan Auto'],
+    ['no-active-profile', 'No active profile'],
+    ['arc-sleep-idle', 'Arc Sleep idle'],
+    ['stability-idle', 'Stability test idle'],
+    ['elevated-host', 'Elevated host'],
+    ['live-gate', 'Live gate'],
+];
+function baseInput(overrides = {}) {
+    return {
+        battlemage: true,
+        autoTuningModel: 'B580',
+        integrated: false,
+        mobile: false,
+        capsReadable: true,
+        vfSupported: true,
+        vfRange: RANGE,
+        stockCurve: STOCK.map((point) => ({ ...point })),
+        liveCurve: LIVE.map((point) => ({ ...point })),
+        freqOffsetMhz: 0,
+        voltOffsetV: 0,
+        fanControl: true,
+        fanMode: 'auto',
+        activeProfile: false,
+        arcSleepActive: false,
+        stabilityRunning: false,
+        gate: { enabled: true, elevated: true },
+        preview: false,
+        cleanupPending: false,
+        ...overrides,
+    };
+}
+function row(input, id) {
+    const found = evaluateAutoOcSharedPreflight(input).rows.find((entry) => entry.id === id);
+    assert.ok(found, 'row ' + id + ' is present');
+    return found;
+}
+test('vfCurveRangeValid rejects absent and malformed ranges', () => {
+    assert.equal(vfCurveRangeValid(RANGE), true);
+    assert.equal(vfCurveRangeValid(null), false);
+    assert.equal(vfCurveRangeValid(undefined), false);
+    assert.equal(vfCurveRangeValid({ ...RANGE, voltageMinV: Number.NaN }), false);
+    assert.equal(vfCurveRangeValid({ ...RANGE, voltageMinV: 1.5 }), false);
+    assert.equal(vfCurveRangeValid({ ...RANGE, freqMinMhz: 2601 }), false);
+    assert.equal(vfCurveRangeValid({ ...RANGE, maxPoints: 1 }), false);
+    assert.equal(vfCurveRangeValid({ ...RANGE, maxPoints: Number.POSITIVE_INFINITY }), false);
+});
+test('evaluateVfCurveTables never passes an absent, short or malformed curve', () => {
+    const matching = evaluateVfCurveTables(RANGE, STOCK, LIVE);
+    assert.deepEqual(matching, { rangeOk: true, stockOk: true, liveOk: true, referenceOk: true });
+    assert.equal(evaluateVfCurveTables(null, STOCK, LIVE).stockOk, false);
+    assert.equal(evaluateVfCurveTables(RANGE, null, LIVE).stockOk, false);
+    assert.equal(evaluateVfCurveTables(RANGE, [], LIVE).stockOk, false);
+    assert.equal(evaluateVfCurveTables(RANGE, [{ voltageV: 0.8, freqMhz: 1000 }], LIVE).stockOk, false);
+    assert.equal(evaluateVfCurveTables(RANGE, [{ voltageV: Number.NaN, freqMhz: 1000 }, { voltageV: 0.9, freqMhz: 1800 }], LIVE).stockOk, false);
+    assert.equal(evaluateVfCurveTables(RANGE, STOCK, [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 0.7, freqMhz: 1800 }]).liveOk, false);
+    // Out of the declared range is malformed, not merely divergent.
+    assert.equal(evaluateVfCurveTables(RANGE, STOCK, [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 1.5, freqMhz: 1800 }]).liveOk, false);
+});
+test('curve reference uses matchesVfCurveReference, not the looser restore match', () => {
+    // A common 200 mV origin shift: the reference contract accepts it, the
+    // restore comparison (a 150 mV tolerance) does not. The preflight must
+    // follow the reference contract.
+    const shifted = LIVE.map((point) => ({ ...point, voltageV: point.voltageV + 0.2 }));
+    assert.equal(matchesVfCurveReference(STOCK, shifted), true);
+    assert.equal(vfRestoreMatches(shifted, STOCK), false);
+    assert.equal(evaluateVfCurveTables(RANGE, STOCK, shifted).referenceOk, true);
+    const divergent = LIVE.map((point, index) => index === 1 ? { ...point, freqMhz: point.freqMhz + 100 } : { ...point });
+    assert.equal(evaluateVfCurveTables(RANGE, STOCK, divergent).referenceOk, false);
+});
+test('the shared checklist is exactly the fourteen rows in order and can all pass', () => {
+    const result = evaluateAutoOcSharedPreflight(baseInput());
+    assert.deepEqual(result.rows.map((entry) => [entry.id, entry.label]), SHARED_ROWS);
+    assert.ok(result.rows.every((entry) => entry.state === 'ready'), 'every row is ready');
+    assert.equal(result.refusal, null);
+});
+test('each shared row independently blocks admission', () => {
+    const cases = [
+        ['b-series', { battlemage: false }, 'not-b-series'],
+        ['discrete', { integrated: true }, 'integrated-mobile'],
+        ['vf-curve', { vfSupported: false }, 'no-vf-curve'],
+        ['curve-range', { vfRange: null }, 'no-vf-range'],
+        ['stock-curve', { stockCurve: null }, 'invalid-stock'],
+        ['live-curve', { liveCurve: null }, 'invalid-live'],
+        ['curve-reference', { liveCurve: LIVE.map((point, index) => index === 2 ? { ...point, freqMhz: point.freqMhz - 50 } : { ...point }) }, 'reference-mismatch'],
+        ['zero-core-offsets', { voltOffsetV: 0.05 }, 'core-offsets'],
+        ['fan-auto', { fanMode: 'manual' }, 'fan-not-auto'],
+        ['no-active-profile', { activeProfile: true }, 'manual-profile-active'],
+        ['arc-sleep-idle', { arcSleepActive: true }, 'arc-sleep-active'],
+        ['stability-idle', { stabilityRunning: true }, 'stability-active'],
+        ['elevated-host', { gate: { enabled: true, elevated: false } }, 'not-elevated'],
+        ['live-gate', { gate: { enabled: false, elevated: true } }, 'gate'],
+    ];
+    for (const [id, override, code] of cases) {
+        const input = baseInput(override);
+        const result = evaluateAutoOcSharedPreflight(input);
+        assert.notEqual(row(input, id).state, 'ready', id + ' is not ready');
+        assert.equal(result.refusal?.code, code, id + ' refusal code');
+    }
+});
+test('a mobile adapter blocks Discrete GPU', () => {
+    assert.equal(row(baseInput({ mobile: true }), 'discrete').state, 'not-ready');
+});
+test('zero core offsets requires BOTH offsets readable and zero', () => {
+    assert.equal(row(baseInput({ freqOffsetMhz: 25, voltOffsetV: 0 }), 'zero-core-offsets').state, 'not-ready');
+    assert.equal(row(baseInput({ freqOffsetMhz: 0, voltOffsetV: 0.05 }), 'zero-core-offsets').state, 'not-ready');
+    assert.equal(row(baseInput({ freqOffsetMhz: 0, voltOffsetV: null }), 'zero-core-offsets').state, 'unknown');
+    assert.equal(row(baseInput({ freqOffsetMhz: null, voltOffsetV: 0 }), 'zero-core-offsets').state, 'unknown');
+    assert.equal(evaluateAutoOcSharedPreflight(baseInput({ freqOffsetMhz: null, voltOffsetV: 0 })).refusal?.code, 'core-offsets-unknown');
+});
+test('unreadable capabilities are Unknown, never unsupported', () => {
+    const input = baseInput({ capsReadable: false, vfRange: null });
+    for (const id of ['vf-curve', 'curve-range', 'stock-curve', 'live-curve', 'curve-reference']) {
+        assert.equal(row(input, id).state, 'unknown', id);
+    }
+    assert.equal(row(input, 'vf-curve').state, 'unknown');
+});
+test('an unavailable gate is Unknown on a live host and skipped in preview', () => {
+    assert.equal(row(baseInput({ gate: null }), 'elevated-host').state, 'unknown');
+    assert.equal(row(baseInput({ gate: null }), 'live-gate').state, 'unknown');
+    assert.equal(evaluateAutoOcSharedPreflight(baseInput({ gate: null })).refusal?.code, 'not-elevated');
+    const preview = baseInput({ gate: null, preview: true });
+    assert.equal(row(preview, 'elevated-host').state, 'skipped');
+    assert.equal(row(preview, 'live-gate').state, 'skipped');
+});
+test('preview exempts only Fan Auto, Elevated host and Live gate', () => {
+    const input = baseInput({ preview: true, fanMode: 'manual', gate: { enabled: false, elevated: false } });
+    assert.equal(row(input, 'fan-auto').state, 'skipped');
+    assert.equal(row(input, 'elevated-host').state, 'skipped');
+    assert.equal(row(input, 'live-gate').state, 'skipped');
+    assert.equal(evaluateAutoOcSharedPreflight(input).refusal, null);
+    // The VF predicates are never exempt in preview.
+    const badCurve = baseInput({ preview: true, liveCurve: null });
+    assert.equal(row(badCurve, 'live-curve').state, 'unknown');
+    assert.equal(evaluateAutoOcSharedPreflight(badCurve).refusal?.code, 'invalid-live');
+});
+test('the cleanup latch refuses before the table checks', () => {
+    assert.equal(evaluateAutoOcSharedPreflight(baseInput({ cleanupPending: true })).refusal?.code, 'vf-cleanup-pending');
+});
+test('core offset capability needs support, a range and a finite positive maximum', () => {
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: false, supported: true, range: { min: -100, max: 200 } }), null);
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: true, supported: false, range: { min: -100, max: 200 } }), false);
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: true, supported: true, range: null }), false);
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: true, supported: true, range: { min: -100, max: 0 } }), false);
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: true, supported: true, range: { min: -100, max: Number.POSITIVE_INFINITY } }), false);
+    assert.equal(autoOcCoreOffsetCapability({ capsReadable: true, supported: true, range: { min: -100, max: 200 } }), true);
+    assert.equal(autoOcCoreOffsetUsable(true, { min: -100, max: 200 }), true);
+});
+function stageRows(overrides = {}) {
+    return evaluateAutoOcStageRows({
+        capsReadable: true,
+        offsetSupported: true,
+        offsetRange: { min: -100, max: 200, step: 5 },
+        powerLimitSupported: true,
+        voltageSupported: true,
+        liveOffsetMhz: 0,
+        interruptedBlocked: false,
+        ...overrides,
+    });
+}
+function stageRow(overrides, label) {
+    const found = stageRows(overrides).find((entry) => entry.label === label);
+    assert.ok(found, label + ' is present');
+    return found;
+}
+test('the Overclock-only rows are Core offset, Power limit, Voltage, Stock core', () => {
+    assert.deepEqual(stageRows().map((entry) => entry.label), ['Core offset', 'Power limit', 'Voltage', 'Stock core']);
+    assert.ok(stageRows().every((entry) => entry.state === 'ready'));
+});
+test('the Core offset row matches the finite-positive-max admission predicate', () => {
+    const cases = [
+        [{ capsReadable: false }, 'unknown'],
+        [{ offsetSupported: false }, 'not-ready'],
+        [{ offsetRange: null }, 'not-ready'],
+        [{ offsetRange: { min: -100, max: 0 } }, 'not-ready'],
+        [{ offsetRange: { min: -100, max: Number.POSITIVE_INFINITY } }, 'not-ready'],
+        [{ offsetRange: { min: -100, max: 200 } }, 'ready'],
+    ];
+    for (const [override, state] of cases) {
+        assert.equal(stageRow(override, 'Core offset').state, state, JSON.stringify(override));
+    }
+});
+test('Power limit and Voltage are skipped only when the stage is unsupported', () => {
+    assert.equal(stageRow({ powerLimitSupported: false }, 'Power limit').state, 'skipped');
+    assert.equal(stageRow({ voltageSupported: false }, 'Voltage').state, 'skipped');
+    assert.equal(stageRow({ powerLimitSupported: false }, 'Power limit').optional, true);
+    // Unreadable capabilities are unknown, not "unsupported".
+    assert.equal(stageRow({ capsReadable: false }, 'Power limit').state, 'unknown');
+    assert.equal(stageRow({ capsReadable: false }, 'Voltage').state, 'unknown');
+    assert.equal(autoOcRowBlocks(stageRow({ capsReadable: false }, 'Power limit')), false, 'optional unknown does not block');
+});
+test('Stock core is unknown when unreadable and blocks on a nonzero offset', () => {
+    assert.equal(stageRow({ liveOffsetMhz: null }, 'Stock core').state, 'unknown');
+    assert.equal(stageRow({ liveOffsetMhz: Number.NaN }, 'Stock core').state, 'unknown');
+    assert.equal(stageRow({ liveOffsetMhz: 25 }, 'Stock core').state, 'not-ready');
+    assert.equal(stageRow({ liveOffsetMhz: 0 }, 'Stock core').state, 'ready');
+    assert.equal(autoOcRowBlocks(stageRow({ liveOffsetMhz: null }, 'Stock core')), true);
+});
+test('an interrupted restore adds the conditional Pre-sweep restore row', () => {
+    assert.equal(stageRows({ interruptedBlocked: true }).length, 5);
+    assert.equal(stageRow({ interruptedBlocked: true }, 'Pre-sweep restore verified').state, 'not-ready');
+});
+test('row blocking follows the state semantics', () => {
+    assert.equal(autoOcRowBlocks({ label: 'x', state: 'ready' }), false);
+    assert.equal(autoOcRowBlocks({ label: 'x', state: 'skipped' }), false);
+    assert.equal(autoOcRowBlocks({ label: 'x', state: 'not-ready' }), true);
+    assert.equal(autoOcRowBlocks({ label: 'x', state: 'unknown' }), true);
+    assert.equal(autoOcRowBlocks({ label: 'x', state: 'unknown', optional: true }), false);
+});
