@@ -608,12 +608,13 @@ fn offsets_zero(offsets: (f64, f64)) -> bool {
 }
 
 enum StockRecovery {
-    Proven,
+    Proven(Vec<VfCurvePoint>),
     NonStock,
     Unsafe(&'static str, Option<u32>),
 }
 
 fn stock_recovery_verdict(backend: &mut dyn VfBackend, range: &VfCurveRange, samples: &mut Vec<Value>) -> StockRecovery {
+    let mut proof_stock = Vec::new();
     for _ in 0..2 {
         samples.push(json!({"stockBefore":null,"live":null,"stockAfter":null,"offsets":null}));
         let sample = samples.last_mut().unwrap();
@@ -651,12 +652,13 @@ fn stock_recovery_verdict(backend: &mut dyn VfBackend, range: &VfCurveRange, sam
             return StockRecovery::Unsafe("invalid_or_unstable_capture", None);
         }
         if !normalized_points_match(&before, &live_points) { return StockRecovery::NonStock; }
+        proof_stock = after;
     }
-    StockRecovery::Proven
+    StockRecovery::Proven(proof_stock)
 }
 
 fn verify_stock_recovery(backend: &mut dyn VfBackend, range: &VfCurveRange) -> bool {
-    matches!(stock_recovery_verdict(backend, range, &mut Vec::new()), StockRecovery::Proven)
+    matches!(stock_recovery_verdict(backend, range, &mut Vec::new()), StockRecovery::Proven(_))
 }
 
 pub const VF_VERDICT_EXACT: &str = "exact";
@@ -1842,15 +1844,20 @@ fn apply_vf_curve_inner(
     }
     let device_key = device_key_for(caps);
     let mut latched_reset_pending_clear = false;
+    let mut proof_stock = None;
     if reset && cleanup_latched(&device_key) {
         trace["attempts"][attempt_index]["phase"] = json!("cleanup_proof");
         let mut samples = Vec::new();
         let verdict = stock_recovery_verdict(backend, &range, &mut samples);
         trace["attempts"][attempt_index]["cleanupSamples"] = json!(samples);
         match verdict {
-            StockRecovery::Proven => {
+            StockRecovery::Proven(stock) => {
                 trace["attempts"][attempt_index]["cleanupProof"] = json!({"verdict":"proven"});
-                clear_cleanup_latch_and_proofs(&device_key);
+                proof_stock = Some(stock);
+                // The proof precedes the write-authorizing capture. Keep the
+                // latch until that capture and bracket reconcile with it, or
+                // a later setter has verified STOCK recovery.
+                latched_reset_pending_clear = true;
             }
             StockRecovery::NonStock => {
                 trace["attempts"][attempt_index]["cleanupProof"] = json!({"verdict":"non_stock"});
@@ -2082,6 +2089,16 @@ fn apply_vf_curve_inner(
     let reset_noop = reset && uniform_voltage_shift_mv(&prepared, &live_canonical).is_some();
     let normalized_noop = search_already_live && !exact_noop && !reset_noop;
     if exact_noop || reset_noop || search_already_live {
+        if reset && latched_reset_pending_clear {
+            let reconciled = proof_stock.as_ref().is_some_and(|proof| {
+                normalized_points_match(proof, &stock_canonical)
+                    && normalized_points_match(&stock_canonical, &live_canonical)
+            });
+            if !reconciled {
+                return fail("cleanup-pending", "The captured STOCK curve did not reconcile with the recovery proof; cleanup remains pending.");
+            }
+            clear_cleanup_latch_and_proofs(&device_key);
+        }
         return json!({"ok": true, "perControl": {"vfCurve": {
             "ok": true, "readBackEqual": true, "normalized": normalized_noop,
             "activationVerdict": if normalized_noop { VF_VERDICT_SMALL } else { VF_VERDICT_EXACT },
@@ -4310,6 +4327,82 @@ mod tests {
                 assert_eq!(result["ok"], false, "retry={retry} voltage={voltage}: {result}");
                 assert!(s.writes.is_empty(), "retry={retry} voltage={voltage}: {result}");
             }
+        }
+    }
+
+    fn assert_proven_stock_latch_survives(case: usize) {
+        let _serial = lock_stores();
+        let key = ["test-proof-then-active", "test-proof-then-unreadable", "test-proof-then-setter-failure"][case];
+        clear_cleanup_latch_and_proofs(key);
+        set_cleanup_latch(key);
+        let mut s = Script::new(670, 670, 670);
+        s.live[0] = b580(670, false);
+        match case {
+            0 => s.offset_values = vec![(0, 3, 0.0, 0.0015)],
+            1 => s.read_errors = vec![(0, 2, 3)],
+            _ => {
+                s.faults = vec![(0, 1, 3), (0, 1, 4)];
+                s.frequency_drift = 10;
+                s.forward_status = 79;
+            }
+        }
+        let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false))), "vfCurveResetToDefault":true});
+        let result = apply_vf_curve(&settings, &caps_with_device_key(key), &mut s, &opts(false));
+        let entry = &result["perControl"]["vfCurve"];
+        assert_eq!(result["ok"], false, "case={case}: {result}");
+        assert_eq!(entry["cleanupPending"], true, "case={case}: {result}");
+        assert!(cleanup_latched(key), "case={case}: {result}");
+        assert_eq!(s.writes.len(), usize::from(case == 2));
+        clear_cleanup_latch_and_proofs(key);
+}
+
+    #[test]
+    fn proven_stock_latch_survives_active_offset() { assert_proven_stock_latch_survives(0); }
+    #[test]
+    fn proven_stock_latch_survives_unreadable_offset() { assert_proven_stock_latch_survives(1); }
+    #[test]
+    fn proven_stock_latch_survives_nonstock_failed_setter() { assert_proven_stock_latch_survives(2); }
+
+    #[test]
+    fn proven_stock_latch_clears_after_coherent_noop_bracket() {
+        let _serial = lock_stores();
+        let key = "test-proof-then-stock-noop";
+        clear_cleanup_latch_and_proofs(key);
+        set_cleanup_latch(key);
+        let mut s = Script::new(670, 670, 670);
+        s.live[0] = b580(670, false);
+        let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false))), "vfCurveResetToDefault":true});
+        let result = apply_vf_curve(&settings, &caps_with_device_key(key), &mut s, &opts(false));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["perControl"]["vfCurve"]["cleanupPending"], false);
+        assert!(!cleanup_latched(key));
+        assert!(s.writes.is_empty());
+    }
+
+    #[test]
+    fn stock_noop_does_not_clear_unreconciled_or_incomplete_proof() {
+        let _serial = lock_stores();
+        for case in 0..2 {
+            let key = if case == 0 { "test-proof-stock-changed" } else { "test-proof-incomplete" };
+            clear_cleanup_latch_and_proofs(key);
+            set_cleanup_latch(key);
+            let mut s = Script::new(670, 670, 670);
+            s.live[0] = b580(670, false);
+            s.frequency_drift = 10;
+            s.voltage_drift = 0;
+            if case == 0 {
+                s.faults = vec![(0, 0, 5), (0, 0, 6), (0, 1, 3), (0, 1, 4)];
+            } else {
+                // First proof sample passes; the second is non-stock.
+                s.faults = vec![(0, 1, 2)];
+            }
+            let settings = json!({"vfCurve":curve_json(&canonical(&b580(670,false))), "vfCurveResetToDefault":true});
+            let result = apply_vf_curve(&settings, &caps_with_device_key(key), &mut s, &opts(false));
+            assert_eq!(result["ok"], false, "case={case}: {result}");
+            assert_eq!(result["perControl"]["vfCurve"]["cleanupPending"], true, "{result}");
+            assert!(s.writes.is_empty(), "{result}");
+            assert!(cleanup_latched(key));
+            clear_cleanup_latch_and_proofs(key);
         }
     }
 

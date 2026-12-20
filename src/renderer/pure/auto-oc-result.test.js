@@ -304,7 +304,7 @@ test('a pre-write capture refusal is re-captured and retried once', async () => 
   assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 2);
 });
 
-test('persistent pre-write refusals stop after two native calls', async () => {
+test('persistent pre-write refusals stop after two native calls (modeled bracket bound)', async () => {
   const baseline = [{ voltageV: 0.8, freqMhz: 900 }, { voltageV: 1, freqMhz: 1900 }];
   const range = { voltageMinV: 0.5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 };
   let nativeCalls = 0;
