@@ -42,6 +42,7 @@ import { createRecoveredRetestNotice } from './recovered-retest.ts';
 import { createSnowLayer, createSnowToggle } from './components/snow.ts';
 import { runNavIntro } from './components/nav-intro.ts';
 import { dockCollapseActive, dockCollapseLabel, readDockCollapsed, writeDockCollapsed } from './pure/dock-collapse.ts';
+import { navIntroWaiverDelayMs } from './pure/nav-intro.ts';
 
 const PAGES: Record<PageId, Page> = {
   dashboard: dashboardPage,
@@ -834,6 +835,9 @@ function syncDockIndicator(animate: boolean): void {
 let resolveBootWaiverSettled: () => void = () => {};
 const bootWaiverSettled = new Promise<void>((resolve) => { resolveBootWaiverSettled = resolve; });
 let bootWaiverSettledDone = false;
+// True once the boot waiver dialog is actually on screen: the navbar intro
+// then waits for the accept/decline decision plus a short beat.
+let bootWaiverShown = false;
 /** Resolved once the boot waiver branch has fully completed (all outcomes). */
 function settleBootWaiver(): void {
   if (bootWaiverSettledDone) return;
@@ -914,6 +918,13 @@ async function startNavIntro(
   firstPaint: Promise<void>,
 ): Promise<void> {
   await firstPaint;
+  // The intro must not play behind the warranty waiver: wait for the boot
+  // waiver branch to settle, then hold one quiet second after a decision
+  // the user actually made. A vacuous settle (already accepted, no waiver
+  // device) adds no delay.
+  await bootWaiverSettled;
+  const waiverDelay = navIntroWaiverDelayMs(bootWaiverShown);
+  if (waiverDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, waiverDelay));
   const sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
   const run = runNavIntro({
@@ -1696,6 +1707,7 @@ async function boot() {
           && waiverDevice?.deviceKey && caps.deviceKey === waiverDevice.deviceKey
           && store.get().deviceId === deviceId
           && store.get().devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
+          bootWaiverShown = true;
           void (async () => {
             try {
               const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);
