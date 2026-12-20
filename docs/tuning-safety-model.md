@@ -263,6 +263,40 @@ runtime unit fixtures, and renderer tests over a fake bridge API. No live
 GPU, driver, WebView2 or Event Log proof has been performed for these
 classes; a live pass on real hardware remains an approval gate.
 
+## In-run VRAM fallback (Auto Tuning)
+
+A failed VRAM rung is recovered inside the same run before any post-run
+recovery is considered. This is the renderer runner's own fallback, distinct
+from the host checkpoint/takeover authority below.
+
+- **Two-zone device-grid ladder.** The planned rungs are the 25 MHz zone
+  through 2450 MHz, then the 10 MHz zone 2460-2500 MHz, deduped after the
+  device snap. Each rung is snapped DOWN to the min-anchored capability grid
+  and capped by `min(2500, range.max)` and by the live value (rungs at or
+  below it are dropped). A rung whose native setter snap would move the
+  target is dropped and named in `unusableRungs`/`note` - the ladder never
+  rounds a target up silently.
+- **Read-back is the credit.** A rung counts only when the live memory-clock
+  read-back matches the applied value within the read-back tolerance (0.5 MHz,
+  tighter when the next rung is closer than 2 MHz) and actually moved the
+  clock up by at least half the expected step. A write that is accepted but
+  unreadable, or that does not move the clock, is unverified and is not
+  credited.
+- **Cap at the last verified rung.** The tuple that goes to combined
+  validation is the highest rung proved in this run (the pre-sweep value when
+  none passed). Soft validation recovery may only step down to rungs already
+  proved in this run (`planEscalationLadder`, at most two VRAM rungs); it
+  never invents or re-tests an unproven value.
+- **Fresh combined validation.** Each candidate - and each step-down - is
+  re-applied and read-back verified first, then validated in a FRESH 60 s
+  autonomous session. The failed window's evidence is never reused as the
+  validation of the kept tuple.
+- **Fatal precedence.** TDR/device loss, WHEA (outcome, reason, delta or
+  cause), an over-limit temperature, or a session that never started is
+  `fatal`: it aborts the sweep and restores. Fatal evidence is never an
+  input to the soft ladder. A bare unattributable abort is a named
+  infrastructure stop, never relabelled as VRAM instability.
+
 ## Seam
 
 The runtime owns the decision; the binary crate owns the GPU write. The backend
@@ -979,3 +1013,36 @@ Leases, challenge races, drain outcomes, takeover phases and the per-axis
 read-back are verified by native unit tests with fake hardware. No live GPU,
 WebView2 or driver proof has been performed; a live run remains an approval
 gate.
+
+## Recovered-settings retest (4c Phase 1)
+
+The typed retest contract replaces the notice-derived retest. It is a
+fail-closed status surface, not an enabled recovery path.
+
+- **Bridge contract.** The main renderer alone may call
+  `recovered-retest-status` (no arguments) and `recovered-retest-start`
+  (`{offerId, revision}`) through `recoveredRetestStatus()` /
+  `startRecoveredRetest(request)`. The typed status union is `available`
+  (`offerId`, `revision`), `blocked` (`recovery_pending`,
+  `authority_unproven`, `reconciliation_required`, `device_unavailable`),
+  `unavailable` (`no_proven_candidate`, `not_supported`), `consumed` or
+  `stale`. Start returns `started`, or `rejected` with a status.
+  `offerId`/`revision` are opaque, bounded, host-generated correlation
+  values - never authorization credentials - and a request cannot supply the
+  device or the tuple.
+- **Production never offers the CTA.** On a real host the status is always
+  `unavailable/not_supported`, and every start is rejected before any
+  setter. No recovered-retest button is rendered: `phaseOneRetest()` returns
+  null, so the restart notice is only a refresh trigger and the legacy
+  notice-derived retest is disabled. The unsupported-status toast is
+  suppressed on ordinary startup without a notice. The isolated mock fixture
+  can exercise the union (including `available`), but its starts are
+  rejected too; production ignores the fixture.
+- **Feasibility conclusion.** Live-window checkpoint proof is NOT
+  established: WHEA has no proven live watermark, and the other producers
+  cannot prove that a cut-off event belongs to the window under test. Without
+  that proof a candidate cannot be bound to the tuple that was actually live,
+  so the retest CTA remains unavailable by design. This is fail-closed, not a
+  missing button: retest functionality may remain unavailable indefinitely.
+  The design record is [ADR 0001](adr/0001-vram-recovery-authority.md); bridge
+  details are in [tauri-migration.md](tauri-migration.md).

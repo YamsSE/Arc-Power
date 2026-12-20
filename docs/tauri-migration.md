@@ -268,6 +268,12 @@ values exercise the union only; even its `available` status cannot start a
 run. A later phase must establish host-side candidate ownership, identity,
 admission and single-use semantics before enabling any retest action.
 
+The retest action also stays unavailable by design: live-window checkpoint
+proof is not established - WHEA has no proven live watermark and the other
+producers cannot prove cut-off attribution - so a candidate cannot be bound to
+the tuple that was actually live. See
+[ADR 0001](adr/0001-vram-recovery-authority.md).
+
 ## Native lifecycle and media
 
 Requests and responses use schema version 1, session authentication, bounded
