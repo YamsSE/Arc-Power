@@ -382,8 +382,11 @@ Restore/mode rules:
   `Core Offset needs the stock VF curve — the current curve is custom (top
   3360 MHz vs stock 3210 MHz). Reset the VF curve to stock first.` — no journal,
   no writes, no mode change, including when the divergent curve comes from an
-  applied/active VF profile. Undervolt keeps the opposite precondition (zero
-  core offsets for every curve write).
+  applied/active VF profile. The shared VF preflight now also refuses an
+  unreadable, absent or malformed curve (mandatory VF telemetry) and a
+  divergent reference for Overclock; see `auto-oc-b-series.md` section 2.
+  Undervolt keeps the opposite precondition (zero core offsets for every curve
+  write).
 
 The saved core profile is named exactly **Auto OC** and includes
 `{ powerLimitW, gpuVoltOffsetV (if used), gpuFreqOffsetMhz, fanMode: 'auto' }`

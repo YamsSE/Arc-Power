@@ -20,9 +20,10 @@ import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-
 import {
   AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
   AUTO_OC_PREVIEW_CLOCK_STEP_MS,
-  autoOcCoreOffsetCapability, autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement,
+  autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement,
   autoOcRecoveryRefusal, autoOcRetestPlan, autoOcStageRange, autoOcStageSupported,
-  autoOcStageUnits, buildAutoOcStagedPlan, composeAutoOcAdmissionRefusal, coreRunStart, evaluateAutoOcSharedPreflight,
+  autoOcRowBlocks, autoOcStageUnits, buildAutoOcStagedPlan, composeAutoOcAdmissionRefusal, coreRunStart,
+  evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows,
   formatStageValue, hostClassOf,
   preferSettledSoak, normalizeWheaRecords, readAutoOcCapsWithRetry,
   type AutoOcFacts, type AutoOcOffsetStatus, type AutoOcPreflightRow, type AutoOcPreflightState,
@@ -3171,10 +3172,6 @@ export function showAutoOcModal(
     optional?: boolean;
   }
 
-  function checkBlocks(check: PreflightCheck): boolean {
-    return check.state === 'not-ready' || (check.state === 'unknown' && !check.optional);
-  }
-
   /** Admission blockers that are not one of the checklist rows. */
   function nonRowBlockers(): string[] {
     const blockers: string[] = [];
@@ -3200,7 +3197,7 @@ export function showAutoOcModal(
     if (refusal) checks.push({ label: 'Core tuning: ' + refusal.message, state: 'not-ready' });
     if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', state: 'not-ready' });
     if (cleanupPending) checks.push({ label: 'VF cleanup latch - Blocked: recover verified stock first', state: 'not-ready' });
-    const blockingCount = checks.filter(checkBlocks).length;
+    const blockingCount = checks.filter(autoOcRowBlocks).length;
     body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview', cleanupPending
       ? 'Preflight blocked - ' + blockingCount + ' check' + (blockingCount === 1 ? '' : 's') + ' needs attention'
       : undefined, recheckButton(), nonRowBlockers()));
@@ -3223,7 +3220,7 @@ export function showAutoOcModal(
     action?: HTMLElement | null,
     blockers: string[] = [],
   ): HTMLElement {
-    const blocking = checks.filter(checkBlocks);
+    const blocking = checks.filter(autoOcRowBlocks);
     const optional = checks.filter((check) => check.state === 'skipped');
     const passed = checks.filter((check) => check.state === 'ready').length;
     const named = blocking.slice(0, 3).map((check) => check.label).join(', ')
@@ -3659,29 +3656,18 @@ export function showAutoOcModal(
     // 1. Preflight: the fourteen shared Undervolt predicates first, then the
     // Overclock-only rows. PL and voltage are OPTIONAL stages (an unsupported
     // one is skipped), the rest are gates.
-    const capsReadable = caps !== null && !capsUnverified;
-    const coreOffset = autoOcCoreOffsetCapability({
-      capsReadable, supported: facts.offsetSupported, range: facts.offsetRange,
-    });
     const checks: PreflightCheck[] = [
       ...(sharedPreflight?.rows ?? []),
-      { label: 'Core offset', state: coreOffset === null ? 'unknown' : coreOffset ? 'ready' : 'not-ready' },
-      {
-        label: 'Power limit',
-        state: !capsReadable ? 'unknown' : facts.powerLimitSupported === true ? 'ready' : 'skipped',
-        optional: true,
-      },
-      {
-        label: 'Voltage',
-        state: !capsReadable ? 'unknown' : facts.voltageSupported === true ? 'ready' : 'skipped',
-        optional: true,
-      },
-      {
-        label: 'Stock core',
-        state: facts.liveOffsetMhz === null ? 'unknown' : facts.liveOffsetMhz === 0 ? 'ready' : 'not-ready',
-      },
+      ...evaluateAutoOcStageRows({
+        capsReadable: caps !== null && !capsUnverified,
+        offsetSupported: facts.offsetSupported,
+        offsetRange: facts.offsetRange,
+        powerLimitSupported: facts.powerLimitSupported === true,
+        voltageSupported: facts.voltageSupported === true,
+        liveOffsetMhz: facts.liveOffsetMhz,
+        interruptedBlocked: interruptedBlocked(),
+      }),
     ];
-    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', state: 'not-ready' });
     body.append(preflightSection(
       checks, admissionRefusal(), 'Preflight checks', 'Optional stage not exposed - skipped',
       undefined, recheckButton(), nonRowBlockers(),

@@ -706,12 +706,23 @@ export type AutoOcSharedPreflightRowId =
   | 'no-active-profile' | 'arc-sleep-idle' | 'stability-idle'
   | 'elevated-host' | 'live-gate';
 
-export interface AutoOcPreflightRow {
-  id: AutoOcSharedPreflightRowId;
+export interface AutoOcPreflightRowBase {
   label: string;
   state: AutoOcPreflightState;
   /** Optional stage / preview exemption: a non-ready state does not block. */
   optional?: boolean;
+}
+
+export interface AutoOcPreflightRow extends AutoOcPreflightRowBase {
+  id: AutoOcSharedPreflightRowId;
+}
+
+/**
+ * Whether one row blocks admission. Unknown blocks (an unreadable required
+ * value is never green), except on an optional stage; skipped never blocks.
+ */
+export function autoOcRowBlocks(row: AutoOcPreflightRowBase): boolean {
+  return row.state === 'not-ready' || (row.state === 'unknown' && !row.optional);
 }
 
 export interface AutoOcSharedPreflightInput {
@@ -821,6 +832,48 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput)
   else if (!input.preview && input.gate?.elevated !== true) refusal = { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
   else if (!input.preview && input.gate?.enabled !== true) refusal = { code: 'gate', message: input.gate?.reason || 'Auto Tuning is not enabled for this host.' };
   return { rows, refusal };
+}
+
+export interface AutoOcStageRowInput {
+  capsReadable: boolean;
+  offsetSupported: boolean;
+  offsetRange: AutoOcRange | null | undefined;
+  powerLimitSupported: boolean;
+  voltageSupported: boolean;
+  liveOffsetMhz: number | null | undefined;
+  /** An interrupted restore blocks starts until verified. */
+  interruptedBlocked: boolean;
+}
+
+/**
+ * The Overclock-only rows after the fourteen shared ones, in checklist order:
+ * Core offset, the optional Power limit and Voltage stages, Stock core, and the
+ * conditional pre-sweep restore row. The Core offset row uses the SAME
+ * finite-positive-max predicate as admission.
+ */
+export function evaluateAutoOcStageRows(input: AutoOcStageRowInput): AutoOcPreflightRowBase[] {
+  const coreOffset = autoOcCoreOffsetCapability({
+    capsReadable: input.capsReadable,
+    supported: input.offsetSupported,
+    range: input.offsetRange,
+  });
+  const liveKnown = typeof input.liveOffsetMhz === 'number' && Number.isFinite(input.liveOffsetMhz);
+  const rows: AutoOcPreflightRowBase[] = [
+    { label: 'Core offset', state: coreOffset === null ? 'unknown' : coreOffset ? 'ready' : 'not-ready' },
+    {
+      label: 'Power limit',
+      state: !input.capsReadable ? 'unknown' : input.powerLimitSupported ? 'ready' : 'skipped',
+      optional: true,
+    },
+    {
+      label: 'Voltage',
+      state: !input.capsReadable ? 'unknown' : input.voltageSupported ? 'ready' : 'skipped',
+      optional: true,
+    },
+    { label: 'Stock core', state: !liveKnown ? 'unknown' : input.liveOffsetMhz === 0 ? 'ready' : 'not-ready' },
+  ];
+  if (input.interruptedBlocked) rows.push({ label: 'Pre-sweep restore verified', state: 'not-ready' });
+  return rows;
 }
 
 /**

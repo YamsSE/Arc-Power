@@ -19,6 +19,19 @@ card keeps running the failed settings. The host therefore needs a revert that
 is journaled before the write, bounded, performed off the run thread, and
 reported honestly - including when it fails.
 
+### Renderer preflight is advisory, never the safeguard
+
+The Auto Tuning modal now evaluates the same fourteen VF predicates for
+Overclock and Undervolt (`evaluateAutoOcSharedPreflight` in
+`pure/auto-oc.ts`): mandatory VF telemetry (writable control, valid range,
+valid STOCK/LIVE tables, matching reference), BOTH core offsets readable and
+zero, fan/profile/sleep/stability idle, and the elevated/live gate. Unknown
+reads block and are never green. This checklist only decides whether the
+renderer offers a start; it does not replace the host's native admission,
+apply verification, journal-before-write or the recovery owner's single
+admission described below. A VF retest may run with its verified custom curve
+live, but never with invalid or missing curve data.
+
 ## Request contract (additive)
 
 `stability-run-start` accepts these additive fields:
