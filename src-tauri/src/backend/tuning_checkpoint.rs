@@ -1361,6 +1361,28 @@ pub struct RetestOfferGates {
 }
 
 impl RetestOfferGates {
+    /// Facts the durable checkpoint alone can prove. Hardware identity,
+    /// fan/VRAM equality, flight state and a host-issued offer are NOT
+    /// derivable here and stay unproven rather than guessed.
+    pub fn from_checkpoint(document: &CheckpointDocument) -> Self {
+        let candidate = document.last_passing.as_ref();
+        let pre_sweep = document.pre_sweep.as_ref();
+        Self {
+            recovery_settled_verified: document.takeover.is_none()
+                && document.checkpoint_is_current(),
+            pre_tuple_complete: candidate.is_some_and(|checkpoint| {
+                checkpoint.tuple.validate().is_ok()
+                    && pre_sweep.is_some_and(|record| record.identity == checkpoint.identity
+                        && record.tuple.retained_axes == checkpoint.tuple.retained_axes
+                        && record.tuple.validate().is_ok())
+            }),
+            flight_free: false,
+            // Established by the Phase 2 fake tests, not a renderer input.
+            admission_proven: true,
+            candidate_eligible: false,
+        }
+    }
+
     fn first_unproven(self) -> Option<&'static str> {
         if !self.recovery_settled_verified { return Some("recoverySettledVerified"); }
         if !self.pre_tuple_complete { return Some("preTupleComplete"); }
@@ -2513,6 +2535,20 @@ mod tests {
         assert_eq!(gates, proven_gates());
         assert_eq!(retest_offer_status(Ok(Some(settled)), gates),
             json!({"state":"blocked","reason":"offer_missing"}));
+    }
+
+    #[test]
+    fn checkpoint_derivable_gates_name_the_host_only_blockers_instead_of_guessing() {
+        let (_temp, store, _) = published_store();
+        let document = store.read().unwrap().unwrap();
+        let gates = RetestOfferGates::from_checkpoint(&document);
+        assert!(gates.recovery_settled_verified);
+        assert!(gates.pre_tuple_complete);
+        assert!(gates.admission_proven, "proven by the Phase 2 fake tests");
+        assert!(!gates.flight_free, "the service context owns no StabilityRuntime");
+        assert!(!gates.candidate_eligible, "live fan/VRAM/capability facts are not available here");
+        assert_eq!(retest_offer_status(Ok(Some(document)), gates),
+            json!({"state":"blocked","reason":"gate_flightFree_unproven"}));
     }
 
     #[test]

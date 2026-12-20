@@ -25,8 +25,11 @@ fn recovered_retest_status(context: &ServiceContext<'_>) -> Value {
             _ => {}
         }
     }
-    super::tuning_checkpoint::retest_offer_status(context.store.tuning_checkpoint().read(),
-        super::tuning_checkpoint::RetestOfferGates::default())
+    let checkpoint = context.store.tuning_checkpoint().read();
+    let gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
+        .map(super::tuning_checkpoint::RetestOfferGates::from_checkpoint)
+        .unwrap_or_default();
+    super::tuning_checkpoint::retest_offer_status(checkpoint, gates)
 }
 
 fn valid_recovered_retest_request(value: &Value) -> bool {
