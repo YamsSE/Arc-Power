@@ -304,6 +304,26 @@ test('a pre-write capture refusal is re-captured and retried once', async () => 
   assert.equal(r.state.writes.filter(p => p.vfCurveSearchAdmission).length, 2);
 });
 
+test('persistent pre-write refusals stop after two native calls (modeled bracket bound)', async () => {
+  const baseline = [{ voltageV: 0.8, freqMhz: 900 }, { voltageV: 1, freqMhz: 1900 }];
+  const range = { voltageMinV: 0.5, voltageMaxV: 1.5, freqMinMhz: 0, freqMaxMhz: 3000, maxPoints: 8 };
+  let nativeCalls = 0;
+  let nativeBracketAttempts = 0;
+  await assert.rejects(applyVerifiedVfResult({
+    target: requested, baseline, range,
+    readLive: async () => baseline, cleanupPending: () => false,
+    write: async () => {
+      nativeCalls++;
+      // Model the native contract's worst case: two brackets per call.
+      nativeBracketAttempts += 2;
+      return { ok: false, code: 'readback-unstable', readBackCurve: null, cleanupPending: false, rollbackPresent: false };
+    },
+  }));
+  // Each native call brackets at most twice: at most four attempts overall.
+  assert.equal(nativeCalls, 2);
+  assert.equal(nativeBracketAttempts, 4);
+});
+
 test('a post-write readback refusal is never silently re-written', async () => {
   const r = await resultRig(); r.state.unstableAfterWrite = true;
   const result = await r.run();

@@ -137,6 +137,21 @@ pub struct ServiceContext<'a> {
     pub store: &'a NativeStore,
 }
 
+/// Keep the original identity-bound IGCL handle, but revalidate the selected
+/// physical target before a retry starts a new capture.
+struct RetryBoundVfBackend<'a> {
+    inner: &'a mut dyn super::vf_apply::VfBackend,
+    validate: &'a mut dyn FnMut() -> bool,
+}
+
+impl super::vf_apply::VfBackend for RetryBoundVfBackend<'_> {
+    fn read_stock(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_stock() }
+    fn read_live(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_live() }
+    fn read_offsets(&mut self) -> Result<(f64, f64), u32> { self.inner.read_offsets() }
+    fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 { self.inner.write_curve(points) }
+    fn retry_binding_valid(&mut self) -> bool { (self.validate)() }
+}
+
 /// Add the read-only TDR verdict to the registry catalog reply. Kept pure so
 /// the response shape is provable without a live registry read; the verdict
 /// itself comes from `TdrPolicy`, whose only write path is its own state file.
@@ -1639,6 +1654,8 @@ fn invoke_inner<'a>(
                 let mut vf = if profile_vf_bracket {
                     match igcl.vf_backend(raw_index, units) {
                         Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
                             let mut apply_offsets = |frequency: f64, voltage: f64| {
                                 match igcl.scalar_backend(raw_index) {
                                     Some(mut scalar) => super::gpu_apply::apply_scalars(
@@ -1656,7 +1673,11 @@ fn invoke_inner<'a>(
                     }
                 } else {
                     match igcl.vf_backend(raw_index, units) {
-                        Some(mut backend) => super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options),
+                        Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
+                            super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options)
+                        },
                         None => backend_unavailable(),
                     }
                 };
@@ -1667,6 +1688,7 @@ fn invoke_inner<'a>(
                         "message": "The applied VF curve did not match the verified STOCK curve.",
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
+                        "applyTrace": vf["perControl"]["vfCurve"]["applyTrace"],
                     }}});
                 }
                 // Authoritative per-device latch state on the existing
@@ -1682,6 +1704,10 @@ fn invoke_inner<'a>(
                             &expected_identity.device_key,
                         ))
                     });
+                }
+                super::vf_apply::append_apply_diagnostic(context.store.root(), &settings, &vf, options.search_admission);
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry.remove("applyTrace");
                 }
                 merge_per_control(&mut applied, &vf);
             }
