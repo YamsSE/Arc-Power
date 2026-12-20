@@ -265,3 +265,92 @@ export function vfUndervoltCoverageEvidence(window: VfCoverageWindow | null | un
   };
   return { covered: false, note: 'Sweep coverage: unverified (' + (reasons[coverage?.reason ?? ''] ?? 'coverage unavailable') + ').' };
 }
+
+// ---------------------------------------------------------------------------
+// VRAM-rung probe coverage (the honest floor)
+// ---------------------------------------------------------------------------
+
+/**
+ * The render-integrity probe writes one 64-row band per submission onto a
+ * rotating verification target. A target holds
+ * (TEXTURE_HEIGHT - bandHeight) / bandHeight = 47 band positions, and the
+ * allocation reserves four verification targets, so a full (target, band)
+ * cycle is 47 x 4 = 188 submissions. Each check reads four lagged bands (one
+ * per target), so 47 checks cover every (target, band) pair once: 47 x 3 MiB
+ * = 141 MiB, exactly the measured cycle.
+ *
+ * These are FALLBACKS for a host that does not publish its probe plan; the
+ * native status publishes the real cycle for the allocation that ran.
+ */
+export const VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK = 188;
+export const VRAM_PROBE_BANDS_PER_CHECK_FALLBACK = 4;
+
+export interface VramProbeCoverageInput {
+  /** Completed readbacks in the window (the artifactChecks delta). */
+  checks: number;
+  /** Submissions in the window (workloadSubmits delta), or null when the host
+   *  does not publish the counter. */
+  submits?: number | null;
+  /** Real wall time of the window in ms. */
+  elapsedMs: number;
+  /** Probe bands read per check (native `workloadProbeBandsPerCheck`). */
+  bandsPerCheck?: number | null;
+  /** Submissions in one full (target, band) cycle (native plan). */
+  cycleSubmissions?: number | null;
+}
+
+export interface VramProbeCoverage {
+  /** The window completed at least one full (target, band) cycle. */
+  ok: boolean;
+  checks: number;
+  /** Completed checks per second: provenance, never a hard floor. */
+  checkRate: number;
+  submits: number | null;
+  /** Checks needed to read every (target, band) pair once. */
+  requiredChecks: number;
+  requiredSubmits: number;
+  /** Null when the host did not publish a submission counter. */
+  submissionsKnown: boolean;
+  /** One sentence naming what is missing, or null when covered. */
+  reason: string | null;
+}
+
+/**
+ * Whether one VRAM-rung window proved anything about the memory path.
+ *
+ * The criterion is ONE FULL (target, band) CYCLE, not a checks/second floor.
+ * A live memory-bound run measured ~67 checks in 24 s (2.8 checks/s): a 4/s
+ * floor would mark every such rung unverified forever, while 47 checks is
+ * reachable there and still proves every verification band was read once.
+ * The rate is recorded as provenance only.
+ *
+ * A submission counter is required when the host publishes one: reading 47
+ * bands before the workload has WRITTEN all 188 band positions would compare
+ * stale bytes. A host that does not publish submissions is judged on checks
+ * alone (and says so), never silently treated as fully covered.
+ */
+export function vramProbeCoverage(input: VramProbeCoverageInput): VramProbeCoverage {
+  const checks = Number.isFinite(input.checks) ? Math.max(0, Math.floor(input.checks)) : 0;
+  const seconds = Number.isFinite(input.elapsedMs) && input.elapsedMs > 0 ? input.elapsedMs / 1000 : 0;
+  const bands = Number.isFinite(input.bandsPerCheck) && Number(input.bandsPerCheck) >= 1
+    ? Math.min(16, Math.floor(Number(input.bandsPerCheck))) : VRAM_PROBE_BANDS_PER_CHECK_FALLBACK;
+  const cycle = Number.isFinite(input.cycleSubmissions) && Number(input.cycleSubmissions) >= 1
+    ? Math.floor(Number(input.cycleSubmissions)) : VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK;
+  const requiredChecks = Math.ceil(cycle / bands);
+  const submits = typeof input.submits === 'number' && Number.isFinite(input.submits)
+    ? Math.max(0, Math.floor(input.submits)) : null;
+  const submissionsKnown = submits !== null;
+  const shortChecks = Math.max(0, requiredChecks - checks);
+  const shortSubmits = submits === null ? 0 : Math.max(0, cycle - submits);
+  const ok = shortChecks === 0 && shortSubmits === 0;
+  const reason = ok ? null
+    : 'low coverage: ' + checks + ' of ' + requiredChecks + ' checks'
+      + (submissionsKnown ? ' and ' + submits + ' of ' + cycle + ' submissions' : ' (submissions unavailable)')
+      + ' for one full (target, band) probe cycle'
+      + (shortChecks > 0 && shortSubmits > 0 ? '; both are short' : shortChecks > 0 ? '; checks are short' : '; submissions are short') + '.';
+  return {
+    ok, checks,
+    checkRate: seconds > 0 ? checks / seconds : 0,
+    submits, requiredChecks, requiredSubmits: cycle, submissionsKnown, reason,
+  };
+}
