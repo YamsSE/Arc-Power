@@ -128,6 +128,51 @@ pub fn with_takeover_gates<T>(
     })
 }
 
+/// Host-only recovered-retest channels. Intercepted in the binary so the
+/// Broker owns the decision; the status computation matches the former
+/// service-layer one byte for byte for the same inputs.
+pub(crate) fn recovered_retest_host(broker: &std::sync::Arc<crate::Broker>,
+    channel: &str, args: &Value) -> Result<Value, String> {
+    use arc_power_tauri::backend::{tuning_checkpoint::{self, RetestOfferGates}, wire};
+    let status = || {
+        if broker.mock_mode {
+            let fixture = std::fs::read(broker.native_store.root().join("recovered-retest-fixture.txt"))
+                .ok().filter(|bytes| bytes.len() <= 64)
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            match fixture.as_deref().map(str::trim) {
+                Some("available") => return serde_json::json!({"state":"available","offerId":"mock-offer","revision":"mock-revision"}),
+                Some(reason @ ("recovery_pending" | "authority_unproven" | "reconciliation_required" | "device_unavailable")) => return serde_json::json!({"state":"blocked","reason":reason}),
+                Some(reason @ ("no_proven_candidate" | "not_supported")) => return serde_json::json!({"state":"unavailable","reason":reason}),
+                Some(state @ ("consumed" | "stale")) => return serde_json::json!({"state":state}),
+                _ => {}
+            }
+        }
+        let checkpoint = broker.native_store.tuning_checkpoint().read();
+        let gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
+            .map(RetestOfferGates::from_checkpoint).unwrap_or_default();
+        tuning_checkpoint::retest_offer_status(checkpoint, gates)
+    };
+    let decoded = wire::decode(args)?.into_json()?;
+    if channel == "recovered-retest-status" {
+        if !decoded.as_array().is_some_and(|items| items.is_empty()) {
+            return Err("recovered-retest-status takes no payload".into());
+        }
+        return wire::encode_json(&status());
+    }
+    let request = decoded.as_array().filter(|items| items.len() == 1)
+        .and_then(|items| items[0].as_object());
+    let valid = request.is_some_and(|object| object.len() == 2
+        && ["offerId", "revision"].iter().all(|key| object.get(*key)
+            .and_then(Value::as_str).is_some_and(|text| !text.is_empty() && text.len() <= 128
+                && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))));
+    let current = status();
+    let associated = current["state"] != "available" || request.is_some_and(|object|
+        object.get("offerId") == current.get("offerId")
+            && object.get("revision") == current.get("revision"));
+    let status = if valid && associated { current } else { serde_json::json!({"state":"stale"}) };
+    wire::encode_json(&serde_json::json!({"outcome":"rejected","status":status}))
+}
+
 /// The tuple IO that runs INSIDE the held gates: the write is the ordinary
 /// inline patch lane and every axis proof is one identity-bound read.
 pub struct GatedTupleIo<'a> {

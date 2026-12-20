@@ -1895,22 +1895,6 @@ fn invoke_inner<'a>(
             no_payload(channel, args)?;
             encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
         })()),
-        "recovered-retest-status" => Some((|| {
-            no_payload(channel, args)?;
-            encode_json(&recovered_retest_status(&context))
-        })()),
-        "recovered-retest-start" => Some((|| {
-            let request = decode(args).ok().and_then(|value| value.into_json().ok());
-            let valid = request.as_ref().and_then(Value::as_array)
-                .is_some_and(|items| items.len() == 1 && valid_recovered_retest_request(&items[0]));
-            let current = recovered_retest_status(&context);
-            let associated = current["state"] != "available" || request.as_ref()
-                .and_then(Value::as_array).and_then(|items| items.first())
-                .is_some_and(|item| item["offerId"] == current["offerId"] && item["revision"] == current["revision"]);
-            let status = if valid && associated { current } else { json!({"state":"stale"}) };
-            // Phase 1 has no candidate association and no setter path.
-            encode_json(&json!({"outcome":"rejected","status":status}))
-        })()),
         // Auto Tuning is native in every host, including the mock harness: the
         // live gate is elevation on a real host. Mock mode only reports a preview.
         "auto-oc-gate" => Some((|| {
@@ -5983,35 +5967,13 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
-    fn recovered_retest_phase_one_rejects_without_hardware() {
+    fn recovered_retest_channels_are_intercepted_only_by_the_native_host() {
         let (_root, store) = fixture();
-        for mock_mode in [false, true] {
-            let ctx = || ServiceContext { mock_mode, ..context(&store) };
-            let status = decode(&invoke("recovered-retest-status", &encode_json(&json!([])).unwrap(), ctx())
-                .expect("native status channel").unwrap()).unwrap().into_json().unwrap();
-            assert_ne!(status["state"], "available");
-            for request in [json!({"offerId":"offer", "revision":"rev"}), json!({"offerId":"old", "revision":"old"})] {
-                let result = decode(&invoke("recovered-retest-start", &encode_json(&json!([request])).unwrap(), ctx())
-                    .expect("native start channel").unwrap()).unwrap().into_json().unwrap();
-                assert_eq!(result, json!({"outcome":"rejected", "status":status}));
-            }
+        for channel in ["recovered-retest-status", "recovered-retest-start"] {
+            assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
+                ServiceContext { mock_mode: false, ..context(&store) }).is_none(),
+                "{channel} must not be intercepted in the service layer");
         }
-        std::fs::write(store.root().join("recovered-retest-fixture.txt"), "available").unwrap();
-        let ctx = || ServiceContext { mock_mode: true, ..context(&store) };
-        for (request, state) in [
-            (json!({"offerId":"mock-offer", "revision":"mock-revision"}), "available"),
-            (json!({"offerId":"mock-offer", "revision":"old"}), "stale"),
-            (json!({"offerId":"!", "revision":"old"}), "stale"),
-            (json!({"offerId":"x".repeat(129), "revision":"old"}), "stale"),
-        ] {
-            let result = decode(&invoke("recovered-retest-start", &encode_json(&json!([request])).unwrap(), ctx())
-                .unwrap().unwrap()).unwrap().into_json().unwrap();
-            assert_eq!(result["outcome"], "rejected");
-            assert_eq!(result["status"]["state"], state);
-        }
-        let live = decode(&invoke("recovered-retest-status", &encode_json(&json!([])).unwrap(), context(&store))
-            .unwrap().unwrap()).unwrap().into_json().unwrap();
-        assert_eq!(live["state"], "unavailable", "production ignores mock fixtures");
     }
 
     #[test]
