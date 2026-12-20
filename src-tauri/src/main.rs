@@ -1887,7 +1887,7 @@ impl Broker {
                 // under the boot admission BEFORE either recovery writes or
                 // clears anything. A retest record that conflicts with a
                 // pending journal is preserved and nothing is touched.
-                let recovery = match native_checkpoint::reconcile_boot_retest(&boot_broker, true) {
+                let recovery = match native_checkpoint::reconcile_boot_retest(&boot_broker, boot_session.is_some()) {
                     Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
                         eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
                         set_boot_apply_failure(
@@ -9199,7 +9199,9 @@ mod tests {
         let source = production_source(MAIN);
         let start = source.find("let authority = journal_authority(&boot_session);")
             .expect("boot worker");
-        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, true)")
+        // The owner branch must pass whether it actually holds the boot
+        // admission: a refused admission can never authorize an ungated write.
+        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, boot_session.is_some())")
             .map(|offset| start + offset).expect("owner reconcile");
         let apply = source[start..].find("host_boot_apply(&boot_broker, &boot_app)")
             .map(|offset| start + offset).expect("profile apply");

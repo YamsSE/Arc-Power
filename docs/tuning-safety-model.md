@@ -1026,8 +1026,9 @@ same-window proof and not generic accepted-tuple recovery.
   `startRecoveredRetest(request)`. The typed status union is `available`
   (`offerId`, `revision`), `blocked` (`recovery_pending`,
   `authority_unproven`, `reconciliation_required`, `device_unavailable`),
-  `unavailable` (`no_proven_candidate`, `not_supported`), `consumed` or
-  `stale`. Start returns `started`, or `rejected` with a status.
+  `unavailable` (`no_proven_candidate`, `not_supported`), `consumed`,
+  `stale`, or the durable phases `in_progress`, `committed`, `restored` and
+  `recovery_blocked`. Start returns `started`, or `rejected` with a status.
   `offerId`/`revision` are opaque, bounded, host-generated correlation
   values - never authorization credentials - and a request cannot supply the
   device or the tuple.
@@ -1054,7 +1055,7 @@ same-window proof and not generic accepted-tuple recovery.
   `offerId`/`revision` are sent, and status is refreshed after start, a
   restart notice, settlement and a stale rejection. A generation guard drops
   stale async replies. `blocked`, `unavailable`, `consumed`, `stale`,
-  `committed`, `in_progress` and `recovery_blocked` map to honest text with
+  `committed`, `restored`, `in_progress` and `recovery_blocked` map to honest text with
   no action. The isolated mock fixture can exercise the union, but its starts
   are rejected; production ignores the fixture.
 - **Three separate authorities.** An explicitly requested UNVERIFIED-LKG

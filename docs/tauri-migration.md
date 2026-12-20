@@ -255,7 +255,7 @@ status union is `available` with `offerId` and `revision`, `blocked` with
 `device_unavailable` (or the named unproven gate), `unavailable` with
 `no_proven_candidate` or `not_supported`, `consumed`, or `stale`. After a
 start the durable phases report `in_progress` (`intent`/`applying`/`running`),
-`committed`, or `recovery_blocked` (`recovery_pending` or
+`committed`, `restored`, or `recovery_blocked` (`recovery_pending` or
 `restore_verified_pending_clear`). Start returns `started` or `rejected` with a
 status. Correlation values are opaque, bounded, host-generated, and never
 authorization credentials. Requests cannot supply the device or tuple.

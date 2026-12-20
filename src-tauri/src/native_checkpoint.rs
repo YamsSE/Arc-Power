@@ -401,12 +401,34 @@ impl BootRetestIo for BrokerBootRetestIo<'_> {
         if current.document != inspected.document {
             return Err("the retest record changed; reconciliation required".into());
         }
-        let cleared = store.clear_retest(&current)?;
+        let transaction = current.document.retest.as_ref()
+            .and_then(|journal| journal.transaction.as_ref())
+            .ok_or("no retest transaction")?;
+        let outcome = boot_terminal_outcome(transaction.phase, transaction.restored_read.is_some())
+            .ok_or("the retest record is not settled enough to clear")?;
+        // The terminal marker rides the SAME atomic replacement as the clear,
+        // so a boot-cleared retest still reports what actually happened.
+        let cleared = store.clear_retest_with_terminal(&current, outcome,
+            crate::wall_clock_ms() as u64)?;
         if store.inspect_retest_document().map(|observed| observed.document).ok()
             != Some(cleared.document) {
             return Err("the cleared retest record could not be verified".into());
         }
         Ok(())
+    }
+}
+
+/// The terminal marker a boot clear must keep for the phase it found. An
+/// unmarked clear would make the status read "consumed" instead of the outcome.
+fn boot_terminal_outcome(
+    phase: arc_power_tauri::backend::tuning_checkpoint::RetestPhase,
+    restored_read: bool,
+) -> Option<arc_power_tauri::backend::tuning_checkpoint::RetestTerminalOutcome> {
+    use arc_power_tauri::backend::tuning_checkpoint::{RetestPhase, RetestTerminalOutcome};
+    match phase {
+        RetestPhase::CommittedSuccess => Some(RetestTerminalOutcome::Committed),
+        RetestPhase::Restoring if restored_read => Some(RetestTerminalOutcome::Restored),
+        _ => None,
     }
 }
 
@@ -2109,6 +2131,19 @@ mod tests {
             let result = self.clear.map_err(str::to_owned);
             if result.is_ok() { self.evidence.transaction = None; }
             result
+        }
+    }
+
+    #[test]
+    fn boot_clear_keeps_the_terminal_outcome_of_the_phase_it_found() {
+        use arc_power_tauri::backend::tuning_checkpoint::{RetestPhase, RetestTerminalOutcome};
+        assert_eq!(boot_terminal_outcome(RetestPhase::CommittedSuccess, false),
+            Some(RetestTerminalOutcome::Committed));
+        assert_eq!(boot_terminal_outcome(RetestPhase::Restoring, true),
+            Some(RetestTerminalOutcome::Restored));
+        for (phase, restored) in [(RetestPhase::Intent, false), (RetestPhase::Applying, false),
+            (RetestPhase::Running, false), (RetestPhase::Restoring, false)] {
+            assert_eq!(boot_terminal_outcome(phase, restored), None, "{phase:?}");
         }
     }
 
