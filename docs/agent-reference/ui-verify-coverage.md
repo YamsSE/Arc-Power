@@ -18,6 +18,7 @@ client cannot see.
 node src-tauri/tests/webview2/verify.mjs --self-check
 node src-tauri/tests/webview2/verify.mjs --suites dashboard --timeout 45000
 node src-tauri/tests/webview2/verify.mjs --suites dashboard,tuning,monitoring,profiles
+node src-tauri/tests/webview2/verify.mjs --suites recovered-retest --timeout 45000
 ```
 
 Options: `--port`, `--suites`, `--evidence`, `--exe`, `--timeout`, `--seed`,
@@ -41,6 +42,28 @@ later failure: the suite stops at its first red step and the process exits
 non-zero.
 
 ## Kept: the 4 agreed CDP suites
+
+The opt-in `recovered-retest` suite writes only fixed fixture names in its
+isolated mock root. It reloads the WebView for all nine status/reason variants,
+checks the notice text (ordinary unsupported startup is silent), then requires
+exactly ONE "Re-test recovered settings" action for `available` and none for
+every other variant. It stubs the confirmation, double-clicks the action, and
+asserts exactly one start carrying the fixture `offerId`/`revision` that the mock
+host rejects. This proves renderer presentation, one-shot click gating and the
+bridge payload shape only - not native admission, hardware safety or the host's
+single-use offer. Production ignores the fixture file.
+
+The opt-in `auto-preflight` suite checks the rendered Undervolt summary and CTA.
+`auto-fresh-admission` instruments the bridge only after verifying the isolated
+host and selected device are mock. It simulates live renderer admission and
+injects read failures and changed settings; writes are replaced with sentinels.
+It does not prove native write gates or live-hardware behavior.
+It also tests the final post-promotion snapshot and the attempted promotion
+restore on refusal. Instrumentation is removed from the current document and
+the page reloaded; `auto-fresh-cleanup-failure` checks the same cleanup after
+an intentionally failed scenario. The isolation check runs the order
+`auto-preflight,auto-fresh-admission,auto-preflight`, so the preflight is
+proven again on the reloaded, uninstrumented document.
 
 | CDP suite | Steps | Ports from `runUiVerify` | Notes |
 | --- | --- | --- | --- |

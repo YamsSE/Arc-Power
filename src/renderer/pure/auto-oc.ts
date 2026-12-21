@@ -1,7 +1,8 @@
 import { controlDisplay } from './slider.ts';
-import type { RangeInfo } from '../types.ts';
-import { coreOffsetCurveRefusal } from './vf-scan.ts';
+import type { RangeInfo, VfCurveRange } from '../types.ts';
+import { coreOffsetCurveRefusal, evaluateVfCurveTables, vfCurveRangeValid } from './vf-scan.ts';
 import type { VfCurvePoint } from './vf-curve.ts';
+import type { ArcPowerApi } from '../arcpower.d.ts';
 
 // Auto Tuning staged planning and soak classification (pure, DOM-free).
 //
@@ -168,6 +169,10 @@ export interface AutoOcStagePlan {
   limit: number | null;
   /** Human copy explaining why the stage will not run (null when it runs). */
   skipDetail: string | null;
+  /** Requested VRAM rungs excluded because the native setter would move them. */
+  unusableRungs?: { requested: number; mapped: number; native: number; reason: string }[];
+  /** Non-blocking explanation of excluded rungs; shown even when the stage runs. */
+  note?: string | null;
   /** Stability soak window for every step of THIS stage. */
   soakSeconds: number;
 }
@@ -421,14 +426,16 @@ export interface AutoOcStagedInput {
  * rounded up, and the live value is the first baseline (never a guessed 0).
  */
 export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOptions = {}): AutoOcStagePlan {
-  const targetCap = Math.max(0, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
-  const requestedStep = Math.max(1, Math.abs(Number(options.vramStepMhz ?? AUTO_OC_VRAM_STEP_MHZ)));
+  const targetCap = Math.min(AUTO_OC_VRAM_TARGET_MHZ, Number(options.vramTargetMhz ?? AUTO_OC_VRAM_TARGET_MHZ));
+  const requestedStep = AUTO_OC_VRAM_STEP_MHZ;
   const current = Number.isFinite(input.current) ? Number(input.current) : null;
   if (options.includeVram === false) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'excluded', current, requestedStep);
   if (!input.supported || !input.range) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unsupported', current, requestedStep);
   const min = Number(input.range.min);
   const max = Number(input.range.max);
-  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) {
+  const deviceStep = Number(input.range.step);
+  if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(deviceStep)
+      || deviceStep <= 0 || max <= min || !Number.isFinite(targetCap) || targetCap <= 0) {
     return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'degenerate', current, requestedStep);
   }
   if (current === null) return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'unknown-current', null, requestedStep);
@@ -437,24 +444,42 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
     return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
       { vramTargetMhz: target });
   }
-  const deviceStep = Math.abs(Number(input.range.step ?? 0)) > 0 ? Math.abs(Number(input.range.step)) : 1;
-  const step = Math.max(requestedStep, deviceStep);
+  if (current < min - 1e-9 || current > max + 1e-9) {
+    return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'degenerate', current, requestedStep);
+  }
   const steps: number[] = [];
-  for (let candidate = current + step; candidate <= target + 1e-9; candidate += step) {
-    const snapped = round(snapToDeviceGrid(candidate, min, deviceStep), 3);
+  const unusableRungs: NonNullable<AutoOcStagePlan['unusableRungs']> = [];
+  for (const candidate of [2400, 2425, 2450, 2460, 2470, 2480, 2490, 2500]) {
+    const ceiling = Math.min(candidate, target);
+    if (ceiling < min) continue;
+    const snapped = Number((min + Math.floor((ceiling - min) / deviceStep + 1e-9) * deviceStep).toPrecision(12));
     if (snapped <= current + 1e-9) continue;
-    if (snapped > target + 1e-9) break;
+    const native = Math.min(max, Math.max(min, Math.round(snapped / deviceStep) * deviceStep));
+    if (Math.abs(native - snapped) > Math.max(1e-9, deviceStep * 1e-8)) {
+      unusableRungs.push({ requested: candidate, mapped: snapped, native, reason: 'Native snap changes the device-grid target.' });
+      continue;
+    }
     steps.push(snapped);
   }
   const unique = dedupeSorted(steps);
+  const note = unusableRungs.length
+    ? unusableRungs.length + ' requested VRAM rung(s) skipped: native snap changes the device-grid target (e.g. requested '
+      + unusableRungs[0].requested + ' MHz maps to ' + unusableRungs[0].mapped + ' MHz, but the setter would emit '
+      + unusableRungs[0].native + ' MHz).'
+    : null;
   if (unique.length === 0) {
-    return skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, step,
+    const result = skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
       { vramTargetMhz: target });
+    if (note) result.skipDetail = note;
+    result.unusableRungs = unusableRungs;
+    result.note = note;
+    return result;
   }
   return {
     stage: 'vram', label: 'VRAM clock', units: 'MHz', control: 'vramFreqOffsetGts',
     supported: true, skipReason: null, current,
-    steps: unique, stepSize: step, limit: target,
+    steps: unique, stepSize: requestedStep, limit: target,
+    unusableRungs, note,
     skipDetail: null,
     soakSeconds: autoOcStageSoakSeconds('vram'),
   };
@@ -539,8 +564,7 @@ export function autoOcStageUnits(
     // The contract key says GTS, but Battlemage reports whole MHz. Read the
     // capability units at runtime; only a GTS-shaped range converts x1000.
     const units = String(range.units ?? '');
-    const gts = /gts|gt\/s|gtps/i.test(units)
-      || (!/mhz/i.test(units) && Math.abs(Number(range.max)) <= 100);
+    const gts = /^(gts|gt\/s|gtps)$/i.test(units);
     return gts
       ? { toDisplay: (value) => value * 1000, toRaw: (value) => value / 1000 }
       : IDENTITY_UNITS;
@@ -573,6 +597,8 @@ export function autoOcStageRange(
 ): { min: number; max: number; step: number } | null {
   const range = caps?.ranges?.[autoOcControlKey(stage)];
   if (!range || !Number.isFinite(range.min) || !Number.isFinite(range.max)) return null;
+  if (stage === 'vram' && (!/^(mhz|gts|gt\/s|gtps)$/i.test(String(range.units ?? ''))
+    || !Number.isFinite(range.step) || Number(range.step) <= 0 || range.max <= range.min)) return null;
   const units = autoOcStageUnits(stage, caps, deviceName);
   const step = stage === 'core'
     ? Math.abs(Number.isFinite(range.step) && range.step > 0 ? range.step : 1)
@@ -654,22 +680,243 @@ export interface AutoOcFacts {
 
 export interface AutoOcRefusal { code: string; message: string }
 
-/** Mirrors the native preflight; returns the first refusal or null. */
-export function autoOcPreflight(facts: AutoOcFacts): AutoOcRefusal | null {
+/** Read the complete post-consent inputs without using cached fallbacks. */
+export async function readAutoOcFreshInputs(api: Pick<ArcPowerApi,
+  'getCurrentSettings' | 'getCapabilities' | 'autoOcGate' | 'profilesList'
+  | 'arcSleepStateGet' | 'stabilityRunStatus' | 'health' | 'autoOcJournalGet'>, deviceId: number) {
+  const [state, caps, gate, profiles, arcSleep, stability, health, journal] = await Promise.all([
+    api.getCurrentSettings(deviceId), api.getCapabilities(deviceId), api.autoOcGate(), api.profilesList(),
+    api.arcSleepStateGet(), api.stabilityRunStatus(), api.health(), api.autoOcJournalGet(),
+  ]);
+  // A null Stability status means no active run, and a null journal means no
+  // pending record. Other missing payloads are not evidence of a safe state.
+  if (!state || !caps || !gate || !profiles || !arcSleep || !health
+    || stability === undefined || journal === undefined) {
+    throw new Error('Required Auto Tuning preflight data is unavailable.');
+  }
+  if (!['disabled', 'ready', 'idle', 'adaptive', 'rtss-unavailable', 'limiter-unavailable',
+    'igcl-static-only', 'elevation-required', 'external-change', 'recovery-pending'].includes(arcSleep.status)
+    || ![null, 'idle', 'adaptive'].includes(arcSleep.policy)
+    || (stability !== null && !['running', 'completed', 'aborted'].includes(stability.state))) {
+    throw new Error('Required Auto Tuning preflight status is unavailable.');
+  }
+  return { state, caps, gate, profiles, arcSleep, stability, health, journal };
+}
+
+/** Mirrors the native preflight; preview exempts the fan check only. */
+export function autoOcPreflight(facts: AutoOcFacts, preview = false): AutoOcRefusal | null {
   if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning needs an Intel Arc B-series GPU.' };
   if (facts.autoTuningModel === null) {
     return { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
   }
   if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not available on integrated, mobile or hybrid graphics.' };
-  if (!facts.offsetSupported || !facts.offsetRange || !Number.isFinite(facts.offsetRange.max) || facts.offsetRange.max <= 0) {
+  if (!autoOcCoreOffsetUsable(facts.offsetSupported, facts.offsetRange)) {
     return { code: 'no-frequency-offset', message: 'This GPU has no writable frequency offset.' };
   }
   if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
-  if (facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
+  if (!preview && facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
   if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
   if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
   if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test run to finish.' };
   return null;
+}
+
+/** One shared Undervolt/Overclock preflight row. */
+export type AutoOcPreflightState = 'ready' | 'not-ready' | 'unknown' | 'skipped';
+
+export type AutoOcSharedPreflightRowId =
+  | 'b-series' | 'discrete' | 'vf-curve' | 'curve-range' | 'stock-curve'
+  | 'live-curve' | 'curve-reference' | 'zero-core-offsets' | 'fan-auto'
+  | 'no-active-profile' | 'arc-sleep-idle' | 'stability-idle'
+  | 'elevated-host' | 'live-gate';
+
+export interface AutoOcPreflightRowBase {
+  label: string;
+  state: AutoOcPreflightState;
+  /** Optional stage / preview exemption: a non-ready state does not block. */
+  optional?: boolean;
+}
+
+export interface AutoOcPreflightRow extends AutoOcPreflightRowBase {
+  id: AutoOcSharedPreflightRowId;
+}
+
+/**
+ * Whether one row blocks admission. Unknown blocks (an unreadable required
+ * value is never green), except on an optional stage; skipped never blocks.
+ */
+export function autoOcRowBlocks(row: AutoOcPreflightRowBase): boolean {
+  return row.state === 'not-ready' || (row.state === 'unknown' && !row.optional);
+}
+
+export interface AutoOcSharedPreflightInput {
+  battlemage: boolean;
+  /** Resolved B570/B580 model; null is a blocking refusal. */
+  autoTuningModel?: 'B570' | 'B580' | null;
+  integrated: boolean;
+  mobile: boolean;
+  /** The capabilities read succeeded; false makes controls UNKNOWN, never unsupported. */
+  capsReadable: boolean;
+  vfSupported: boolean;
+  vfRange: VfCurveRange | null | undefined;
+  stockCurve: VfCurvePoint[] | null | undefined;
+  liveCurve: VfCurvePoint[] | null | undefined;
+  freqOffsetMhz: number | null | undefined;
+  voltOffsetV: number | null | undefined;
+  fanControl: boolean;
+  fanMode: string | null;
+  activeProfile: boolean;
+  arcSleepActive: boolean;
+  stabilityRunning: boolean;
+  /** Native gate payload; null when the read is unavailable. */
+  gate: { enabled: boolean; elevated: boolean; reason?: string | null } | null;
+  /** Mock/preview host: Fan Auto, Elevated host and Live gate are exempt. */
+  preview: boolean;
+  /** A VF cleanup latch belongs to this GPU. */
+  cleanupPending?: boolean;
+}
+
+export interface AutoOcSharedPreflight {
+  rows: AutoOcPreflightRow[];
+  /** First refusal in the Undervolt preflight's order and messages. */
+  refusal: AutoOcRefusal | null;
+}
+
+/**
+ * ONE evaluation of the fourteen preflight predicates shared by the
+ * Undervolt and Overclock tabs. Both modes render these rows and both
+ * admission decisions consume this refusal, so the checklist and the CTA can
+ * never disagree. Unknown (an unreadable required value) blocks and is never
+ * green; skipped is reserved for an unsupported optional stage and the
+ * documented preview-only exemptions.
+ */
+export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput, allowRetestReferenceMismatch = false): AutoOcSharedPreflight {
+  const tables = evaluateVfCurveTables(input.vfRange, input.stockCurve, input.liveCurve);
+  const rangePresent = input.vfRange !== null && input.vfRange !== undefined;
+  const coreZero = coreOffsetsZero(input.freqOffsetMhz, input.voltOffsetV);
+  const curveState = (valid: boolean, table: VfCurvePoint[] | null | undefined): AutoOcPreflightState =>
+    !input.capsReadable ? 'unknown'
+      : !rangePresent ? 'unknown'
+        : !tables.rangeOk ? 'not-ready'
+          : table === null || table === undefined ? 'unknown'
+            : valid ? 'ready' : 'not-ready';
+  const referenceState: AutoOcPreflightState = !input.capsReadable || !rangePresent ? 'unknown'
+    : !tables.rangeOk ? 'not-ready'
+      : input.stockCurve === null || input.stockCurve === undefined
+        || input.liveCurve === null || input.liveCurve === undefined ? 'unknown'
+        : !tables.stockOk || !tables.liveOk ? 'not-ready'
+          : tables.referenceOk ? 'ready' : 'not-ready';
+  const gateState = (ok: boolean): AutoOcPreflightState =>
+    input.gate === null
+      ? (input.preview ? 'skipped' : 'unknown')
+      : ok ? 'ready' : input.preview ? 'skipped' : 'not-ready';
+  const fanState: AutoOcPreflightState = !input.fanControl || input.fanMode === 'auto'
+    ? 'ready'
+    : input.preview ? 'skipped'
+      : input.fanMode === null ? 'unknown' : 'not-ready';
+  const rows: AutoOcPreflightRow[] = [
+    { id: 'b-series', label: 'B-series GPU', state: input.battlemage ? 'ready' : 'not-ready' },
+    { id: 'discrete', label: 'Discrete GPU', state: !input.integrated && !input.mobile ? 'ready' : 'not-ready' },
+    { id: 'vf-curve', label: 'VF curve', state: !input.capsReadable ? 'unknown' : input.vfSupported ? 'ready' : 'not-ready' },
+    {
+      id: 'curve-range', label: 'Curve range',
+      state: !input.capsReadable ? 'unknown' : !rangePresent ? 'unknown' : tables.rangeOk ? 'ready' : 'not-ready',
+    },
+    { id: 'stock-curve', label: 'STOCK curve', state: curveState(tables.stockOk, input.stockCurve) },
+    { id: 'live-curve', label: 'Live curve', state: curveState(tables.liveOk, input.liveCurve) },
+    { id: 'curve-reference', label: 'Curve reference', state: referenceState },
+    {
+      id: 'zero-core-offsets', label: 'Zero core offsets',
+      state: coreZero === null ? 'unknown' : coreZero ? 'ready' : 'not-ready',
+    },
+    { id: 'fan-auto', label: 'Fan Auto', state: fanState, optional: input.preview },
+    { id: 'no-active-profile', label: 'No active profile', state: input.activeProfile ? 'not-ready' : 'ready' },
+    { id: 'arc-sleep-idle', label: 'Arc Sleep idle', state: input.arcSleepActive ? 'not-ready' : 'ready' },
+    { id: 'stability-idle', label: 'Stability test idle', state: input.stabilityRunning ? 'not-ready' : 'ready' },
+    { id: 'elevated-host', label: 'Elevated host', state: gateState(input.gate?.elevated === true), optional: input.preview },
+    { id: 'live-gate', label: 'Live gate', state: gateState(input.gate?.enabled === true), optional: input.preview },
+  ];
+
+  let refusal: AutoOcRefusal | null = null;
+  if (!input.battlemage) refusal = { code: 'not-b-series', message: 'VF Auto Tuning needs an Intel Arc B-series GPU.' };
+  else if (input.autoTuningModel === null) refusal = { code: 'unsupported-model', message: 'Auto Tuning needs an Intel Arc B570 or B580.' };
+  else if (input.integrated || input.mobile) refusal = { code: 'integrated-mobile', message: 'Not for integrated, mobile or hybrid graphics.' };
+  else if (!input.vfSupported) refusal = { code: 'no-vf-curve', message: 'This GPU has no writable VF curve.' };
+  else if (!tables.rangeOk) refusal = { code: 'no-vf-range', message: 'The VF curve range is unavailable.' };
+  else if (input.cleanupPending === true) refusal = { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
+  else if (!tables.stockOk) refusal = { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
+  else if (!tables.liveOk) refusal = { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
+  else if (!tables.referenceOk && !allowRetestReferenceMismatch) refusal = { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
+  else if (coreZero === null) refusal = { code: 'core-offsets-unknown', message: 'The core offsets could not be read. Refresh the GPU and try again.' };
+  else if (coreZero !== true) refusal = { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
+  else if (input.fanControl && input.fanMode !== 'auto' && !input.preview) refusal = { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
+  else if (input.activeProfile) refusal = { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  else if (input.arcSleepActive) refusal = { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
+  else if (input.stabilityRunning) refusal = { code: 'stability-active', message: 'Wait for the stability test to finish.' };
+  else if (!input.preview && input.gate?.elevated !== true) refusal = { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
+  else if (!input.preview && input.gate?.enabled !== true) refusal = { code: 'gate', message: input.gate?.reason || 'Auto Tuning is not enabled for this host.' };
+  return { rows, refusal };
+}
+
+export interface AutoOcStageRowInput {
+  capsReadable: boolean;
+  offsetSupported: boolean;
+  offsetRange: AutoOcRange | null | undefined;
+  powerLimitSupported: boolean;
+  voltageSupported: boolean;
+  liveOffsetMhz: number | null | undefined;
+  /** An interrupted restore blocks starts until verified. */
+  interruptedBlocked: boolean;
+}
+
+/**
+ * The Overclock-only rows after the fourteen shared ones, in checklist order:
+ * Core offset, the optional Power limit and Voltage stages, Stock core, and the
+ * conditional pre-sweep restore row. The Core offset row uses the SAME
+ * finite-positive-max predicate as admission.
+ */
+export function evaluateAutoOcStageRows(input: AutoOcStageRowInput): AutoOcPreflightRowBase[] {
+  const coreOffset = autoOcCoreOffsetCapability({
+    capsReadable: input.capsReadable,
+    supported: input.offsetSupported,
+    range: input.offsetRange,
+  });
+  const liveKnown = typeof input.liveOffsetMhz === 'number' && Number.isFinite(input.liveOffsetMhz);
+  const rows: AutoOcPreflightRowBase[] = [
+    { label: 'Core offset', state: coreOffset === null ? 'unknown' : coreOffset ? 'ready' : 'not-ready' },
+    {
+      label: 'Power limit',
+      state: !input.capsReadable ? 'unknown' : input.powerLimitSupported ? 'ready' : 'skipped',
+      optional: true,
+    },
+    {
+      label: 'Voltage',
+      state: !input.capsReadable ? 'unknown' : input.voltageSupported ? 'ready' : 'skipped',
+      optional: true,
+    },
+    { label: 'Stock core', state: !liveKnown ? 'unknown' : input.liveOffsetMhz === 0 ? 'ready' : 'not-ready' },
+  ];
+  if (input.interruptedBlocked) rows.push({ label: 'Pre-sweep restore verified', state: 'not-ready' });
+  return rows;
+}
+
+/**
+ * The composed admission refusal: the existing core/recovery decision first,
+ * then the shared preflight predicates. A VF retest deliberately runs while
+ * its verified custom curve is live, so only the two curve-divergence
+ * refusals are exempt for it - invalid or missing curve data and every other
+ * refusal still block, and a fresh (non-retest) divergent curve blocks.
+ */
+export function composeAutoOcAdmissionRefusal(
+  core: AutoOcRefusal | null,
+  shared: AutoOcRefusal | null,
+  retestVfCurve: boolean,
+): AutoOcRefusal | null {
+  // The caller must reevaluate all shared predicates with the reference-only
+  // exception before composing. Never discard a first shared refusal here:
+  // another failing predicate may follow a reference mismatch.
+  if (retestVfCurve && core?.code === 'vf-curve-custom') return shared;
+  return core ?? shared;
 }
 
 export interface CoreRunStartInput {
@@ -863,65 +1110,39 @@ export interface EscalationRung {
   rung: 'top' | 'vram-1' | 'vram-2' | 'primary-1' | 'primary-2';
 }
 
-/**
- * The bounded escalation ladder for consecutive failures (TDR or soft
- * artifact/health) in one recovery chain:
- *   1st failure -> VRAM one step back (last verified value), 60 s retest;
- *   2nd consecutive -> VRAM one additional step back (or stock floor);
- *   3rd consecutive -> primary axis one step back, VRAM kept reduced.
- * A caller walks the rungs in order, one 60 s window per distinct tuple;
- * a passing 60 s window resets the caller's consecutive-failure count,
- * and exhausting the ladder falls back to the existing restore path.
- * When VRAM is excluded, unavailable, or already at its floor, the
- * ladder steps the primary axis instead (two bounded primary rungs).
- * Floors are never crossed and consecutive duplicates are removed.
- */
+/** Soft validation recovery may only revisit VRAM rungs proved during this run.
+ * Fatal events are never inputs to this ladder. The primary tuple stays fixed. */
 export function planEscalationLadder(input: {
-  primary: number; primaryFloor: number; primaryStep: number;
-  vram: number | null; vramFloor: number | null; vramStep: number;
-  vramAvailable: boolean;
+  primary: number; vram: number | null; verifiedVram: readonly number[];
 }): EscalationRung[] {
-  const out: EscalationRung[] = [];
-  const push = (primary: number, vram: number | null, rung: EscalationRung['rung']): void => {
-    const last = out[out.length - 1];
-    if (last && last.primary === primary && last.vram === vram) return;
-    out.push({ primary, vram, rung });
-  };
-  let primary = input.primary;
-  let vram = input.vram;
-  push(primary, vram, 'top');
-  const vramUsable = input.vramAvailable && vram !== null && input.vramFloor !== null && vram > input.vramFloor + 1e-9;
-  const stepPrimary = (): boolean => {
-    if (!(primary > input.primaryFloor + 1e-9)) return false;
-    primary = Math.max(input.primaryFloor, primary - Math.max(1, input.primaryStep));
-    return true;
-  };
-  if (vramUsable) {
-    const floor = input.vramFloor as number;
-    vram = Math.max(floor, (vram as number) - Math.max(1, input.vramStep));
-    push(primary, vram, 'vram-1');
-    if (vram > floor + 1e-9) {
-      vram = Math.max(floor, vram - Math.max(1, input.vramStep));
-      push(primary, vram, 'vram-2');
-    }
-    if (stepPrimary()) push(primary, vram, 'primary-1');
-  } else {
-    if (stepPrimary()) push(primary, vram, 'primary-1');
-    if (stepPrimary()) push(primary, vram, 'primary-2');
+  const out: EscalationRung[] = [{ primary: input.primary, vram: input.vram, rung: 'top' }];
+  if (input.vram === null || !Number.isFinite(input.vram)) return out;
+  const seen = new Set<number>([input.vram]);
+  for (let index = input.verifiedVram.length - 1; index >= 0 && out.length < 3; index -= 1) {
+    const candidate = input.verifiedVram[index];
+    const previous = out[out.length - 1].vram;
+    if (!Number.isFinite(candidate) || previous === null || candidate >= previous || seen.has(candidate)) continue;
+    seen.add(candidate);
+    out.push({ primary: input.primary, vram: candidate, rung: out.length === 1 ? 'vram-1' : 'vram-2' });
   }
   return out;
 }
 
 export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureAction {
   const outcome = String(evidence.outcome ?? '');
-  if (outcome === 'cancelled') return 'cancelled';
-  if (evidence.sessionStarted === false) return 'fatal';
   const reason = evidence.abortReason ?? null;
   const causes = evidence.causes ?? [];
+  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
   const tdr = outcome === 'tdr' || reason === 'tdr' || reason === 'device-removed'
     || (typeof evidence.tdrDelta === 'number' && evidence.tdrDelta > 0)
     || causes.some((cause) => cause.kind === 'tdr');
-  if (tdr) return 'tdr-recovery';
+  const whea = outcome === 'whea' || reason === 'whea' || positive(evidence.wheaDelta)
+    || causes.some((cause) => cause.kind === 'whea');
+  const thermal = outcome === 'thermal' || outcome === 'thermal-abort' || reason === 'gpu-temperature'
+    || (typeof evidence.tempC === 'number' && typeof evidence.abortTemperatureC === 'number'
+      && evidence.tempC > evidence.abortTemperatureC);
+  if (tdr || whea || thermal || evidence.sessionStarted === false) return 'fatal';
+  if (outcome === 'cancelled') return 'cancelled';
   // Host taxonomy: a benign window never blames the setting; an inconclusive
   // one stops the ladder (never a step-down); a fatal one aborts.
   const hostClass = hostClassOf(evidence.hostClass);
@@ -930,7 +1151,6 @@ export function classifyVramFailure(evidence: VramFailureEvidence): VramFailureA
   if (hostClass === 'fatal') return 'fatal';
   if (outcome === 'passed') return 'pass';
   if (reason !== null && VRAM_STEP_BACK_ABORT_REASONS.includes(reason)) return 'step-back';
-  const positive = (value: number | null | undefined): boolean => typeof value === 'number' && value > 0;
   if (positive(evidence.artifactDelta) || positive(evidence.wheaDelta)
     || positive(evidence.thresholdDelta) || positive(evidence.driverFaultDelta)) return 'step-back';
   const softCauses = new Set(['artifact', 'whea', 'threshold', 'driver-fault', 'allocation-incomplete', 'load-collapse', 'unmeasured-throughput', 'clock-loss', 'early-session-end', 'reach-shortfall']);
@@ -1160,6 +1380,8 @@ export function hostVerdictNote(status: AutoOcSoakStatus | null | undefined): st
 }
 
 export interface AutoOcSoakStatus {
+  /** Host-issued lease of the run this status describes. */
+  runnerLease?: { runId?: string; generation?: number } | null;
   wheaRecords?: number | readonly unknown[];
   wheaWarning?: import('../types.ts').WheaWarning | null;
   /** Terminal marker: any value other than 'running' ends the soak. */
@@ -1623,6 +1845,29 @@ export interface AutoOcOffsetStatusInput {
 export function autoOcUsableRange(range: AutoOcRange | null | undefined): boolean {
   return !!range && Number.isFinite(Number(range.min)) && Number.isFinite(Number(range.max))
     && Number(range.max) > 0;
+}
+
+/**
+ * Tri-state capability of the core frequency offset control: the control is
+ * supported AND a range exists with a finite positive maximum.
+ *
+ * A true/false answer is only claimed from a successful capabilities read;
+ * an unreadable payload is null (unknown), never "unsupported". The
+ * Overclock preflight row and its admission predicate both call this.
+ */
+export function autoOcCoreOffsetUsable(supported: boolean, range: AutoOcRange | null | undefined): boolean {
+  return supported && !!range
+    && Number.isFinite(Number(range.max)) && Number(range.max) > 0;
+}
+
+/** The tri-state wrapper: an unreadable capabilities payload is unknown. */
+export function autoOcCoreOffsetCapability(input: {
+  capsReadable: boolean;
+  supported: boolean;
+  range: AutoOcRange | null | undefined;
+}): boolean | null {
+  if (!input.capsReadable) return null;
+  return autoOcCoreOffsetUsable(input.supported, input.range);
 }
 
 /**

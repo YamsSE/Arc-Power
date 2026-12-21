@@ -265,3 +265,101 @@ export function vfUndervoltCoverageEvidence(window: VfCoverageWindow | null | un
   };
   return { covered: false, note: 'Sweep coverage: unverified (' + (reasons[coverage?.reason ?? ''] ?? 'coverage unavailable') + ').' };
 }
+
+// ---------------------------------------------------------------------------
+// VRAM-rung probe coverage (the honest floor)
+// ---------------------------------------------------------------------------
+
+/**
+ * The render-integrity probe writes one 64-row band per submission onto a
+ * rotating verification target. A target holds
+ * (TEXTURE_HEIGHT - bandHeight) / bandHeight = 47 band positions, and the
+ * allocation reserves four verification targets, so a full (target, band)
+ * cycle is 47 x 4 = 188 submissions. A check reads the newest four lagged
+ * bands, so consecutive checks OVERLAP in three of them: after N checks only
+ * 4 + (N-1) distinct pairs were read. Covering all 188 therefore needs
+ * 188 - 4 + 1 = 185 checks, never 188/4 = 47 (which reads ~50 pairs).
+ *
+ * These are FALLBACKS for a host that does not publish its probe plan; the
+ * native status publishes the real cycle for the allocation that ran.
+ */
+export const VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK = 188;
+export const VRAM_PROBE_BANDS_PER_CHECK_FALLBACK = 4;
+
+export interface VramProbeCoverageInput {
+  /** Completed readbacks in the window (the artifactChecks delta). */
+  checks: number;
+  /** Submissions in the window (workloadSubmits delta), or null when the host
+   *  does not publish the counter. */
+  submits?: number | null;
+  /** Real wall time of the window in ms. */
+  elapsedMs: number;
+  /** Probe bands read per check (native `workloadProbeBandsPerCheck`). */
+  bandsPerCheck?: number | null;
+  /** Submissions in one full (target, band) cycle (native plan). */
+  cycleSubmissions?: number | null;
+}
+
+export interface VramProbeCoverage {
+  /** The window completed at least one full (target, band) cycle. */
+  ok: boolean;
+  checks: number;
+  /** Completed checks per second: provenance, never a hard floor. */
+  checkRate: number;
+  submits: number | null;
+  /** Checks needed to read every (target, band) pair once. */
+  requiredChecks: number;
+  requiredSubmits: number;
+  /** Null when the host did not publish a submission counter. */
+  submissionsKnown: boolean;
+  /** One sentence naming what is missing, or null when covered. */
+  reason: string | null;
+}
+
+/**
+ * Whether one VRAM-rung window proved anything about the memory path.
+ *
+ * The criterion is ONE FULL (target, band) CYCLE, not a checks/second floor.
+ * A live memory-bound run measured ~67 checks in 24 s (2.8 checks/s): a 4/s
+ * floor would be an arbitrary number that can never pass, so the rate is
+ * recorded as provenance only. The check requirement is OVERLAP-AWARE
+ * (185 at four bands per check): 47 checks read only ~50 distinct pairs, so
+ * such a window is low coverage and must not be reported as a pass.
+ *
+ * A submission counter is required when the host publishes one: reading the
+ * bands before the workload has WRITTEN all 188 band positions would compare
+ * stale bytes. A host that does not publish submissions is judged on checks
+ * alone (and says so), never silently treated as fully covered.
+ *
+ * The check requirement assumes the steady rotation (every check reads a
+ * full set of lagged records); the submission requirement proves the full
+ * rotation was written, which is what makes the pair count reachable.
+ */
+export function vramProbeCoverage(input: VramProbeCoverageInput): VramProbeCoverage {
+  const checks = Number.isFinite(input.checks) ? Math.max(0, Math.floor(input.checks)) : 0;
+  const seconds = Number.isFinite(input.elapsedMs) && input.elapsedMs > 0 ? input.elapsedMs / 1000 : 0;
+  const bands = Number.isFinite(input.bandsPerCheck) && Number(input.bandsPerCheck) >= 1
+    ? Math.min(16, Math.floor(Number(input.bandsPerCheck))) : VRAM_PROBE_BANDS_PER_CHECK_FALLBACK;
+  const cycle = Number.isFinite(input.cycleSubmissions) && Number(input.cycleSubmissions) >= 1
+    ? Math.floor(Number(input.cycleSubmissions)) : VRAM_PROBE_CYCLE_SUBMISSIONS_FALLBACK;
+  // Overlap-aware: check N+1 shares bands-1 records with check N, so the
+  // distinct pairs read after N checks is bands + (N-1). 47 checks at four
+  // bands read ~50 pairs, not 188.
+  const requiredChecks = cycle === 0 ? 0 : Math.max(1, cycle - bands + 1);
+  const submits = typeof input.submits === 'number' && Number.isFinite(input.submits)
+    ? Math.max(0, Math.floor(input.submits)) : null;
+  const submissionsKnown = submits !== null;
+  const shortChecks = Math.max(0, requiredChecks - checks);
+  const shortSubmits = submits === null ? 0 : Math.max(0, cycle - submits);
+  const ok = shortChecks === 0 && shortSubmits === 0;
+  const reason = ok ? null
+    : 'low coverage: ' + checks + ' of ' + requiredChecks + ' checks'
+      + (submissionsKnown ? ' and ' + submits + ' of ' + cycle + ' submissions' : ' (submissions unavailable)')
+      + ' for one full (target, band) probe cycle'
+      + (shortChecks > 0 && shortSubmits > 0 ? '; both are short' : shortChecks > 0 ? '; checks are short' : '; submissions are short') + '.';
+  return {
+    ok, checks,
+    checkRate: seconds > 0 ? checks / seconds : 0,
+    submits, requiredChecks, requiredSubmits: cycle, submissionsKnown, reason,
+  };
+}

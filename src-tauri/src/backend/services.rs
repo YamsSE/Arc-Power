@@ -10,6 +10,36 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+// Test fixtures are confined to the isolated mock store and cannot enable an
+// action. Production never reads this file or offers a recovered candidate.
+fn recovered_retest_status(context: &ServiceContext<'_>) -> Value {
+    if context.mock_mode {
+        let fixture = std::fs::read(context.store.root().join("recovered-retest-fixture.txt"))
+            .ok().filter(|bytes| bytes.len() <= 64)
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        match fixture.as_deref().map(str::trim) {
+            Some("available") => return json!({"state":"available","offerId":"mock-offer","revision":"mock-revision"}),
+            Some(reason @ ("recovery_pending" | "authority_unproven" | "reconciliation_required" | "device_unavailable")) => return json!({"state":"blocked","reason":reason}),
+            Some(reason @ ("no_proven_candidate" | "not_supported")) => return json!({"state":"unavailable","reason":reason}),
+            Some(state @ ("consumed" | "stale")) => return json!({"state":state}),
+            _ => {}
+        }
+    }
+    let checkpoint = context.store.tuning_checkpoint().read();
+    let gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
+        .map(super::tuning_checkpoint::RetestOfferGates::from_checkpoint)
+        .unwrap_or_default();
+    super::tuning_checkpoint::retest_offer_status(checkpoint, gates)
+}
+
+fn valid_recovered_retest_request(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false; };
+    object.len() == 2 && ["offerId", "revision"].iter().all(|key| {
+        object.get(*key).and_then(Value::as_str).is_some_and(|s|
+            !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    })
+}
+
 /// Electron keeps a session map of accepted extended temperature setpoints
 /// because the legacy V1 getter reports its 90 C sentinel after an extended
 /// write. Mirror that map so a page refresh does not undo the visible setpoint.
@@ -109,6 +139,21 @@ pub struct ServiceContext<'a> {
     pub build_kind: BuildKind,
     pub mock_mode: bool,
     pub store: &'a NativeStore,
+}
+
+/// Keep the original identity-bound IGCL handle, but revalidate the selected
+/// physical target before a retry starts a new capture.
+struct RetryBoundVfBackend<'a> {
+    inner: &'a mut dyn super::vf_apply::VfBackend,
+    validate: &'a mut dyn FnMut() -> bool,
+}
+
+impl super::vf_apply::VfBackend for RetryBoundVfBackend<'_> {
+    fn read_stock(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_stock() }
+    fn read_live(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_live() }
+    fn read_offsets(&mut self) -> Result<(f64, f64), u32> { self.inner.read_offsets() }
+    fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 { self.inner.write_curve(points) }
+    fn retry_binding_valid(&mut self) -> bool { (self.validate)() }
 }
 
 /// Add the read-only TDR verdict to the registry catalog reply. Kept pure so
@@ -1613,6 +1658,8 @@ fn invoke_inner<'a>(
                 let mut vf = if profile_vf_bracket {
                     match igcl.vf_backend(raw_index, units) {
                         Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
                             let mut apply_offsets = |frequency: f64, voltage: f64| {
                                 match igcl.scalar_backend(raw_index) {
                                     Some(mut scalar) => super::gpu_apply::apply_scalars(
@@ -1630,7 +1677,11 @@ fn invoke_inner<'a>(
                     }
                 } else {
                     match igcl.vf_backend(raw_index, units) {
-                        Some(mut backend) => super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options),
+                        Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
+                            super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options)
+                        },
                         None => backend_unavailable(),
                     }
                 };
@@ -1641,6 +1692,7 @@ fn invoke_inner<'a>(
                         "message": "The applied VF curve did not match the verified STOCK curve.",
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
+                        "applyTrace": vf["perControl"]["vfCurve"]["applyTrace"],
                     }}});
                 }
                 // Authoritative per-device latch state on the existing
@@ -1656,6 +1708,10 @@ fn invoke_inner<'a>(
                             &expected_identity.device_key,
                         ))
                     });
+                }
+                super::vf_apply::append_apply_diagnostic(context.store.root(), &settings, &vf, options.search_admission);
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry.remove("applyTrace");
                 }
                 merge_per_control(&mut applied, &vf);
             }
@@ -1840,9 +1896,7 @@ fn invoke_inner<'a>(
             encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
         })()),
         // Auto Tuning is native in every host, including the mock harness: the
-        // product has no Electron surface. The entry point is always visible;
-        // the live gate is elevation on a real host (no build-kind or
-        // environment-variable request). Mock mode only reports a preview.
+        // live gate is elevation on a real host. Mock mode only reports a preview.
         "auto-oc-gate" => Some((|| {
             no_payload(channel, args)?;
             let mock = context.mock_mode;
@@ -4271,6 +4325,25 @@ pub fn native_profile_apply_candidate(args: &Value) -> Result<Option<NativeApply
     native_apply_payload_of_shape(args, NativeApplyShape::Profile)
 }
 
+/// The additive options a proven Direct or leased-temperature apply may
+/// carry beside `expectedTarget`. `stressTest` must be a real boolean.
+/// `runnerLease` is admitted by presence, not validated here: its contents
+/// are checked against the live lease book by `MediationTicket::begin`, and
+/// a malformed lease must reach that refusal instead of falling back to the
+/// compatibility broker as if no fence had been presented. Any other key is a
+/// future apply policy that may need broker-specific preparation, so it
+/// keeps its broker route.
+fn admits_apply_options(options: &[(String, WireValue)]) -> bool {
+    let stress_test = options.iter().find(|(key, _)| key == "stressTest");
+    if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
+        return false;
+    }
+    let allowed = 1 + usize::from(stress_test.is_some())
+        + usize::from(options.iter().any(|(key, _)| key == "runnerLease"));
+    options.len() == allowed
+        && options.iter().all(|(key, _)| matches!(key.as_str(), "expectedTarget" | "stressTest" | "runnerLease"))
+}
+
 fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Result<Option<NativeApplyPayload>, String> {
     let decoded = decode(args).map_err(|_| "apply-settings requires a stable GPU key and physical proof".to_owned())?;
     let WireValue::Array(items) = decoded else {
@@ -4322,36 +4395,15 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
 
     match shape {
         NativeApplyShape::Direct => {
-            // The ONE additive option is the supervised-apply opt-in the
-            // renderer sends with the same expectedTarget. It must be a real
-            // boolean; any other extra key keeps its broker route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            // Any future apply policy may include broker-specific preparation
-            // or partial-apply behavior. Keep it brokered after proof.
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // Direct and leased-temperature applies share one additive-option
+            // policy; the profile shape below stays strict.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::LeasedTemperature => {
             // Tuning sends the supervised-apply opt-in with the same
             // expectedTarget proof as Direct; mirror that admission here so
-            // a lone tempLimitC apply is not rejected for carrying it. It
-            // must be a real boolean; any other extra key keeps its broker
-            // route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // a lone tempLimitC apply is not rejected for carrying it.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::Profile => {
             // A profile apply is exactly {profileApply: true, expectedTarget};
@@ -4926,6 +4978,22 @@ pub fn recovery_state_for_target(target: &Value) -> Result<Value, String> {
         .ok_or_else(|| "recovery state: Intel graphics runtime was not found".to_owned())?;
     super::gpu_capabilities::current_settings_for_identity(&path, &identity)
         .map_err(|error| format!("recovery state: {error}"))
+}
+
+/// Identity-bound capability read for checkpoint recovery. Unlike the public
+/// capability route this never falls back to the reversible fan write probe.
+pub fn recovery_capabilities_for_target(target: &Value, store: &NativeStore) -> Result<Value, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("recovery capabilities: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "recovery capabilities: Intel graphics runtime was not found".to_owned())?;
+    let (mode, waiver) = native_mode_waiver_for_key(store, &identity.device_key)
+        .ok_or_else(|| "recovery capabilities: GPU mode settings are unavailable".to_owned())?;
+    let mut caps = super::gpu_capabilities::capabilities_for_identity_without_fan_probe(
+        &path, &identity, &mode, waiver)?;
+    let cache = super::profile_apply_preflight::ProfileTempCeilings::snapshot_for_device(&identity.device_key)?;
+    merge_temperature_refusal_cache(&mut caps, &cache, &identity.device_key);
+    Ok(caps)
 }
 
 /// RAW, identity-bound stock witness plus the state it must judge, for
@@ -5896,6 +5964,16 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let failed = gated_waiver_accept(false, || { calls += 1; Err("boom".to_owned()) }).unwrap_err();
         assert_eq!(failed, "boom");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn recovered_retest_channels_are_intercepted_only_by_the_native_host() {
+        let (_root, store) = fixture();
+        for channel in ["recovered-retest-status", "recovered-retest-start"] {
+            assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
+                ServiceContext { mock_mode: false, ..context(&store) }).is_none(),
+                "{channel} must not be intercepted in the service layer");
+        }
     }
 
     #[test]
@@ -7269,6 +7347,45 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let bad_target = encode_json(&json!([0, {"tempLimitC": 90},
             {"expectedTarget": {"deviceKey": "gpu-a", "physicalTarget": {}}, "stressTest": true}])).unwrap();
         assert!(native_temperature_apply_candidate(&bad_target).is_err());
+    }
+
+    #[test]
+    fn native_apply_payload_admits_the_runner_lease_option() {
+        let key = "pci:0x00008086:0x0000e20b@3:0.0";
+        let expected = apply_target(key, 3);
+        let lease = json!({"runId": "run-7", "generation": 3});
+        // The renderer shape Auto Tuning sends: [deviceId, patch,
+        // {expectedTarget, runnerLease}].
+        let renderer = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert_eq!(native_apply_payload(&renderer).unwrap().unwrap().device_id, 0,
+            "the runner lease is admitted beside the target proof");
+        // The lease composes with the supervised-apply opt-in.
+        let with_stress = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "stressTest": true, "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&with_stress).unwrap().is_some());
+        // The lease is admitted by presence: a malformed one reaches the
+        // mediation refusal instead of taking the broker route as if absent.
+        let malformed = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": {"runId": "run-7"}}])).unwrap();
+        assert!(native_apply_payload(&malformed).unwrap().is_some());
+        // A future option still declines, even beside a lease.
+        let unknown = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone(), "futureOption": true}])).unwrap();
+        assert!(native_apply_payload(&unknown).unwrap().is_none());
+        // A lease alone is never the target proof.
+        let lease_only = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&lease_only).unwrap().is_none());
+        // The leased-temperature shape mirrors Direct.
+        let leased_temperature = encode_json(&json!([0, {"tempLimitC": 90},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_temperature_apply_candidate(&leased_temperature).unwrap().is_some(),
+            "a leased single-temperature apply admits the runner lease");
+        // Profiles stay strict: the Profiles page sends no lease.
+        let profile = encode_json(&json!([0, {"powerLimitW": 200},
+            {"profileApply": true, "expectedTarget": expected, "runnerLease": lease}])).unwrap();
+        assert!(native_apply_payload(&profile).unwrap().is_none());
     }
 
     #[test]
@@ -11345,16 +11462,19 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
-    fn arc_sleep_state_get_is_absent_without_a_native_controller() {
+    fn arc_sleep_mock_idle_and_nonmock_without_controller() {
         let (root, store) = fixture();
         let empty = encode_json(&json!([])).unwrap();
-        // Mock runs keep Electron ownership.
+        // The isolated native mock explicitly reports a disabled policy.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").is_err());
-        // Lib tests never install the process-wide controller, so the native arm
-        // must stay absent rather than answering a fabricated snapshot: Electron
-        // starts its controller in exactly this situation (mock, unelevated, or a
-        // failed install) and owns the channel.
+        let reply = invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&reply).unwrap().into_json().unwrap()["status"], "disabled");
+        let status = invoke("stability-run-status", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&status).unwrap().into_json().unwrap(), Value::Null);
+        let invalid = encode_json(&json!([42])).unwrap();
+        assert!(invoke("stability-run-status", &invalid, mock).expect("mock mode claims the channel").is_err());
+        // Lib tests never install the process-wide controller, so the non-mock
+        // native arm must stay absent rather than fabricating a live snapshot.
         assert!(invoke("arc-sleep-state-get", &empty, context(&store)).is_none());
         // The documented fallback shape still exists for the defensive path.
         assert_eq!(

@@ -1,12 +1,12 @@
 import type { ArcPowerApi, AutoOcJournal } from './arcpower.d.ts';
-import type { ApplyResponse, Capabilities, DeviceState, Settings, VfCurveRange } from './types.ts';
+import type { ApplyResponse, Capabilities, DeviceState, Settings } from './types.ts';
 import type { ExpectedGpuApplyTarget } from './pure/gpu-apply-target.ts';
 import type { AutoOcBaseline } from './auto-oc-runner.ts';
 import type { RunSnapshot } from './components/auto-oc-apply-flyin.ts';
 import { DEVICE_CHANGED_MESSAGE } from './components/auto-oc-apply-flyin.ts';
 import { resolveActiveProfile } from './pure/active-profile.ts';
 import { isValidNativeVfCurve, type VfCurvePoint } from './pure/vf-curve.ts';
-import { vfCurveRestoreWrite, vfRestoreMatches } from './pure/vf-scan.ts';
+import { vfCurveRangeValid, vfCurveRestoreWrite, vfRestoreMatches } from './pure/vf-scan.ts';
 import { targetWritePlan, withinControlStep, clearJournalWithRetry, type TuningTarget } from './pure/auto-tuning-apply.ts';
 import type { VfUndervoltStatus } from './vf-undervolt-runner.ts';
 import { tuningFinishedUndervolt } from './pure/auto-tuning-copy.ts';
@@ -18,6 +18,7 @@ export interface WriteBinding { deviceId: number; expectedTarget: ExpectedGpuApp
 type BoundaryApi = Pick<ArcPowerApi, 'getCurrentSettings' | 'getCapabilities' | 'ocModeSet' | 'profilesList' | 'profilesSave' | 'profilesActivateSnapshot' | 'autoOcJournalClear' | 'recoveryTransaction'>;
 export function createDeferredResultOperations(deps: {
   api: BoundaryApi;
+  clearJournal?: () => Promise<unknown>;
   currentBinding: () => WriteBinding | null;
   selection: () => { deviceId: number | null; expectedTarget: ExpectedGpuApplyTarget | null };
   applyPatch: (patch: Settings, binding: WriteBinding | null) => Promise<ApplyResponse>;
@@ -26,7 +27,10 @@ export function createDeferredResultOperations(deps: {
   recordCleanup: (result: ReturnType<typeof vfResultResponse>, key: string) => void;
   baselineMeanMhz: () => number | null | undefined;
 }) {
-  const { api, currentBinding, applyPatch, applyWithDeadline } = deps;
+  const { currentBinding, applyPatch, applyWithDeadline } = deps;
+  const api: BoundaryApi = deps.clearJournal
+    ? { ...deps.api, autoOcJournalClear: async () => { await deps.clearJournal!(); return null; } }
+    : deps.api;
   const bindingForSnapshot = (snapshot: RunSnapshot): WriteBinding => ({ deviceId: snapshot.deviceId, expectedTarget: snapshot.expectedTarget, caps: snapshot.caps });
   function driverFailureError(summary: string, payload: unknown): Error {
     let diagnostic = '';
@@ -48,14 +52,6 @@ export function createDeferredResultOperations(deps: {
     const selection = deps.selection();
     return selection.deviceId === snapshot.deviceId && selection.expectedTarget !== null
       && snapshot.expectedTarget !== null && sameApplyTarget(selection.expectedTarget, snapshot.expectedTarget);
-  }
-
-  function vfRangeOk(range: VfCurveRange | null | undefined): range is VfCurveRange {
-    return !!range
-      && Number.isFinite(range.voltageMinV) && Number.isFinite(range.voltageMaxV)
-      && Number.isFinite(range.freqMinMhz) && Number.isFinite(range.freqMaxMhz)
-      && range.voltageMinV <= range.voltageMaxV && range.freqMinMhz <= range.freqMaxMhz
-      && Number.isFinite(range.maxPoints) && range.maxPoints >= 2;
   }
 
   /** Make the target tuple live, writing only the controls that differ. */
@@ -94,7 +90,7 @@ export function createDeferredResultOperations(deps: {
     const curve = target.vfCurve;
     if (!curve) throw new Error('The tuned VF curve is unavailable.');
     const range = snapshot.caps?.vfCurveRange;
-    if (!vfRangeOk(range)) throw new Error('The VF range is unavailable.');
+    if (!vfCurveRangeValid(range)) throw new Error('The VF range is unavailable.');
     target.vfCurve = await applyVerifiedVfResult({
       target: curve, baseline: snapshot.baseline.vfCurve, range,
       readLive: async () => {
@@ -106,6 +102,10 @@ export function createDeferredResultOperations(deps: {
       write: async (requested, previous) => {
         const response = await applyWithDeadline({ vfCurve: requested, vfCurveBaseline: previous, vfCurveSearchAdmission: true }, binding);
         const result = vfResultResponse(response);
+        console.info('[Auto Tuning VF result] ' + JSON.stringify({ code: result.code ?? null,
+          searchAdmission: result.searchAdmission === true, topDeltaMhz: result.topDeltaMhz ?? null,
+          maxFrequencyDeltaMhz: result.maxFrequencyDeltaMhz ?? null, originDriftMv: result.originDriftMv ?? null,
+          readBackTopMhz: result.readBackCurve?.length ? Math.max(...result.readBackCurve.map(p => p.freqMhz)) : null }));
         deps.recordCleanup(result, snapshot.deviceKey);
         return result;
       },

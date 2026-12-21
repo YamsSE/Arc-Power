@@ -382,8 +382,11 @@ Restore/mode rules:
   `Core Offset needs the stock VF curve — the current curve is custom (top
   3360 MHz vs stock 3210 MHz). Reset the VF curve to stock first.` — no journal,
   no writes, no mode change, including when the divergent curve comes from an
-  applied/active VF profile. Undervolt keeps the opposite precondition (zero
-  core offsets for every curve write).
+  applied/active VF profile. The shared VF preflight now also refuses an
+  unreadable, absent or malformed curve (mandatory VF telemetry) and a
+  divergent reference for Overclock; see `auto-oc-b-series.md` section 2.
+  Undervolt keeps the opposite precondition (zero core offsets for every curve
+  write).
 
 The saved core profile is named exactly **Auto OC** and includes
 `{ powerLimitW, gpuVoltOffsetV (if used), gpuFreqOffsetMhz, fanMode: 'auto' }`
@@ -435,6 +438,16 @@ when the sensor exists, otherwise the derived effect is labelled.
   baseline/candidate/VRAM/validation; there is no separate confirmation row and
   no OC ladder or bisection on this page. The claim reports the measured/derived
   mV reduction and the clock held.
+- **Undervolt clock diagnostics:** the error toast's **Copy diagnostics**, or
+  the cleanup-pending alert's equivalent action, includes up to 32 in-memory
+  baseline, candidate and validation window snapshots from that run. Each
+  records the stability run ID, window and baseline mean clocks, noise band,
+  comparison (null when not applicable or unmeasured), host state, outcome and
+  abort reason, window-local sweep level count and slice issue, and probe-cycle
+  coverage. Baseline windows report the final reference and band once computed.
+  Missing values remain null; host codes and IDs outside the bounded safe form
+  are omitted. These are diagnostic observations, not additional gates, and are
+  not persisted by this feature.
 - **Validation evidence (`validation:true`):** only an explicit FIXED-TUPLE
   validation run sets it - the standalone core final validation and the tuned
   manual-apply supervised soak. Intermediate OC stages, the shared
@@ -500,18 +513,18 @@ VF curve has at least two points, without checking whether restoration is needed
 remain separate paths; this restriction does not establish their concurrency
 safety.
 
-Deferred result application uses a narrower rule than candidate search: a
-successful driver read-back must be a valid native table of the requested count
-and within the existing per-point 50 MHz adoption bound. A refusal, no-op,
+Deferred result application accepts a written search-admission result using the
+native resolved-top allowance: a successful driver-adjusted read-back must be a
+valid native table of the requested count and have a top no more than 50 MHz
+above the requested top. Per-point frequency and common-voltage-origin bounds
+are intentionally not re-imposed on this native-adopted write. A refusal, no-op,
 missing read-back, or cleanup latch never proves an apply. The verified table,
 not the requested draft, is saved and reported; a safer or driver-adjusted
 table is not described as independently re-tested. An exact live match needs
-no curve write. A failed deferred apply is never reported as restored without
-a host-coordinated recovery.
-The voltage relationship uses the stricter native normalized-curve shape
-proof: a common origin shift no greater than 150 mV and at most 1 mV
-relative-shape residual at every point, including frequency re-solves. This
-result-adoption rule is deliberately stricter than native LKG restore proof.
+no curve write. An already-live skip keeps its stricter common-origin proof,
+including a 1 mV residual bound. A failed deferred apply is never reported as
+restored without a host-coordinated recovery, and a post-write VF mismatch does
+not offer Retry Apply because it could repeat a hardware write.
 
 VRAM TDR recovery exposes each combined core/VRAM retest as its own 60-second
 row. The initial TDR row is retained; a later stale-feed failure is classified

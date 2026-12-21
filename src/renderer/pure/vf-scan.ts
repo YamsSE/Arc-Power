@@ -8,8 +8,53 @@
 // VF Overclock (the per-point frequency-lift scan) was removed together with
 // its planning module and runner.
 
-import type { VfCurvePoint } from './vf-curve.ts';
-import type { Settings } from '../types.ts';
+import { isValidNativeVfCurve, matchesVfCurveReference, type VfCurvePoint } from './vf-curve.ts';
+import type { Settings, VfCurveRange } from '../types.ts';
+
+/**
+ * A VF range the preflight can trust: finite bounds, ordered min/max and a
+ * finite point ceiling of at least two. ONE predicate for the Undervolt
+ * preflight, the Overclock preflight and the result apply path, so a range
+ * that renders as Ready is exactly the range a write will accept.
+ */
+export function vfCurveRangeValid(range: VfCurveRange | null | undefined): range is VfCurveRange {
+  return !!range
+    && Number.isFinite(range.voltageMinV) && Number.isFinite(range.voltageMaxV)
+    && Number.isFinite(range.freqMinMhz) && Number.isFinite(range.freqMaxMhz)
+    && range.voltageMinV <= range.voltageMaxV && range.freqMinMhz <= range.freqMaxMhz
+    && Number.isFinite(range.maxPoints) && range.maxPoints >= 2;
+}
+
+export interface VfCurveTableFacts {
+  rangeOk: boolean;
+  stockOk: boolean;
+  liveOk: boolean;
+  /** Both tables valid AND the live table is the stock reference. */
+  referenceOk: boolean;
+}
+
+/**
+ * ONE evaluation of the driver-owned VF table predicates.
+ *
+ * A missing or malformed table is never valid, and the reference check needs
+ * BOTH tables valid first: it is matchesVfCurveReference (the preflight
+ * contract), never the looser restore comparison.
+ */
+export function evaluateVfCurveTables(
+  range: VfCurveRange | null | undefined,
+  stock: VfCurvePoint[] | null | undefined,
+  live: VfCurvePoint[] | null | undefined,
+): VfCurveTableFacts {
+  const rangeOk = vfCurveRangeValid(range);
+  const stockOk = rangeOk && isValidNativeVfCurve(stock, range);
+  const liveOk = rangeOk && isValidNativeVfCurve(live, range);
+  return {
+    rangeOk,
+    stockOk,
+    liveOk,
+    referenceOk: stockOk && liveOk && matchesVfCurveReference(stock, live),
+  };
+}
 
 /** Whole-table lift summary used by the Undervolt row detail. */
 export function vfCurveLiftCopy(
@@ -70,6 +115,8 @@ export interface VfApplyResponse {
   topDeltaMhz?: number | null;
   /** Largest absolute per-point frequency divergence (MHz). */
   maxFrequencyDeltaMhz?: number | null;
+  searchAdmission?: boolean;
+  originDriftMv?: number | null;
   /** The driver changed a valid curve; the read-back is its own solution. */
   driverAdjusted?: boolean | null;
   /** The native per-control message, surfaced verbatim for the row/abort. */

@@ -17,8 +17,9 @@ export type ValidationTerminalKind = 'passed' | 'completed-non-passing' | 'unver
 export const VALIDATION_COMPLETED_NON_PASSING_TEXT = 'Validation completed without a passing result';
 export const VALIDATION_COMPLETION_UNVERIFIED_TEXT = 'Validation completion not verified';
 
-/** The existing internal cause text emitted by coverageVerdict's terminal gate. */
+/** Internal cause texts emitted by coverageVerdict's terminal gate. */
 const HOST_VALIDATION_UNFINISHED_CAUSE = 'host validation not finished';
+const HOST_VALIDATION_NONPASSING_CAUSE = 'host validation completed without a passing result';
 
 export function classifyValidationTerminal(terminal: HostTerminalEvidence | null | undefined): ValidationTerminalKind {
   if (!terminal || typeof terminal !== 'object') return 'unverified';
@@ -54,7 +55,8 @@ export interface ValidationRowFailureInput {
 export function formatValidationRowFailure(row: ValidationRowFailureInput): { text: string; detail: string } {
   const causes = row.causes ?? [];
   const terminalCause = row.kind === 'validation'
-    ? causes.find((cause) => cause.kind === 'other' && cause.text === HOST_VALIDATION_UNFINISHED_CAUSE)
+    ? causes.find((cause) => cause.kind === 'other' && (cause.text === HOST_VALIDATION_UNFINISHED_CAUSE
+      || cause.text === HOST_VALIDATION_NONPASSING_CAUSE))
     : undefined;
   const terminalText = terminalCause ? validationTerminalFailureText(row.hostTerminal) : null;
   if (!terminalCause || terminalText === null) {

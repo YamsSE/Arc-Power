@@ -88,7 +88,13 @@ contextBridge.exposeInMainWorld('arcPower', {
   telemetryStop: (deviceId, options) => ipcRenderer.invoke('telemetry-stop', deviceId, options),
   stabilityRunStart: (payload) => ipcRenderer.invoke('stability-run-start', payload),
   stabilityRunStatus: (runId) => ipcRenderer.invoke('stability-run-status', runId),
-  stabilityRunCancel: (runId) => ipcRenderer.invoke('stability-run-cancel', runId),
+  stabilityRunCancel: (runId, options) => options === undefined
+    ? ipcRenderer.invoke('stability-run-cancel', runId)
+    : ipcRenderer.invoke('stability-run-cancel', runId, options),
+  // Answer a run/generation-bound liveness challenge. An ack proves the
+  // runner is alive, not that the window was stable.
+  stabilityRunLivenessAck: (acknowledgement) =>
+    ipcRenderer.invoke('stability-run-liveness-ack', acknowledgement),
   stabilityReportsList: () => ipcRenderer.invoke('stability-reports-list'),
   stabilityReportLatest: () => ipcRenderer.invoke('stability-report-latest'),
   overlayLayoutsList: () => ipcRenderer.invoke('overlay-layouts-list'),
@@ -191,9 +197,13 @@ contextBridge.exposeInMainWorld('arcPower', {
   profilesImport: (payload) => ipcRenderer.invoke('profiles-import', payload),
   // Developer-only Auto-OC gate and live-sweep journal (native host only).
   autoOcGate: () => ipcRenderer.invoke('auto-oc-gate'),
+  recoveredRetestStatus: () => ipcRenderer.invoke('recovered-retest-status'),
+  startRecoveredRetest: (request) => ipcRenderer.invoke('recovered-retest-start', request),
   autoOcJournalGet: () => ipcRenderer.invoke('auto-oc-journal-get'),
   autoOcJournalWrite: (journal) => ipcRenderer.invoke('auto-oc-journal-write', journal),
-  autoOcJournalClear: () => ipcRenderer.invoke('auto-oc-journal-clear'),
+  autoOcJournalClear: (options) => options === undefined
+    ? ipcRenderer.invoke('auto-oc-journal-clear')
+    : ipcRenderer.invoke('auto-oc-journal-clear', options),
   driverMonitorStatus: () => ipcRenderer.invoke('driver-monitor-status'),
   driverMonitorCheck: () => ipcRenderer.invoke('driver-monitor-check'),
   gamesScan: () => ipcRenderer.invoke('games-scan'),

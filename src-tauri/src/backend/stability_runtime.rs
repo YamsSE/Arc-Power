@@ -20,6 +20,7 @@ use super::{
         WORKLOAD_DRAM_PEAK_BYTES_PER_SEC, WORKLOAD_NOT_STRESSING,
     },
     tdr_policy::{TdrSource, TdrVerdict, TdrState, CODE_UNKNOWN, CODE_UNSAFE},
+    tuning_takeover::{AckRejection, AckVerdict, LivenessAck, LivenessChallenge, LivenessGate, RunnerLease, RunnerLeases, WriteAdmissions},
     wire::{self, WireValue},
 };
 use serde_json::{json, Map, Value};
@@ -37,6 +38,20 @@ use std::{
 /// flight. Reported with every stability run so a black screen inside the sweep
 /// is attributable instead of anonymous.
 static DEVICE_LOST_DURING_APPLY: AtomicU64 = AtomicU64::new(0);
+
+/// Shared with the host's apply routes and autonomous library writers. A
+/// drain must cover all of them before recovery may inspect the device.
+pub fn process_tuning_admissions() -> &'static WriteAdmissions {
+    static ADMISSIONS: std::sync::OnceLock<WriteAdmissions> = std::sync::OnceLock::new();
+    ADMISSIONS.get_or_init(WriteAdmissions::new)
+}
+
+/// Keep an admitted writer visible until its whole operation really returns.
+pub fn with_tuning_writer<T>(admissions: &WriteAdmissions,
+    operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _admission = admissions.admit().map_err(|_| "GPU tuning is blocked by recovery".to_owned())?;
+    operation()
+}
 
 pub fn note_device_lost_during_apply() {
     DEVICE_LOST_DURING_APPLY.fetch_add(1, Ordering::SeqCst);
@@ -186,6 +201,9 @@ pub enum RecoveryOwner {
     /// A finished run's revert, carrying the run id that owns the lease.
     RunRevert(String),
     InteractiveReset,
+    /// The host-owned retest of a proven LKG tuple, started from the recovered
+    /// settings surface. It owns the card from offer consumption to settlement.
+    RecoveredRetest,
 }
 
 impl RecoveryOwner {
@@ -201,6 +219,7 @@ impl RecoveryOwner {
                 "the host is restoring GPU tuning after a renderer fault".into(),
             RecoveryOwner::RunRevert(_) => REVERT_REFUSAL.into(),
             RecoveryOwner::InteractiveReset => "a tuning reset is still completing".into(),
+            RecoveryOwner::RecoveredRetest => "a recovered-settings retest is still completing".into(),
         }
     }
 }
@@ -315,6 +334,11 @@ struct RuntimeInner {
     sleeper: Box<dyn RunSleeper>,
     spawner: Box<dyn RunSpawner>,
     active: Mutex<Option<Arc<Run>>>,
+    /// Runner ownership of every Stability run: one host-issued lease per run,
+    /// atomically revocable when a takeover stops trusting the runner.
+    leases: RunnerLeases,
+    /// The run/generation-bound liveness challenge of a render-process fault.
+    liveness: LivenessGate,
     /// The last finished run's terminal status and report, keyed by run id, so
     /// a poller that asks by id still gets `completed`/`aborted` with the
     /// run's summary after the run leaves the active slot. Dropping it with the
@@ -336,9 +360,48 @@ struct Run {
     id: String,
     state: Mutex<RunState>,
     tick: Mutex<()>,
+    /// Retests retain the original recovery flight until their own settlement.
+    retained_flight: Mutex<Option<RecoveryFlight>>,
+    retest_apply_started: Mutex<bool>,
+    /// The closed process writer admission transferred with this retest.
+    retest_writer_admission: Mutex<Option<WriteAdmissions>>,
+    retest_window_started: Mutex<bool>,
+    retest_settled: Mutex<bool>,
     /// The runtime that owns this run, so the finalize task can re-publish and
     /// re-append without taking the run's tick gate.
     inner: std::sync::Weak<RuntimeInner>,
+}
+
+/// Scoped proof that the host owns an installed retest and its closed writer
+/// admission. Only `with_reserved_retest_apply` can construct this capability.
+pub struct RetestApplyPermit { used: std::sync::atomic::AtomicBool }
+
+/// The durable outcome of one retest settlement.
+#[derive(Debug, PartialEq)]
+pub enum RetestSettlement<T> {
+    /// The success marker was persisted and verified before any release.
+    Committed(T),
+}
+
+impl RetestApplyPermit {
+    pub(crate) fn claim(&self) -> Result<(), String> {
+        if self.used.swap(true, Ordering::SeqCst) {
+            Err("retest apply permit was already used".into())
+        } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+impl RetestApplyPermit {
+    pub(crate) fn for_test() -> Self { Self { used: std::sync::atomic::AtomicBool::new(false) } }
+}
+
+struct PrivateRetestAdmission<'a> {
+    flight: &'a mut Option<RecoveryFlight>,
+    owner: &'a RecoveryOwner,
+    device_key: &'a str,
+    run_id: &'a str,
+    lease: &'a RunnerLease,
 }
 
 /// The revert decision carried by one run. `state` is the documented
@@ -357,6 +420,9 @@ impl RevertState {
 
 struct RunState {
     state: &'static str,
+    /// The normalized start request, so a reserved retest can launch the
+    /// same window setup after its candidate is verified.
+    request: Value,
     target: Value,
     cadence_ms: u32,
     duration_sec: u32,
@@ -411,6 +477,14 @@ struct RunState {
     /// (kind, timestamp, run id). A GPU-process exit can corrupt what the user
     /// sees without moving any workload counter, so it is evidence of its own.
     render_faults: Vec<Value>,
+    /// The host-issued lease this run's runner actions must carry.
+    runner_lease: Option<RunnerLease>,
+    /// A render fault the runner acknowledged in time. The fault stays in the
+    /// evidence, but it no longer forces the next tick to finish: the normal
+    /// classifier decides the window (an ack proves liveness, not stability).
+    render_fault_acknowledged: bool,
+    /// The pending liveness challenge pushed to the renderer, if any.
+    liveness_challenge: Option<LivenessChallenge>,
     /// The TDR policy in force when this run started. `None` means the host
     /// wired no source; every surface still publishes the unknown shape.
     tdr_policy: Option<TdrVerdict>,
@@ -503,6 +577,24 @@ impl RunState {
 }
 
 pub struct StabilityRuntime { inner: Arc<RuntimeInner> }
+
+/// What a WebView2 process fault did to the active run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderFaultDisposition {
+    /// No run was active: the host treats the process failure as a notice.
+    NoRun,
+    /// The run was finished because no lease existed to challenge.
+    Finished,
+    /// The fault was recorded and a run/generation-bound liveness challenge
+    /// was issued. The run continues only when the runner acknowledges it in
+    /// time; the classifier still decides the window on its evidence.
+    Challenged(LivenessChallenge),
+}
+
+impl RenderFaultDisposition {
+    /// Whether the fault was consumed as run evidence (the view must stay).
+    pub fn is_run_evidence(&self) -> bool { !matches!(self, Self::NoRun) }
+}
 
 /// Metrics summarized across the whole run. The node/engine peaks prove the
 /// card was loaded at some point; min/mean/max prove it stayed loaded; count
@@ -1180,6 +1272,8 @@ impl StabilityRuntime {
             clock: deps.clock,
             sleeper: deps.sleeper,
             spawner: deps.spawner,
+            leases: RunnerLeases::new(),
+            liveness: LivenessGate::new(),
             active: Mutex::new(None),
             finished: Mutex::new(None),
             revert_in_flight: Mutex::new(None),
@@ -1187,7 +1281,8 @@ impl StabilityRuntime {
     }
 
     pub fn handles(channel: &str) -> bool {
-        matches!(channel, "stability-run-start" | "stability-run-status" | "stability-run-cancel")
+        matches!(channel, "stability-run-start" | "stability-run-status" | "stability-run-cancel"
+            | "stability-run-liveness-ack")
     }
 
     pub fn should_handle(channel: &str, mock_mode: bool) -> bool {
@@ -1198,7 +1293,14 @@ impl StabilityRuntime {
         match channel {
             "stability-run-start" => self.start(&start_payload(channel, args)?),
             "stability-run-status" => Ok(self.status(run_id_arg(channel, args)?.as_deref()).unwrap_or(Value::Null)),
-            "stability-run-cancel" => Ok(self.cancel(run_id_arg(channel, args)?.as_deref())),
+            "stability-run-cancel" => {
+                let (run_id, lease) = cancel_args(args)?;
+                self.cancel_admitted(run_id.as_deref(), lease.as_ref())
+            },
+            "stability-run-liveness-ack" => {
+                let ack = liveness_ack_arg(args)?;
+                Ok(self.acknowledge_liveness(&ack).to_json())
+            }
             _ => Err("Unknown Stability test channel".into()),
         }
     }
@@ -1216,14 +1318,283 @@ impl StabilityRuntime {
         begin_recovery(&self.inner, owner)
     }
 
+    /// Retest ownership closes ordinary writer admission BEFORE the flight is
+    /// taken, so no writer can dispatch between ownership and the drain. The
+    /// caller reopens admission only after settlement; a failed flight leaves
+    /// admission open, and an unreopenable drain fails closed.
+    pub fn begin_retest_recovery_using(&self, owner: RecoveryOwner, admissions: &WriteAdmissions)
+        -> Result<RecoveryFlight, String> {
+        if !admissions.begin_drain() && !admissions.draining() {
+            return Err("another tuning drain owns admission".into());
+        }
+        match begin_recovery(&self.inner, owner) {
+            Ok(flight) => Ok(flight),
+            Err(error) => { let _ = admissions.cancel_drain(); Err(error) }
+        }
+    }
+
+    /// Host-internal retest apply scope; never routed through a bridge channel.
+    /// Writer admission stays closed after every outcome for the finalizer.
+    pub fn with_reserved_retest_apply<T>(&self, run_id: &str, device_key: &str,
+        owner: &RecoveryOwner, lease: &RunnerLease,
+        apply: impl FnOnce(&RetestApplyPermit) -> Result<T, String>) -> Result<T, String> {
+        self.inner.leases.with_action(|| {
+            let run = self.inner.active.lock().map_err(|_| "Stability test lock failed")?
+                .clone().ok_or("retest run is not active")?;
+            let _tick = run.tick.lock().map_err(|_| "retest tick lock failed")?;
+            let active = self.inner.active.lock().map_err(|_| "Stability test lock failed")?;
+            let slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+            let flight = run.retained_flight.lock().map_err(|_| "retest flight storage failed")?;
+            let state = run.state.lock().map_err(|_| "retest state lock failed")?;
+            let retained = flight.as_ref().ok_or("retest flight is missing")?;
+            if !active.as_ref().is_some_and(|active| Arc::ptr_eq(active, &run))
+                || !Arc::ptr_eq(&retained.inner, &self.inner) || &retained.owner != owner
+                || slot.as_ref() != Some(owner) || run.id != run_id || lease.run_id != run_id
+                || state.target.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+                || state.runner_lease.as_ref() != Some(lease) || state.finished {
+                return Err("retest apply binding is no longer active".into());
+            }
+            self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+            let mut started = run.retest_apply_started.lock().map_err(|_| "retest apply lock failed")?;
+            let mut writer_admission = run.retest_writer_admission.lock()
+                .map_err(|_| "retest writer admission lock failed")?;
+            if *started { return Err("retest apply was already attempted".into()); }
+            *started = true;
+            if !process_tuning_admissions().begin_drain() && !process_tuning_admissions().draining() {
+                return Err("another tuning drain owns admission".into());
+            }
+            *writer_admission = Some(process_tuning_admissions().clone());
+            drop(writer_admission);
+            drop(started);
+            drop(state);
+            drop(flight);
+            drop(slot);
+            drop(active);
+            let permit = RetestApplyPermit { used: std::sync::atomic::AtomicBool::new(false) };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&permit)))
+                .unwrap_or_else(|_| Err("retest apply panicked; recovery remains owned".into()))
+        })
+    }
+
+    /// True only when neither a run nor a recovery owns the GPU. The retest
+    /// offer's flightFree gate reads this from the runtime, never from a
+    /// renderer-supplied value.
+    pub fn retest_ownership_free(&self) -> bool {
+        let active_free = self.inner.active.lock().map(|slot| slot.is_none()).unwrap_or(false);
+        let flight_free = self.inner.revert_in_flight.lock()
+            .map(|slot| slot.is_none()).unwrap_or(false);
+        active_free && flight_free
+    }
+
+    /// Launch the validated window for a reserved retest. Only after the
+    /// candidate apply was durable and verified, and with the same retained
+    /// flight, run identity and live lease. Not a bridge channel.
+    pub fn start_reserved_retest_window(&self, run_id: &str, device_key: &str,
+        owner: &RecoveryOwner, lease: &RunnerLease) -> Result<Value, String> {
+        self.inner.leases.with_action(|| {
+            let run = self.inner.active.lock().map_err(|_| "Stability test lock failed")?
+                .clone().ok_or("retest run is not active")?;
+            {
+                let slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+                let retained = run.retained_flight.lock().map_err(|_| "retest flight storage failed")?;
+                let state = run.state.lock().map_err(|_| "retest state lock failed")?;
+                let flight = retained.as_ref().ok_or("retest flight is missing")?;
+                if run.id != run_id || !Arc::ptr_eq(&flight.inner, &self.inner)
+                    || &flight.owner != owner || slot.as_ref() != Some(owner)
+                    || state.target.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+                    || state.runner_lease.as_ref() != Some(lease) || state.finished
+                    || !run.retest_apply_started.lock().map(|started| *started).unwrap_or(true) {
+                    return Err("retest window binding is no longer active".into());
+                }
+                self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+            }
+            let mut started = run.retest_window_started.lock().map_err(|_| "retest window lock failed")?;
+            if *started { return Err("retest window was already started".into()); }
+            *started = true;
+            drop(started);
+            self.launch_window(&run)
+        })
+    }
+
+    /// Atomic retest settlement. The flight stays held while the caller commits
+    /// the success marker or restores the pre-retest tuple. Run, lease and
+    /// flight are released only after that decision is durable and verified.
+    pub fn settle_reserved_retest<T>(&self, run_id: &str, device_key: &str,
+        owner: &RecoveryOwner, lease: &RunnerLease,
+        commit: impl FnOnce(&Value) -> Result<T, String>,
+        restore: impl FnOnce() -> Result<(), String>) -> Result<RetestSettlement<T>, String> {
+        self.inner.leases.with_action(|| {
+            let run = self.inner.active.lock().map_err(|_| "Stability test lock failed")?
+                .clone().ok_or("retest run is not active")?;
+            let mut settled = run.retest_settled.lock().map_err(|_| "retest settlement lock failed")?;
+            if *settled { return Err("retest was already settled".into()); }
+            let flight = {
+                let slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+                let mut retained = run.retained_flight.lock().map_err(|_| "retest flight storage failed")?;
+                let state = run.state.lock().map_err(|_| "retest state lock failed")?;
+                let flight = retained.as_ref().ok_or("retest flight is missing")?;
+                if run.id != run_id || !Arc::ptr_eq(&flight.inner, &self.inner)
+                    || &flight.owner != owner || slot.as_ref() != Some(owner)
+                    || state.target.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+                    || state.runner_lease.as_ref() != Some(lease) || !state.finished
+                    || !run.retest_window_started.lock().map(|started| *started).unwrap_or(false) {
+                    return Err("retest settlement binding is no longer active".into());
+                }
+                self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+                retained.take().ok_or("retest flight is missing")?
+            };
+            *settled = true;
+            let status = self.inner.status_of(&run);
+            let report = run.state.lock().ok().and_then(|state| state.report.clone()).unwrap_or(Value::Null);
+            match commit(&status) {
+                Ok(value) => {
+                    // The marker is durable; only now may the window be
+                    // published and the run, lease and flight be released.
+                    self.inner.publish_terminal(&run, &report);
+                    Self::release_retest(&self.inner, &run, flight, run_id)?;
+                    Ok(RetestSettlement::Committed(value))
+                }
+                Err(commit_error) => {
+                    // Transfer while the same flight is held: clear active
+                    // only after ownership is already continuous.
+                    if let Ok(mut slot) = self.inner.active.lock() {
+                        if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &run)) { *slot = None; }
+                    }
+                    if let Ok(mut state) = run.state.lock() {
+                        state.outcome = Some("unavailable");
+                        state.reason = append_reason(state.reason.clone(), "retest settlement did not commit");
+                        if let Some(map) = state.report.as_mut().and_then(Value::as_object_mut) {
+                            map.insert("retestSettlement".into(), json!("failed"));
+                        }
+                    }
+                    let report = run.state.lock().ok().and_then(|state| state.report.clone()).unwrap_or(Value::Null);
+                    match restore() {
+                        Ok(()) => {
+                            self.inner.publish_terminal(&run, &report);
+                            Self::release_retest(&self.inner, &run, flight, run_id)?;
+                            Err(format!("retest did not commit; the captured pre-retest tuple was restored: {commit_error}"))
+                        }
+                        Err(restore_error) => {
+                            if let Ok(mut slot) = self.inner.active.lock() {
+                                if slot.is_none() { *slot = Some(run.clone()); }
+                            }
+                            *run.retained_flight.lock().map_err(|_| "retest flight storage failed")? = Some(flight);
+                            self.inner.publish_terminal(&run, &report);
+                            Err(format!("retest did not commit and its restore is unverified; tuning stays blocked: {commit_error}; {restore_error}"))
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Restore-only settlement for a reserved retest whose window never
+    /// started: the candidate apply or the window start failed. The same
+    /// flight, run and lease transfer rules as `settle_reserved_retest` apply:
+    /// the restore runs while ownership is retained, and the run is released
+    /// only when it durably settled. An unverified restore keeps everything
+    /// installed and blocking.
+    pub fn settle_reserved_retest_before_window(&self, run_id: &str, device_key: &str,
+        owner: &RecoveryOwner, lease: &RunnerLease,
+        restore: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.inner.leases.with_action(|| {
+            let run = self.inner.active.lock().map_err(|_| "Stability test lock failed")?
+                .clone().ok_or("retest run is not active")?;
+            let mut settled = run.retest_settled.lock().map_err(|_| "retest settlement lock failed")?;
+            if *settled { return Err("retest was already settled".into()); }
+            let flight = {
+                let slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+                let mut retained = run.retained_flight.lock().map_err(|_| "retest flight storage failed")?;
+                let state = run.state.lock().map_err(|_| "retest state lock failed")?;
+                let flight = retained.as_ref().ok_or("retest flight is missing")?;
+                if run.id != run_id || !Arc::ptr_eq(&flight.inner, &self.inner)
+                    || &flight.owner != owner || slot.as_ref() != Some(owner)
+                    || state.target.get("deviceKey").and_then(Value::as_str) != Some(device_key)
+                    || state.runner_lease.as_ref() != Some(lease)
+                    || !run.retest_apply_started.lock().map(|started| *started).unwrap_or(false)
+                    || run.retest_window_started.lock().map(|started| *started).unwrap_or(true) {
+                    return Err("retest pre-window settlement binding is no longer active".into());
+                }
+                self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+                retained.take().ok_or("retest flight is missing")?
+            };
+            *settled = true;
+            if let Ok(mut slot) = self.inner.active.lock() {
+                if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &run)) { *slot = None; }
+            }
+            if let Ok(mut state) = run.state.lock() {
+                state.finished = true;
+                state.state = "unavailable";
+                state.outcome = Some("unavailable");
+                state.reason = append_reason(state.reason.clone(), "retest did not start its window");
+                if let Some(map) = state.report.as_mut().and_then(Value::as_object_mut) {
+                    map.insert("retestSettlement".into(), json!("failed"));
+                }
+            }
+            let report = run.state.lock().ok().and_then(|state| state.report.clone()).unwrap_or(Value::Null);
+            match restore() {
+                Ok(()) => {
+                    self.inner.publish_terminal(&run, &report);
+                    Self::release_retest(&self.inner, &run, flight, run_id)
+                }
+                Err(restore_error) => {
+                    if let Ok(mut slot) = self.inner.active.lock() {
+                        if slot.is_none() { *slot = Some(run.clone()); }
+                    }
+                    *run.retained_flight.lock().map_err(|_| "retest flight storage failed")? = Some(flight);
+                    self.inner.publish_terminal(&run, &report);
+                    Err(format!("retest did not start its window and its restore is unverified; tuning stays blocked: {restore_error}"))
+                }
+            }
+        })
+    }
+
+    fn release_retest(inner: &Arc<RuntimeInner>, run: &Arc<Run>, flight: RecoveryFlight,
+        run_id: &str) -> Result<(), String> {
+        // Flight is still held: clearing the slot cannot open an admission gap.
+        if let Ok(mut slot) = inner.active.lock() {
+            if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, run)) { *slot = None; }
+        }
+        if inner.leases.current(run_id).is_some() && !inner.leases.retire(run_id) {
+            if let Ok(mut slot) = inner.active.lock() {
+                if slot.is_none() { *slot = Some(run.clone()); }
+            }
+            *run.retained_flight.lock().map_err(|_| "retest flight storage failed")? = Some(flight);
+            return Err("the retest lease could not be retired; tuning stays blocked".into());
+        }
+        drop(flight);
+        // Reopen only after the flight is gone, so no writer can dispatch
+        // while retest ownership still exists. Uncertainty keeps it closed.
+        if let Ok(mut slot) = run.retest_writer_admission.lock() {
+            if let Some(admissions) = slot.take() { let _ = admissions.cancel_drain(); }
+        }
+        Ok(())
+    }
+
     pub fn start(&self, payload: &Value) -> Result<Value, String> {
+        self.start_internal(payload, None)
+    }
+
+    /// Host-only retest seam. It is not exposed by `handle` or any bridge
+    /// channel. On refusal the caller still owns `flight`.
+    pub(crate) fn start_private_retest(&self, payload: &Value, flight: &mut Option<RecoveryFlight>,
+        owner: &RecoveryOwner, device_key: &str, run_id: &str, lease: &RunnerLease)
+        -> Result<Value, String> {
+        self.start_internal(payload, Some(PrivateRetestAdmission {
+            flight, owner, device_key, run_id, lease,
+        }))
+    }
+
+    fn start_internal(&self, payload: &Value, mut retest: Option<PrivateRetestAdmission<'_>>) -> Result<Value, String> {
         // A recovery is a GPU write of its own. A new run would sample a card
         // that is still being restored, and could race the reset. The fence
         // stays set even after a timed-out finalize releases its own gate.
         // The refusal names the owner: boot recovery is not a revert.
-        if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
-        if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
-            return Err(REVERT_REFUSAL.into());
+        if retest.is_none() {
+            if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+            if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+                return Err(REVERT_REFUSAL.into());
+            }
         }
         if self.inner.active.lock().map(|slot| slot.is_some()).unwrap_or(true) {
             return Err(ALREADY_ACTIVE.into());
@@ -1261,17 +1632,33 @@ impl StabilityRuntime {
             Some(verdict)
         } else { None };
 
-        let (run, immediate_unavailable) = {
+        let is_retest = retest.is_some();
+        let create_run = || -> Result<(Arc<Run>, bool), String> {
             let mut slot = self.inner.active.lock().map_err(|_| "Stability test lock failed")?;
             if slot.is_some() { return Err(ALREADY_ACTIVE.into()); }
             // The early checks can race a validation assessment. Re-check BOTH
             // gates under the active lock: finish and begin_external_recovery
             // acquire active before they set the gate, so this pair is atomic
             // in that order.
-            if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
-            if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
-                return Err(REVERT_REFUSAL.into());
-            }
+            let flight_slot = if let Some(binding) = retest.as_ref() {
+                let flight = binding.flight.as_ref().ok_or("retest flight is missing")?;
+                let flight_slot = self.inner.revert_in_flight.lock().map_err(|_| "retest flight lock failed")?;
+                if !Arc::ptr_eq(&flight.inner, &self.inner) || &flight.owner != binding.owner
+                    || flight_slot.as_ref() != Some(binding.owner) {
+                    return Err("retest flight does not belong to this runtime and owner".into());
+                }
+                if device_key != binding.device_key || binding.run_id != binding.lease.run_id {
+                    return Err("retest binding does not match the request".into());
+                }
+                self.inner.leases.validate(Some(binding.lease)).map_err(|error| error.to_string())?;
+                Some(flight_slot)
+            } else {
+                if let Some(refusal) = self.inner.recovery_refusal() { return Err(refusal); }
+                if self.inner.tuning.as_ref().is_some_and(|tuning| tuning.revert_write_in_flight()) {
+                    return Err(REVERT_REFUSAL.into());
+                }
+                None
+            };
             // A cold-start inventory can enrich the same adapter's key shortly
             // after launch. Wait briefly for a match instead of rejecting the
             // Start Test click on a race; the wait is bounded and injectable.
@@ -1305,6 +1692,9 @@ impl StabilityRuntime {
                 None => (json!({"id":Value::Null,"deviceKey":device_key.clone(),"name":Value::Null}), true),
             };
             let immediate_unavailable = missing_target || immediate_unavailable;
+            if is_retest && immediate_unavailable {
+                return Err("retest device is unavailable or changed".into());
+            }
             // Evaluate the TDR policy exactly once for THIS run start. The
             // source is held for the process lifetime, so invalidate its cache
             // first: an in-session registry edit (the consented `tdr-delay`
@@ -1323,11 +1713,17 @@ impl StabilityRuntime {
             let thresholds = resolve_thresholds(&Value::Null);
             let limits = stress_limits(&target_snapshot, &thresholds);
             let run = Arc::new(Run {
-                id: new_run_id(),
+                id: retest.as_ref().map(|binding| binding.run_id.to_owned()).unwrap_or_else(new_run_id),
                 tick: Mutex::new(()),
+                retained_flight: Mutex::new(None),
+                retest_apply_started: Mutex::new(false),
+                retest_writer_admission: Mutex::new(None),
+                retest_window_started: Mutex::new(false),
+                retest_settled: Mutex::new(false),
                 inner: Arc::downgrade(&self.inner),
                 state: Mutex::new(RunState {
                     state: "running",
+                    request: request.clone(),
                     target: target_snapshot,
                     cadence_ms,
                     duration_sec,
@@ -1371,6 +1767,9 @@ impl StabilityRuntime {
                     artifact_error_count: 0,
                     artifact_checks: 0,
                     render_faults: Vec::new(),
+                    runner_lease: retest.as_ref().map(|binding| binding.lease.clone()),
+                    render_fault_acknowledged: false,
+                    liveness_challenge: None,
                     tdr_policy,
                     on_abort,
                     validation,
@@ -1407,14 +1806,57 @@ impl StabilityRuntime {
                     report: None,
                 }),
             });
+            if let Some(binding) = retest.as_mut() {
+                *run.retained_flight.lock().map_err(|_| "retest flight storage failed")? = binding.flight.take();
+            }
             *slot = Some(run.clone());
-            (run, immediate_unavailable)
+            drop(flight_slot);
+            Ok((run, immediate_unavailable))
         };
+        // Cancel/revoke already takes the lease coordinator before `active`;
+        // preserve that order while binding the lease to the active slot.
+        let (run, immediate_unavailable) = if is_retest {
+            self.inner.leases.with_action(create_run)?
+        } else {
+            create_run()?
+        };
+
+        // The run is the unit of runner ownership: issue its lease while it is
+        // the active run, so a takeover can never race the issue. A fresh run
+        // id cannot be revoked; an error means the lease book is unsettled and
+        // the start fails closed instead of running unleased.
+        if !is_retest {
+            match self.inner.leases.issue(&run.id) {
+                Ok(lease) => {
+                    if let Ok(mut state) = run.state.lock() { state.runner_lease = Some(lease); }
+                }
+                Err(error) => {
+                    let _ = self.inner.finish(&run, "unavailable", Some(format!("runner lease refused: {error}")));
+                    return Err(format!("stability-run-start refused: {error}"));
+                }
+            }
+        }
 
         if immediate_unavailable {
             return Ok(self.inner.finish(&run, "unavailable", Some(IMMEDIATE_UNAVAILABLE.into())));
         }
 
+        // A retest run is only reserved here. The candidate must be applied
+        // and independently verified before any telemetry or workload starts.
+        if is_retest {
+            return Ok(self.inner.status_of(&run));
+        }
+
+        self.launch_window(&run)
+    }
+
+    /// Shared window setup for an ordinary run and a verified reserved retest.
+    /// The run's own state is the request source, so a later launch cannot
+    /// substitute a different cadence, duration or profile.
+    fn launch_window(&self, run: &Arc<Run>) -> Result<Value, String> {
+        let (request, autonomous, schedule_seed, duration_sec) = run.state.lock()
+            .map(|state| (state.request.clone(), state.autonomous, state.schedule_seed, state.duration_sec))
+            .map_err(|_| "Stability test lock failed")?;
         // Setup shares the tick gate with cancellation so a run cancelled
         // while the adapter/settings/WHEA/workload are opening cannot leak a
         // workload or a WHEA poll thread that finish already looked past.
@@ -1625,6 +2067,30 @@ impl StabilityRuntime {
         self.inner.finish(&run, "cancelled", Some("cancelled by user".into()))
     }
 
+    /// Cancel admission: a runner action that moves run state. A revoked or
+    /// takeover-owned run is refused with the typed stale-run error and its
+    /// state is untouched; status stays readable.
+    fn cancel_admitted(&self, run_id: Option<&str>, presented: Option<&RunnerLease>) -> Result<Value, String> {
+        self.inner.leases.with_action(|| {
+            let active_id = self.inner.active.lock().ok().and_then(|slot| slot.clone())
+                .map(|run| run.id.clone());
+            let id = run_id.filter(|id| !id.is_empty()).map(str::to_owned).or(active_id);
+            if let Some(lease) = presented {
+                self.inner.leases.validate(Some(lease)).map_err(|error| error.to_string())?;
+                if id.as_deref() != Some(lease.run_id.as_str()) {
+                    return Err(format!("stale-run:run-mismatch runId={}", lease.run_id));
+                }
+            }
+            if let Some(id) = &id {
+                self.inner.leases.validate_active(id, None).map_err(|error| error.to_string())?;
+            }
+            match id {
+                Some(id) => Ok(self.cancel(Some(&id))),
+                None => Ok(self.inner.pending_revert_report(None).unwrap_or(Value::Null)),
+            }
+        })
+    }
+
     /// Record a WebView2 process failure against the ACTIVE run and fail that
     /// window with reason `render-fault`.
     ///
@@ -1639,15 +2105,16 @@ impl StabilityRuntime {
     /// UI-process fault (WebView2 GPU/render process), so the taxonomy files it
     /// as an inconclusive host gap, while a real Display driver fault from the
     /// WHEA display lane stays fatal.
-    pub fn note_render_fault(&self, kind: &str) -> bool {
+    pub fn note_render_fault(&self, kind: &str) -> RenderFaultDisposition {
         let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
-            return false;
+            return RenderFaultDisposition::NoRun;
         };
-        let Ok(tick) = run.tick.lock() else { return false; };
+        let Ok(tick) = run.tick.lock() else { return RenderFaultDisposition::NoRun; };
         let at = self.inner.clock.now_ms();
-        {
-            let Ok(mut state) = run.state.lock() else { return false; };
-            if state.finished { return false; }
+        let at_ms = if at.is_finite() && at > 0.0 { at as u64 } else { 1 };
+        let challenge = {
+            let Ok(mut state) = run.state.lock() else { return RenderFaultDisposition::NoRun; };
+            if state.finished { return RenderFaultDisposition::NoRun; }
             let evidence = json!({"kind": kind, "at": at, "runId": run.id});
             state.render_faults.push(evidence.clone());
             state.abort_reason = Some("render-fault".into());
@@ -1658,12 +2125,78 @@ impl StabilityRuntime {
                 "runId": run.id,
                 "renderFaults": state.render_faults.clone(),
             });
-        }
+            // One challenge, bound to the run and to the lease generation the
+            // runner must present back. A run without a lease (a host that
+            // could not issue one) keeps the old fail-fast behavior.
+            state.liveness_challenge = state.runner_lease.clone().and_then(|lease|
+                self.inner.liveness.issue(&run.id, lease.generation, at_ms, at_ms));
+            state.liveness_challenge.clone()
+        };
         self.inner.publish(&run);
         drop(tick);
+        match challenge {
+            Some(challenge) => RenderFaultDisposition::Challenged(challenge),
+            None => {
+                let _ = self.inner.finish(&run, "aborted", Some("render-fault".into()));
+                RenderFaultDisposition::Finished
+            }
+        }
+    }
+
+    /// Validate a runner's liveness acknowledgement. The lease decides first:
+    /// a revoked or stale generation can never acknowledge, and a challenge
+    /// that already expired cannot be revived. An accepted ack only marks the
+    /// fault as acknowledged - it never clears the evidence and never turns the
+    /// window into a pass.
+    pub fn acknowledge_liveness(&self, ack: &LivenessAck) -> AckVerdict {
+        if self.inner.leases.validate(Some(&RunnerLease {
+            run_id: ack.run_id.clone(), generation: ack.generation,
+        })).is_err() {
+            return AckVerdict::Rejected(AckRejection::WrongGeneration);
+        }
+        let at = self.inner.clock.now_ms();
+        let at_ms = if at.is_finite() && at > 0.0 { at as u64 } else { 1 };
+        let verdict = self.inner.liveness.acknowledge(ack, at_ms);
+        if verdict.accepted() {
+            if let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) {
+                if run.id == ack.run_id {
+                    if let Ok(mut state) = run.state.lock() {
+                        state.render_fault_acknowledged = true;
+                        state.liveness_challenge = None;
+                    }
+                }
+            }
+        }
+        verdict
+    }
+
+    /// Finish the run whose liveness challenge expired (or was revoked).
+    /// False when the challenge was acknowledged first or no matching run is
+    /// active: a late ack can never reauthorize, a valid one is never killed.
+    pub fn finish_unresponsive_run(&self, run_id: &str) -> bool {
+        match self.inner.liveness.settlement() {
+            // A valid ack won the race: the run keeps its ownership.
+            Some(settlement) if settlement.acknowledged() => return false,
+            // Still pending: only the deadline may decide.
+            None if self.inner.liveness.pending().is_some() => return false,
+            _ => {}
+        }
+        let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        if run.id != run_id { return false; }
+        let acknowledged = run.state.lock().map(|state| state.render_fault_acknowledged).unwrap_or(true);
+        if acknowledged { return false; }
         let _ = self.inner.finish(&run, "aborted", Some("render-fault".into()));
         true
     }
+
+    /// The runner lease book shared with the host's bridge admission and
+    /// takeover worker.
+    pub fn leases(&self) -> RunnerLeases { self.inner.leases.clone() }
+
+    /// The liveness gate shared with the WebView fault path.
+    pub fn liveness(&self) -> LivenessGate { self.inner.liveness.clone() }
 
     pub fn shutdown(&self) {
         if let Some(run) = self.inner.active.lock().ok().and_then(|slot| slot.clone()) {
@@ -1789,6 +2322,13 @@ impl RuntimeInner {
         let workload_probe_bands = workload_count_opt(&workload, "workloadProbeBandsPerCheck")
             .unwrap_or(PROBE_BANDS_PER_CHECK as u64);
         let workload_probe_targets = workload_count(&workload, "workloadProbeVerificationTargets");
+        // One full (target, band) cycle: the coverage unit a rung must read.
+        let workload_probe_cycle = workload_count(&workload, "workloadProbeCycleSubmissions");
+        let workload_probe_cycle_checks = workload_count(&workload, "workloadProbeCycleChecks");
+        // Attribution of the first render-integrity failure (band probe vs
+        // exact-ALU oracle, target/band/tick). Absent on a clean run.
+        let workload_artifact_failure = workload.get("workloadArtifactFailure")
+            .filter(|value| value.is_object()).cloned();
         // Whether this allocation built the exact-ALU oracle. Absent on an idle
         // or legacy seam, which must read as "not measured", never as a pass.
         let workload_probe_compute_oracle = workload.get("workloadProbeComputeOracle")
@@ -1874,6 +2414,11 @@ impl RuntimeInner {
         status["workloadProbeBandsPerCheck"] = json!(workload_probe_bands);
         status["workloadProbeVerificationTargets"] = json!(workload_probe_targets);
         status["workloadProbeComputeOracle"] = json!(workload_probe_compute_oracle);
+        status["workloadProbeCycleSubmissions"] = json!(workload_probe_cycle);
+        status["workloadProbeCycleChecks"] = json!(workload_probe_cycle_checks);
+        if let Some(failure) = &workload_artifact_failure {
+            status["workloadArtifactFailure"] = failure.clone();
+        }
         // Publish Sysman and Display evidence; WHEA read failures warn separately.
         status["sysman"] = state.sysman.clone();
         status["driverFaultCount"] = json!(state.whea.get("displayFaultCount")
@@ -1882,6 +2427,12 @@ impl RuntimeInner {
         // Render-process evidence is part of the live status so the Auto-OC
         // runner can fail the row even when the workload counters stayed clean.
         status["renderFaults"] = Value::Array(state.render_faults.clone());
+        // Runner ownership is observable but never inheritable: the lease book
+        // refuses a revoked generation even if a reloaded renderer replays it.
+        status["runnerLease"] = state.runner_lease.as_ref()
+            .and_then(|lease| serde_json::to_value(lease).ok()).unwrap_or(Value::Null);
+        status["livenessChallenge"] = state.liveness_challenge.as_ref()
+            .and_then(|challenge| serde_json::to_value(challenge).ok()).unwrap_or(Value::Null);
         // Unit-explicit threshold evidence: the power gate says whether it was
         // compared in watts or skipped, and every gate names its units.
         status["thresholdUnits"] = state.threshold_units.clone();
@@ -1997,7 +2548,7 @@ impl RuntimeInner {
             // the next tick must finish with `render-fault` (a UI-process
             // gap, never a display driver failure), never race the duration
             // check into a clean completion.
-            if !state.render_faults.is_empty() {
+            if !state.render_faults.is_empty() && !state.render_fault_acknowledged {
                 return TickOutcome::Finish("aborted", Some("render-fault".into()));
             }
             (state.finished, state.started_ms, state.duration_sec, state.cadence_ms,
@@ -2596,6 +3147,10 @@ impl RuntimeInner {
                 // device key became unresolvable and no other evidence lane
                 // (WHEA/Sysman/counters) fired.
                 "tdrCount":state.tdr_count,
+                // Render faults are host evidence: the ack only suppresses
+                // the forced abort, so the taxonomy still sees them and can
+                // never call such a window a pass.
+                "renderFaultCount":state.render_faults.len(),
                 "allocationComplete":state.vram_allocation_complete,
                 "outcomeHint":outcome,
                 "cancelled":outcome=="cancelled",
@@ -2939,6 +3494,16 @@ impl RuntimeInner {
                     json!(workload_count(&workload_snapshot, "workloadProbeInterval")));
                 map.insert("workloadProbeWaitMsMax".into(),
                     json!(workload_count(&workload_snapshot, "workloadProbeWaitMsMax")));
+                map.insert("workloadProbeCycleSubmissions".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeCycleSubmissions")));
+                map.insert("workloadProbeCycleChecks".into(),
+                    json!(workload_count(&workload_snapshot, "workloadProbeCycleChecks")));
+                // First render-integrity failure attribution: band probe vs
+                // exact-ALU oracle, with target/band/tick for a band failure.
+                if let Some(failure) = workload_snapshot.get("workloadArtifactFailure")
+                    .filter(|value| value.is_object()) {
+                    map.insert("workloadArtifactFailure".into(), failure.clone());
+                }
                 // The submit thread's own explanation of why it stopped (a
                 // failed device creation, an HLSL compile, a lost query).
                 // Without it a persisted report carried `workloadErrors: 1` and
@@ -2997,6 +3562,11 @@ impl RuntimeInner {
                         .unwrap_or(PROBE_BANDS_PER_CHECK as u64),
                     "verificationTargets": workload_count_opt(&workload_snapshot, "workloadProbeVerificationTargets")
                         .unwrap_or(0),
+                    // One full (target, band) cycle: submissions and the
+                    // checks that read every pair once. A rung window below
+                    // this is low coverage, not a pass.
+                    "cycleSubmissions": workload_count(&workload_snapshot, "workloadProbeCycleSubmissions"),
+                    "cycleChecks": workload_count(&workload_snapshot, "workloadProbeCycleChecks"),
                     // The compute-side contract, additive next to the memory
                     // side: "exact-alu" says the integer oracle ran and matched
                     // byte-exactly, "not-measured" says it did not run and a
@@ -3063,7 +3633,12 @@ impl RuntimeInner {
                 if state.report.is_some() { state.report = Some(report.clone()); }
             }
         }
-        let append_error = if report.is_null() {
+        // A retest's report is evidence held privately until settlement; it
+        // is persisted only after the committed marker (or a settled restore).
+        let is_retest = run.retained_flight.lock().map(|flight| flight.is_some()).unwrap_or(true);
+        let append_error = if is_retest {
+            None
+        } else if report.is_null() {
             Some("Invalid stability report".to_owned())
         } else {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reports.append(&report)))
@@ -3102,6 +3677,10 @@ impl RuntimeInner {
             workload_submits, workload_errors, workload_thread_finished, workload_draws, workload_copies,
             engine_suffix, node_suffix, error_suffix);
 
+        // A retest keeps its run, lease and flight until settlement. The
+        // window report is evidence, never a committed retest claim, so it is
+        // stored but not published here.
+        if is_retest { return report; }
         self.publish_terminal(run, &report);
         // Transition active -> reverting atomically: hold the active lock,
         // set the flight gate, then clear the slot. A start that loses the
@@ -3346,6 +3925,30 @@ fn start_payload(channel: &str, args: &Value) -> Result<Value, String> {
         None | Some(WireValue::Undefined) => Ok(json!({})),
         Some(value) => value.into_json(),
     }
+}
+
+/// The liveness ack payload: one object `{challengeId, runId, generation}`.
+fn liveness_ack_arg(args: &Value) -> Result<LivenessAck, String> {
+    let WireValue::Array(items) = wire::decode(args)? else { return Err("Expected argument array".into()); };
+    if items.len() != 1 { return Err("stability-run-liveness-ack takes one acknowledgement".into()); }
+    let value = items.into_iter().next().unwrap_or(WireValue::Undefined).into_json()?;
+    LivenessAck::parse(&value)
+}
+
+fn cancel_args(args: &Value) -> Result<(Option<String>, Option<RunnerLease>), String> {
+    let WireValue::Array(items) = wire::decode(args)? else { return Err("Expected argument array".into()); };
+    if items.len() > 2 { return Err("stability-run-cancel takes at most two arguments".into()); }
+    let run_id = match items.first() {
+        None | Some(WireValue::Undefined) | Some(WireValue::Null) => None,
+        Some(WireValue::String(value)) => Some(value.clone()),
+        _ => return Err("stability-run-cancel: run id must be a string".into()),
+    };
+    let options = match items.get(1) {
+        None | Some(WireValue::Undefined) => None,
+        Some(value) => Some(value.clone().into_json().map_err(|_| "stale-run:lease-missing runId=unknown".to_owned())?),
+    };
+    let lease = super::tuning_takeover::runner_action_lease(options.as_ref())?;
+    Ok((run_id, lease))
 }
 
 fn run_id_arg(channel: &str, args: &Value) -> Result<Option<String>, String> {
@@ -4770,31 +5373,132 @@ mod tests {
     }
 
     #[test]
-    fn a_webview_process_fault_fails_an_active_run_with_render_fault_evidence() {
+    fn a_webview_process_fault_challenges_the_runner_and_keeps_the_fault_as_evidence() {
         let h = default_harness();
         let started = h.runtime.start(&start_payload(500, 30)).unwrap();
-        let run_id = started["runId"].clone();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
         assert_eq!(started["state"], json!("running"));
+        let lease = started["runnerLease"].clone();
+        assert_eq!(lease["runId"], json!(run_id));
 
-        // The event carries the active run id and a timestamp; it must fail the
-        // run even though the workload counters are clean.
-        assert!(h.runtime.note_render_fault("gpu-process-exited"));
+        // The fault is recorded and a run/generation-bound challenge goes out;
+        // the fault alone does not fail the run.
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        assert_eq!(challenge.run_id, run_id);
+        assert_eq!(challenge.generation, lease["generation"].as_u64().unwrap());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+
+        // A forged ack is rejected and authorizes nothing.
+        let forged = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation + 1 };
+        assert!(!h.runtime.acknowledge_liveness(&forged).accepted());
+
+        // The valid ack proves liveness only: the fault remains evidence and
+        // the normal classifier still decides the window.
+        let ack = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation };
+        assert_eq!(h.runtime.acknowledge_liveness(&ack), AckVerdict::Accepted);
+        // A second ack cannot revive the settled challenge.
+        assert_eq!(h.runtime.acknowledge_liveness(&ack),
+            AckVerdict::Rejected(AckRejection::AlreadySettled));
+
+        h.runtime.cancel(Some(&run_id));
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
+        assert_eq!(report["renderFaults"][0]["runId"], json!(run_id));
+        assert!(report["renderFaults"][0]["at"].as_f64().is_some());
+        // The ack never turned the fault into a pass: the taxonomy files it as
+        // a host measurement gap, not a driver failure.
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+    }
+
+    #[test]
+    fn an_acknowledged_render_fault_can_complete_but_never_passes() {
+        // The ack suppresses the forced abort, not the evidence: a run that
+        // reaches its duration after the ack completes, yet the render fault
+        // keeps the window inconclusive and abortReason aligned with it.
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(100, 1)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        let ack = LivenessAck { challenge_id: challenge.challenge_id.clone(),
+            run_id: run_id.clone(), generation: challenge.generation };
+        assert_eq!(h.runtime.acknowledge_liveness(&ack), AckVerdict::Accepted);
+        h.spawner.run_all();
+        let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
+        // The run really completed (the ack was honored)...
+        assert_eq!(report["reason"], Value::Null, "{report}");
+        // ...but a render fault is never a pass, and the abort reason it
+        // carries is filed by the taxonomy instead of being unattributed.
+        assert_ne!(report["outcome"], json!("passed"), "{report}");
+        assert_eq!(report["outcome"], json!("warning"), "{report}");
+        assert_eq!(report["abortReason"], json!("render-fault"), "{report}");
+        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
+        assert!(report["verdictReasons"].as_array().unwrap().iter()
+            .any(|reason| reason["code"] == json!("render-fault")), "{report}");
+    }
+
+    #[test]
+    fn cancel_presented_lease_fences_stale_or_malformed_actions() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let lease = started["runnerLease"].clone();
+        let payload = |lease: Value| wire::encode_json(&json!([run_id, {"runnerLease": lease}])).unwrap();
+        h.runtime.leases().issue("other-run").unwrap();
+        for invalid in [json!({"runId":run_id,"generation":999}), json!({"runId":run_id}),
+            json!({"runId":run_id,"generation":0}), json!({"runId":"other-run","generation":1})] {
+            let error = h.runtime.handle("stability-run-cancel", &payload(invalid)).unwrap_err();
+            assert!(error.starts_with("stale-run:"), "{error}");
+            assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["state"], json!("running"));
+        }
+        assert_eq!(h.runtime.handle("stability-run-cancel", &payload(lease)).unwrap()["outcome"], json!("cancelled"));
+    }
+
+    #[test]
+    fn a_revoked_run_may_observe_status_but_never_cancel() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let lease = started["runnerLease"].clone();
+        h.runtime.leases().revoke(&run_id, "liveness-timeout", 1).unwrap();
+        // Status stays observable during the takeover...
+        assert_eq!(h.runtime.status(Some(&run_id)).unwrap()["runId"], json!(run_id));
+        // ...but cancel moves run state and is refused with no side effect.
+        let error = h.runtime.handle("stability-run-cancel",
+            &wire::encode_json(&json!([run_id])).unwrap()).unwrap_err();
+        assert!(error.starts_with("stale-run:"), "{error}");
+        let error = h.runtime.handle("stability-run-cancel",
+            &wire::encode_json(&json!([run_id, {"runnerLease": lease}])).unwrap()).unwrap_err();
+        assert!(error.starts_with("stale-run:revoked"), "{error}");
+        assert!(h.runtime.status(Some(&run_id)).is_some(), "the run was not cancelled");
+    }
+
+    #[test]
+    fn an_unacknowledged_render_fault_blocks_until_the_takeover_finishes_it() {
+        let h = default_harness();
+        let started = h.runtime.start(&start_payload(500, 30)).unwrap();
+        let run_id = started["runId"].as_str().unwrap().to_owned();
+        let challenge = match h.runtime.note_render_fault("gpu-process-exited") {
+            RenderFaultDisposition::Challenged(challenge) => challenge,
+            other => panic!("expected a liveness challenge, got {other:?}"),
+        };
+        // Still pending: the run is not silently finished and not silently resumed.
+        assert!(!h.runtime.finish_unresponsive_run(&run_id));
+        // The 2 s deadline expires; only then does the takeover finisher end it.
+        assert!(h.runtime.liveness().expire(&challenge.challenge_id, u64::MAX));
+        assert!(h.runtime.finish_unresponsive_run(&run_id));
         let report = h.reports.reports.lock().unwrap().last().cloned().unwrap();
         assert_eq!(report["outcome"], json!("aborted"));
-        // A UI-process fault names itself, never the display driver.
         assert_eq!(report["reason"], json!("render-fault"));
-        assert_eq!(report["abortReason"], json!("render-fault"));
-        // ... and the taxonomy files it as a host measurement gap, not fatal.
-        assert_eq!(report["verdictClass"], json!("inconclusive"), "{report}");
-        assert_eq!(report["renderFaults"][0]["kind"], json!("gpu-process-exited"));
-        assert_eq!(report["renderFaults"][0]["runId"], run_id);
-        assert!(report["renderFaults"][0]["at"].as_f64().is_some());
-        assert_eq!(report["probeCoverage"]["windowSec"], json!(30.0));
-
         // No run is active now: an idle process failure is a host notice only.
-        assert!(!h.runtime.note_render_fault("gpu-process-exited"));
-        h.spawner.run_all();
-        assert_eq!(h.reports.reports.lock().unwrap().len(), 1);
+        assert_eq!(h.runtime.note_render_fault("gpu-process-exited"), RenderFaultDisposition::NoRun);
     }
 
     #[test]
@@ -4870,11 +5574,13 @@ mod tests {
             "workloadProbeInFlight", "workloadProbeWaitMs",
             "workloadProbeInterval", "workloadProbeWaitMsMax",
             "workloadProbeMode", "workloadProbeLagSubmissions", "workloadProbeBandsPerCheck",
-            "workloadProbeVerificationTargets", "workloadProbeComputeOracle",
+            "workloadProbeVerificationTargets", "workloadProbeCycleSubmissions",
+            "workloadProbeCycleChecks", "workloadProbeComputeOracle",
             "loadProfile", "workloadProfile", "workloadLevel", "workloadLevelTicks",
             "workloadCycleMs", "workloadPlanIntensity", "curveCoverage", "curveSamples",
             "vramTempSource", "vramTempC",
             "sysman", "driverFaultCount", "displayFaults", "renderFaults",
+            "runnerLease", "livenessChallenge",
             "thresholdBreaches", "thresholds", "thresholdLimits", "thresholdSources",
             "thresholdFallback", "thresholdFallbacks", "thresholdUnits", "powerThreshold",
             "telemetryStatus", "telemetryReason",
@@ -8139,6 +8845,493 @@ mod tests {
             Ok(_) => panic!("the recovery was admitted while the gate was already owned"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn private_retest_admission_retains_the_exact_flight_and_validates_binding() {
+        let h = default_harness();
+        let other = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        let _other_lease = other.runtime.leases().issue("retest-run").unwrap();
+        let payload = abort_payload("none", false);
+        assert!(!StabilityRuntime::should_handle("stability-run-start-private", false));
+
+        assert!(super::super::recovery_transaction::admit_retest_stability(&other.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).is_err(), "foreign runtime");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &RecoveryOwner::InteractiveReset,
+            "gpu-a", "retest-run", &lease).is_err(), "wrong owner");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-b", "retest-run", &lease).is_err(), "wrong device");
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "other-run", &lease).is_err(), "wrong run identity");
+        let stale = RunnerLease { generation: lease.generation + 1, ..lease.clone() };
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &stale).is_err(), "wrong generation");
+        assert!(flight.is_some(), "every refusal returns the same owned flight");
+        assert!(h.runtime.status(None).is_none());
+        assert!(h.runtime.start(&payload).is_err(), "ordinary admission cannot bypass the flight");
+
+        let status = super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        assert_eq!(status["runId"], json!("retest-run"));
+        assert!(flight.is_none(), "the installed run owns the original guard");
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
+        assert!(run.retained_flight.lock().unwrap().is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.start(&payload).is_err());
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload, &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).is_err(), "no duplicate admission");
+        let mut foreign_flight = Some(other.runtime.begin_external_recovery(owner.clone()).unwrap());
+        assert!(super::super::recovery_transaction::admit_retest_stability(&h.runtime, &payload,
+            &mut foreign_flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(foreign_flight.is_some(), "duplicate refusal does not consume another flight");
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        assert_eq!(h.runtime.cancel(None)["outcome"], json!("cancelled"));
+        assert!(h.runtime.inner.active.lock().unwrap().is_some(), "unfinished settlement keeps active");
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+
+        // The fake does not implement settlement; explicitly dispose its
+        // in-memory fixture without claiming a hardware recovery.
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn private_retest_refuses_a_changed_device_or_revoked_lease_without_consuming_flight() {
+        let h = harness(Some(target("gpu-b")), |_| good_sample(), json!({}), None,
+            json!({"available":true,"checked":true,"errorCount":0,"error":null}), None);
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        let payload = abort_payload("none", false);
+        assert!(super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &payload, &mut flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(flight.is_some());
+        assert!(h.runtime.status(None).is_none());
+        h.runtime.leases().revoke("retest-run", "takeover", 1).unwrap();
+        assert!(super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &payload, &mut flight, &owner, "gpu-a", "retest-run", &lease).is_err());
+        assert!(flight.is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn private_retest_cannot_publish_success_before_settlement() {
+        let tuning = FakeTuningSafety::new();
+        let h = harness_with_tuning(tuning.clone());
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
+        let status = h.runtime.inner.finish(&run, "completed", None);
+        assert_ne!(status["outcome"], json!("passed"));
+        // The window verdict is private evidence: no report is persisted and
+        // no retest success is claimed before settlement.
+        assert!(tuning.recorded().is_empty());
+        assert!(h.reports.reports.lock().unwrap().is_empty());
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_some());
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn private_retest_waits_for_verified_candidate_before_starting_workload() {
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        assert_eq!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst), 0,
+            "a reserved retest must not start its workload before candidate read-back");
+        let run = h.runtime.inner.active.lock().unwrap().clone().unwrap();
+        *h.runtime.inner.active.lock().unwrap() = None;
+        run.retained_flight.lock().unwrap().take();
+    }
+
+    #[test]
+    fn retest_apply_keeps_writer_admission_and_flight_on_failure() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(
+            &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+            "gpu-a", "retest-run", &lease).unwrap();
+        let result = h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease, |_permit| {
+            assert!(process_tuning_admissions().admit().is_err());
+            assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+            assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+            Err::<(), String>("fake setter failure".into())
+        });
+        assert!(result.is_err());
+        assert!(process_tuning_admissions().draining());
+        assert!(h.runtime.inner.active.lock().unwrap().is_some());
+        assert!(h.runtime.inner.active.lock().unwrap().as_ref().unwrap()
+            .retest_writer_admission.lock().unwrap().is_some());
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease,
+            |_permit| Ok(())).is_err(), "a failed apply cannot be dispatched twice");
+        let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+        run.retained_flight.lock().unwrap().take();
+        process_tuning_admissions().cancel_drain().unwrap();
+    }
+
+    static RETEST_APPLY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn retest_recovery_closes_writer_admission_before_owning_the_flight() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let admissions = WriteAdmissions::new();
+        let flight = h.runtime.begin_retest_recovery_using(RecoveryOwner::BootRecovery, &admissions).unwrap();
+        assert!(admissions.admit().is_err());
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        drop(flight);
+        // The drain stays closed until settlement reopens it; it is never
+        // silently reopened by dropping a guard.
+        assert!(admissions.draining());
+        assert!(admissions.admit().is_err());
+        admissions.cancel_drain().unwrap();
+        assert!(admissions.admit().is_ok());
+    }
+
+    #[test]
+    fn retained_retest_fake_apply_refuses_failures_without_a_second_turn() {
+        use super::super::{recovery_transaction::{apply_retest_candidate_under_gates, RetestCandidateHardware},
+            tuning_checkpoint::{self, Axis, AxisRead, RawTuple}, tuning_recovery::HeldWriteGates};
+        use std::{cell::Cell, collections::BTreeMap};
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        struct Reader(RawTuple);
+        impl tuning_checkpoint::TupleReader for Reader {
+            fn read_complete_tuple(&mut self) -> Result<RawTuple, String> { Ok(self.0.clone()) }
+        }
+        struct Windows;
+        impl tuning_checkpoint::StabilityWindowRunner for Windows {
+            fn run_qualifying_window(&mut self, identity: &tuning_checkpoint::CheckpointIdentity,
+                binding: &tuning_checkpoint::CheckpointBinding, axes: &std::collections::BTreeSet<Axis>)
+                -> Result<tuning_checkpoint::StabilityWindow, String> {
+                let facts = tuning_checkpoint::HostWindowFacts {
+                    window_id: "window-1".into(), identity: identity.clone(), binding: binding.clone(),
+                    observed_axes: axes.clone(), required_axes: axes.clone(), artifact_checks: 12,
+                    required_artifact_checks: 1, whea_available: true, other_coverage_complete: true,
+                    duration_ms: 30_000, required_duration_ms: 30_000, started_at_ms: 1000, finished_at_ms: 31_000,
+                };
+                tuning_checkpoint::qualify_host_window(facts, &json!({"sampleCount":10,"workloadEvidence":true,
+                    "artifactChecks":12,"wheaAvailable":true})).map_err(|error| error.to_string())
+            }
+        }
+        struct Fake<'a> {
+            store: &'a tuning_checkpoint::TuningCheckpointStore, writes: usize, reads: usize, fail: bool, mismatch: bool,
+            values: BTreeMap<Axis, f64>,
+        }
+        impl RetestCandidateHardware for Fake<'_> {
+            fn apply_patch(&mut self, patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                let document = self.store.inspect_retest_document()?;
+                assert_eq!(document.document.retest.unwrap().transaction.unwrap().phase,
+                    tuning_checkpoint::RetestPhase::Applying, "setter preceded durable intent");
+                assert!(patch.get("vramFreqOffsetGts").is_none());
+                self.writes += 1;
+                Ok(json!({"result":{"ok":true,"perControl":{
+                    "powerLimitW":{"ok":!self.fail},"gpuFreqOffsetMhz":{"ok":true}}}}))
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                self.reads += 1;
+                let value = if self.mismatch && axis == Axis::Core { Some(-1.0) }
+                    else { self.values.get(&axis).copied() };
+                Ok(AxisRead::scalar(axis, value))
+            }
+        }
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        for scenario in ["success", "setter", "readback"] {
+            let h = default_harness();
+            let owner = RecoveryOwner::BootRecovery;
+            let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+            let lease = h.runtime.leases().issue("retest-run").unwrap();
+            super::super::recovery_transaction::admit_retest_stability(
+                &h.runtime, &abort_payload("none", false), &mut flight, &owner,
+                "gpu-a", "retest-run", &lease).unwrap();
+            let before = RawTuple { power_limit_raw: Some(100.0), core_offset_mhz: Some(20.0),
+                vram_freq_raw: Some(125.0), retained_axes: [Axis::Power, Axis::Core, Axis::Vram].into(),
+                ..RawTuple::default() };
+            let candidate = RawTuple { core_offset_mhz: Some(50.0), ..before.clone() };
+            let root = std::env::temp_dir().join(format!("arc-retest-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&root).unwrap();
+            let _temp = Temp(root.clone());
+            let store = tuning_checkpoint::TuningCheckpointStore::new(root).unwrap();
+            let identity = tuning_checkpoint::CheckpointIdentity { device_key: "gpu-a".into(),
+                capability_fingerprint: "a".repeat(64), unit_fingerprint: "b".repeat(64) };
+            let mut binding = tuning_checkpoint::CheckpointBinding { run_id: "retest-run".into(),
+                session_id: "test-session".into(), session_epoch: 1, write_generation: 0 };
+            store.capture_pre_sweep(&identity, &binding, &before, 10).unwrap();
+            let write = store.begin_write(tuning_checkpoint::BeginWriteRequest {
+                axes: candidate.retained_axes.clone(), target: candidate.clone(), reason: "test".into(),
+                binding: binding.clone(), at_ms: 100,
+            }).unwrap();
+            store.complete_write(&write, tuning_checkpoint::WriteOutcome::Completed, Some(&candidate), 200).unwrap();
+            binding.write_generation = 1;
+            let checkpoint = tuning_checkpoint::run_candidate(&store, &mut Reader(candidate.clone()), &mut Windows,
+                &identity, &binding, 1, "checkpoint-1", 1000).unwrap();
+            store.publish(&checkpoint).unwrap();
+            let migrated = store.migrate_retest_schema(&store.inspect_retest_document().unwrap()).unwrap();
+            let recovery = tuning_checkpoint::RetestRecoveryProvenance {
+                recovery_kind: tuning_checkpoint::RecoveryKind::Journal,
+                recovery_run_id: Some("retest-run".into()),
+                recovery_outcome: tuning_checkpoint::RecoveryOutcome::Restored,
+                verified_target_digest: before.digest(), device_key: "gpu-a".into(),
+                host_session_id: "test-session".into(), host_session_epoch: 1, write_generation: 1,
+            };
+            let intent = store.begin_retest(&migrated, "txn", "offer", "revision", &binding,
+                &recovery, &mut Reader(before.clone()), 32_000).unwrap();
+            let fifo_turns = Cell::new(0);
+            let mut hardware = Fake { store: &store, writes: 0, reads: 0,
+                fail: scenario == "setter", mismatch: scenario == "readback",
+                values: [(Axis::Power,100.0),(Axis::Core,50.0),(Axis::Vram,125.0)].into() };
+            let result = h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease, |permit| {
+                let applying = store.transition_retest(&intent, tuning_checkpoint::RetestPhase::Applying)?;
+                fifo_turns.set(fifo_turns.get() + 1);
+                assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+                assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+                apply_retest_candidate_under_gates(permit, &mut hardware,
+                    HeldWriteGates::held_by_gate_owner(), &before, &candidate)?;
+                store.transition_retest(&applying, tuning_checkpoint::RetestPhase::Running)?;
+                Ok(())
+            });
+            match scenario {
+                "success" => assert!(result.is_ok(), "{result:?}"),
+                "setter" => assert!(result.unwrap_err().contains("setter")),
+                _ => assert!(result.unwrap_err().contains("mismatch")),
+            }
+            let persisted = store.inspect_retest_document().unwrap();
+            assert_eq!(persisted.document.retest.unwrap().transaction.unwrap().phase,
+                if scenario == "success" { tuning_checkpoint::RetestPhase::Running }
+                else { tuning_checkpoint::RetestPhase::Applying });
+            assert_eq!(fifo_turns.get(), 1);
+            assert_eq!(hardware.writes, 1);
+            assert_eq!(hardware.reads, if scenario == "success" { 3 } else if scenario == "setter" { 0 } else { 2 });
+            assert_eq!(h.workload.as_ref().unwrap().starts.load(Ordering::SeqCst), 0);
+            assert!(h.runtime.inner.active.lock().unwrap().is_some());
+            assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner));
+            assert!(process_tuning_admissions().draining());
+            let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+            run.retained_flight.lock().unwrap().take();
+            process_tuning_admissions().cancel_drain().unwrap();
+        }
+    }
+
+    fn reserve_retest(h: &Harness, owner: &RecoveryOwner) -> RunnerLease {
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(&h.runtime,
+            &abort_payload("none", false), &mut flight, owner, "gpu-a", "retest-run", &lease).unwrap();
+        h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", owner, &lease, |_| Ok(())).unwrap();
+        lease
+    }
+
+    #[test]
+    fn reserved_retest_window_requires_a_verified_apply_and_runs_once() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let mut flight = Some(h.runtime.begin_external_recovery(owner.clone()).unwrap());
+        let lease = h.runtime.leases().issue("retest-run").unwrap();
+        super::super::recovery_transaction::admit_retest_stability(&h.runtime,
+            &abort_payload("none", false), &mut flight, &owner, "gpu-a", "retest-run", &lease).unwrap();
+        assert!(h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).is_err(),
+            "the window cannot start before the candidate was applied and verified");
+        h.runtime.with_reserved_retest_apply("retest-run", "gpu-a", &owner, &lease, |_| Ok(())).unwrap();
+        assert!(h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).is_ok());
+        assert!(h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).is_err(),
+            "no duplicate window");
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        h.spawner.run_all();
+        assert_eq!(h.runtime.status(Some("retest-run")).unwrap()["state"], json!("completed"));
+        assert!(h.runtime.inner.active.lock().unwrap().is_some(), "the run is retained for settlement");
+        let settled = h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Err::<(), String>("fixture cleanup".into()), || Ok(()));
+        assert!(settled.is_err());
+    }
+
+    #[test]
+    fn retest_success_commits_before_releasing_and_never_restores() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let lease = reserve_retest(&h, &owner);
+        h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).unwrap();
+        h.spawner.run_all();
+        let committed = std::cell::Cell::new(false);
+        let result = h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |status| {
+                assert_eq!(status["state"], json!("completed"));
+                assert!(h.runtime.inner.active.lock().unwrap().is_some(), "run not released before commit");
+                assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_some(), "flight not released before commit");
+                assert!(h.runtime.leases().validate(Some(&lease)).is_ok(), "lease not released before commit");
+                assert!(process_tuning_admissions().admit().is_err());
+                assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+                assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+                committed.set(true);
+                Ok("marker")
+            },
+            || panic!("success must never restore"));
+        assert!(matches!(result, Ok(RetestSettlement::Committed("marker"))));
+        assert!(committed.get());
+        assert!(h.runtime.inner.active.lock().unwrap().is_none());
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none());
+        assert!(h.runtime.leases().validate(Some(&lease)).is_err(), "the settled lease is retired");
+        assert!(!process_tuning_admissions().draining(), "writers reopen only after release");
+        assert!(h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Ok(()), || panic!("no duplicate restore")).is_err());
+    }
+
+    #[test]
+    fn retest_failure_restores_only_the_captured_tuple_then_releases() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let lease = reserve_retest(&h, &owner);
+        h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).unwrap();
+        h.spawner.run_all();
+        let captured = json!({"powerLimitW": 100.0, "gpuFreqOffsetMhz": 20.0, "vramFreqOffsetGts": 125.0});
+        let restored = std::cell::RefCell::new(Value::Null);
+        let result = h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Err::<(), String>("commit write failed".into()),
+            || {
+                assert!(process_tuning_admissions().admit().is_err());
+                assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+                assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_some(),
+                    "the finalizer holds the same flight");
+                *restored.borrow_mut() = captured.clone();
+                Ok(())
+            });
+        assert!(result.unwrap_err().contains("captured pre-retest tuple was restored"));
+        assert_eq!(*restored.borrow(), captured, "only the freshly captured tuple was restored");
+        assert!(h.runtime.inner.active.lock().unwrap().is_none());
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none());
+        assert!(h.runtime.leases().validate(Some(&lease)).is_err());
+        assert!(!process_tuning_admissions().draining());
+    }
+
+    #[test]
+    fn an_unverified_retest_restore_keeps_ownership_and_blocks_a_second_settlement() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let lease = reserve_retest(&h, &owner);
+        h.runtime.start_reserved_retest_window("retest-run", "gpu-a", &owner, &lease).unwrap();
+        h.spawner.run_all();
+        let result = h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Err::<(), String>("commit uncertain".into()),
+            || Err("read-back mismatch on core".into()));
+        assert!(result.unwrap_err().contains("restore is unverified"));
+        assert!(h.runtime.inner.active.lock().unwrap().is_some(), "evidence stays installed");
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.leases().validate(Some(&lease)).is_ok(), "lease kept for reconciliation");
+        assert!(process_tuning_admissions().draining(), "writers stay blocked");
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+        assert!(h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Ok(()), || Ok(())).is_err(), "no duplicate settlement");
+        let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+        run.retained_flight.lock().unwrap().take();
+        process_tuning_admissions().cancel_drain().unwrap();
+    }
+
+    #[test]
+    fn pre_window_restore_settles_then_releases_and_reopens_writers() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let lease = reserve_retest(&h, &owner);
+        // The full settlement cannot run before a window exists - the exact
+        // gap this pre-window settlement closes.
+        assert!(h.runtime.settle_reserved_retest("retest-run", "gpu-a", &owner, &lease,
+            |_| Ok(()), || panic!("no window, no full settlement")).is_err());
+        let restored = std::cell::Cell::new(false);
+        h.runtime.settle_reserved_retest_before_window("retest-run", "gpu-a", &owner, &lease, || {
+            // The restore runs while the same flight, run and lease are held.
+            assert!(process_tuning_admissions().admit().is_err());
+            assert!(h.runtime.begin_external_recovery(RecoveryOwner::InteractiveReset).is_err());
+            assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_some());
+            restored.set(true);
+            Ok(())
+        }).unwrap();
+        assert!(restored.get());
+        assert!(h.runtime.inner.active.lock().unwrap().is_none());
+        assert!(h.runtime.inner.revert_in_flight.lock().unwrap().is_none());
+        assert!(h.runtime.leases().validate(Some(&lease)).is_err(), "the settled lease is retired");
+        assert!(!process_tuning_admissions().draining(), "writers reopen only after release");
+        // The settlement is one-shot: a second restore is refused.
+        assert!(h.runtime.settle_reserved_retest_before_window("retest-run", "gpu-a", &owner, &lease,
+            || panic!("no second restore")).is_err());
+    }
+
+    #[test]
+    fn an_unverified_pre_window_restore_keeps_ownership_and_blocks() {
+        let _serial = RETEST_APPLY_TEST_LOCK.lock().unwrap();
+        let h = default_harness();
+        let owner = RecoveryOwner::BootRecovery;
+        let lease = reserve_retest(&h, &owner);
+        let error = h.runtime.settle_reserved_retest_before_window("retest-run", "gpu-a", &owner, &lease,
+            || Err("read-back mismatch on core".into())).unwrap_err();
+        assert!(error.contains("restore is unverified"), "{error}");
+        assert!(h.runtime.inner.active.lock().unwrap().is_some(), "evidence stays installed");
+        assert_eq!(*h.runtime.inner.revert_in_flight.lock().unwrap(), Some(owner.clone()));
+        assert!(h.runtime.leases().validate(Some(&lease)).is_ok(), "lease kept for reconciliation");
+        assert!(process_tuning_admissions().draining(), "writers stay blocked");
+        assert!(h.runtime.start(&abort_payload("none", false)).is_err());
+        assert!(h.runtime.settle_reserved_retest_before_window("retest-run", "gpu-a", &owner, &lease,
+            || Ok(())).is_err(), "no duplicate settlement");
+        let run = h.runtime.inner.active.lock().unwrap().take().unwrap();
+        run.retained_flight.lock().unwrap().take();
+        process_tuning_admissions().cancel_drain().unwrap();
+    }
+
+    #[test]
+    fn retest_ownership_is_free_only_without_a_run_or_flight() {
+        let h = default_harness();
+        assert!(h.runtime.retest_ownership_free());
+        let flight = h.runtime.begin_external_recovery(RecoveryOwner::BootRecovery).unwrap();
+        assert!(!h.runtime.retest_ownership_free(), "a held flight is not free");
+        drop(flight);
+        assert!(h.runtime.retest_ownership_free());
+        h.runtime.start(&abort_payload("none", false)).unwrap();
+        assert!(!h.runtime.retest_ownership_free(), "an active run is not free");
+        h.runtime.shutdown();
+        h.spawner.run_all();
+    }
+
+    #[test]
+    fn writer_admission_blocks_dispatch_and_counts_until_return() {
+        let admissions = WriteAdmissions::new();
+        let mut writes = 0;
+        with_tuning_writer(&admissions, || {
+            assert_eq!(admissions.admitted(), 1);
+            assert!(admissions.begin_drain());
+            assert!(with_tuning_writer(&admissions, || { writes += 1; Ok(()) }).is_err());
+            assert_eq!(writes, 0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(admissions.admitted(), 0);
+        admissions.cancel_drain().unwrap();
+        with_tuning_writer(&admissions, || { writes += 1; Ok(()) }).unwrap();
+        assert_eq!(writes, 1);
+        let _ = std::panic::catch_unwind(|| {
+            let _: Result<(), String> = with_tuning_writer(&admissions, || panic!("writer panic"));
+        });
+        assert_eq!(admissions.admitted(), 0, "a panicking writer cannot strand the drain count");
     }
 
     impl TdrSource for Arc<RacingTdrSource> {

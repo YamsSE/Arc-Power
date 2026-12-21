@@ -1658,6 +1658,11 @@ pub struct WorkloadHealth {
     tdr_count: AtomicU64,
     artifact_error_count: AtomicU64,
     artifact_checks: AtomicU64,
+    /// Structured attribution of the FIRST render-integrity failure: which
+    /// half failed (lagged band probe / exact-ALU oracle), the mismatched byte
+    /// counts, and for a band failure the target, band start and tick. Kept as
+    /// the first failure so a later clean check never erases the evidence.
+    artifact_failure: Mutex<Option<Value>>,
     /// Times the device stopped retiring work (event query never completed).
     hang_count: AtomicU64,
     /// True while the submit thread is inside a probe readback's `Map`. The
@@ -1709,6 +1714,19 @@ impl WorkloadHealth {
     /// Records one render-integrity mismatch and returns the new total.
     pub fn record_artifact_mismatch(&self) -> u64 {
         self.artifact_error_count.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Keeps the FIRST render-integrity failure's attribution. Later failures
+    /// (or a clean check) never overwrite it: the first is the one the abort
+    /// raced, and a report must not lose it.
+    pub fn record_artifact_failure(&self, failure: Value) {
+        if let Ok(mut slot) = self.artifact_failure.lock() {
+            if slot.is_none() { *slot = Some(failure); }
+        }
+    }
+
+    pub fn artifact_failure(&self) -> Option<Value> {
+        self.artifact_failure.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Records one completed probe readback, whether it matched or not. The
@@ -1911,6 +1929,12 @@ fn artifact_expected_pattern() -> Vec<u8> {
 /// readback can never look clean.
 /// The rotating row band the stress pass writes with an EXACT pattern.
 const ARTIFACT_BAND_HEIGHT: u32 = ARTIFACT_SIZE;
+/// Distinct band rows one verification target holds: the band start walks
+/// `tick * bandHeight` modulo `TEXTURE_HEIGHT - bandHeight`, so the positions
+/// repeat every `(TEXTURE_HEIGHT - bandHeight) / bandHeight` submissions.
+/// Multiplied by the reserved target count this is one full (target, band)
+/// cycle, the coverage unit a VRAM rung must read once.
+const ARTIFACT_BAND_POSITIONS: usize = ((TEXTURE_HEIGHT - ARTIFACT_BAND_HEIGHT) / ARTIFACT_BAND_HEIGHT) as usize;
 
 /// The rotating band start for a submission (multiple of the band height).
 fn artifact_band_start(tick: u64) -> u32 {
@@ -2135,6 +2159,26 @@ fn lagged_band_mismatched_bytes(
     mismatched
 }
 
+/// The first lagged band whose bytes differ, with its mismatch count. Called
+/// only after the whole-check compare already failed, so the extra per-band
+/// work is a failure-path cost and never touches a healthy window.
+fn first_mismatched_band(
+    records: &[BandRecord], expected: &[u8], row_pitch: u32, data: &[u8], inject: bool,
+) -> Option<(BandRecord, u64)> {
+    let band_rows = ARTIFACT_BAND_HEIGHT as usize;
+    let band_bytes = row_pitch as usize * band_rows;
+    for (index, record) in records.iter().enumerate() {
+        let start = index * band_bytes;
+        let Some(band) = data.get(start..start.saturating_add(band_bytes)) else {
+            return Some((*record, expected.len() as u64));
+        };
+        let mismatched = band_mismatched_bytes(
+            expected, TEXTURE_WIDTH, ARTIFACT_BAND_HEIGHT, row_pitch, band, inject && index == 0);
+        if mismatched > 0 { return Some((*record, mismatched)); }
+    }
+    None
+}
+
 /// The one place a probe verdict moves a health counter, shared by the periodic
 /// probe and the window-end probe so a corrupted band can never be counted
 /// twice for one readback. Returns true when the verdict must stop the workload.
@@ -2258,6 +2302,12 @@ struct ProbePlan {
     lag_submissions: u64,
     bands_per_check: usize,
     verification_targets: usize,
+    /// Submissions in one full (target, band) cycle: every verification target
+    /// gets every band position written once. A rung window that has not seen
+    /// this many submissions has not exercised the whole memory path.
+    cycle_submissions: u64,
+    /// Completed readbacks needed to read every (target, band) pair once.
+    cycle_checks: u64,
     /// `exact-alu` when this allocation built the integer compute oracle,
     /// `not-measured` otherwise. Published so a report never has to infer it
     /// from silence.
@@ -2266,11 +2316,23 @@ struct ProbePlan {
 
 impl ProbePlan {
     fn of(texture_count: usize, compute_oracle: &'static str) -> Self {
+        let verification_targets = verification_target_count(texture_count);
+        let cycle_submissions = (ARTIFACT_BAND_POSITIONS * verification_targets) as u64;
+        // Consecutive checks share bands: each reads the newest
+        // PROBE_BANDS_PER_CHECK lagged records, so check N+1 overlaps N in
+        // bands-1 records. After N checks the distinct pairs read is
+        // bands + (N-1), not N*bands - 47 checks cover only ~50 pairs, not
+        // the 188 a full cycle writes. One check per pair beyond the first
+        // check's bands is the honest requirement.
+        let cycle_checks = if cycle_submissions == 0 { 0 }
+            else { cycle_submissions.saturating_sub(PROBE_BANDS_PER_CHECK as u64) + 1 };
         Self {
             mode: PROBE_MODE,
             lag_submissions: PROBE_LAG_SUBMISSIONS,
             bands_per_check: PROBE_BANDS_PER_CHECK,
-            verification_targets: verification_target_count(texture_count),
+            verification_targets,
+            cycle_submissions,
+            cycle_checks,
             compute_oracle,
         }
     }
@@ -2280,6 +2342,8 @@ impl ProbePlan {
         status["workloadProbeLagSubmissions"] = json!(self.lag_submissions);
         status["workloadProbeBandsPerCheck"] = json!(self.bands_per_check);
         status["workloadProbeVerificationTargets"] = json!(self.verification_targets);
+        status["workloadProbeCycleSubmissions"] = json!(self.cycle_submissions);
+        status["workloadProbeCycleChecks"] = json!(self.cycle_checks);
         status["workloadProbeComputeOracle"] = json!(self.compute_oracle);
     }
 }
@@ -2462,6 +2526,11 @@ fn active_workload_status(active: &ActiveWorkload) -> Value {
     // the probe a DRAM read instead of an L2 hit, so they travel with the
     // coverage counters rather than living only in the source.
     active.probe.to_status(&mut status);
+    // The first render-integrity failure's attribution, when one happened:
+    // which half failed, the byte counts, and the band it came from.
+    if let Some(failure) = active.health.artifact_failure() {
+        status["workloadArtifactFailure"] = failure;
+    }
     // The plan's own unique-bytes rate: the host load gate compares the
     // measured window to this, so an under-delivering ring fails a ratio of the
     // plan instead of an absolute number another allocation could also pass.
@@ -4018,6 +4087,11 @@ float4 main(VSOut input) : SV_Target {{
         /// The oracle expectation for this readback's seed. Empty when the
         /// allocation has no oracle: the lagged bands are then the whole check.
         expected: Vec<u8>,
+        /// The submission tick that issued this check (the band rotation
+        /// input) and the exact-ALU seed it drew. Persisted into the failure
+        /// attribution so a report can replay which check failed.
+        tick: u64,
+        seed: u32,
         issued: Instant,
     }
 
@@ -4287,7 +4361,9 @@ float4 main(VSOut input) : SV_Target {{
                 return Err(ArtifactCheck::DeviceRemoved(code));
             }
             if let Some(entry) = self.pending.get_mut(slot) {
-                *entry = Some(PendingReadback { records, expected, issued: Instant::now() });
+                *entry = Some(PendingReadback {
+                    records, expected, tick: self.tick as u64, seed, issued: Instant::now(),
+                });
             }
             Ok(IssueReadback::Issued)
         }
@@ -4343,7 +4419,12 @@ float4 main(VSOut input) : SV_Target {{
         /// path including the failure ones, so a slot never stays mapped and can
         /// be reused as soon as its check is recorded.
         fn read_readback(&mut self, slot: usize, pending: &PendingReadback, inject: bool) -> ArtifactCheck {
-            let mut mismatched = 0u64;
+            // Kept apart on purpose: a failure must say WHICH half failed - the
+            // lagged band probe (memory path) or the exact-ALU oracle (compute
+            // path) - and a band failure must name its target/band/tick.
+            let mut band_mismatched = 0u64;
+            let mut alu_mismatched = 0u64;
+            let mut bad_band: Option<(BandRecord, u64)> = None;
             // The lagged bands: one Map of the 3 MiB UNORM staging texture.
             if !pending.records.is_empty() {
                 let staging = self.band_staging[slot].clone();
@@ -4367,8 +4448,12 @@ float4 main(VSOut input) : SV_Target {{
                     return ArtifactCheck::Failed("D3D11 artifact readback returned no data".into());
                 }
                 let data = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, bytes) };
-                mismatched = lagged_band_mismatched_bytes(
+                band_mismatched = lagged_band_mismatched_bytes(
                     &pending.records, &self.band_expected, mapped.RowPitch, data, inject);
+                if band_mismatched > 0 {
+                    bad_band = first_mismatched_band(
+                        &pending.records, &self.band_expected, mapped.RowPitch, data, inject);
+                }
                 unsafe { self.context.Unmap(&staging, 0); }
                 self.health.end_probe();
             }
@@ -4391,13 +4476,25 @@ float4 main(VSOut input) : SV_Target {{
                     return ArtifactCheck::Failed("D3D11 ALU oracle readback returned no data".into());
                 }
                 let data = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, bytes) };
-                mismatched += alu_oracle_mismatched_bytes(
+                alu_mismatched = alu_oracle_mismatched_bytes(
                     &pending.expected, mapped.RowPitch, data, inject);
                 unsafe { self.context.Unmap(&staging, 0); }
                 self.health.end_probe();
             }
             self.health.record_artifact_check();
-            if mismatched == 0 { ArtifactCheck::Clean } else { ArtifactCheck::Mismatch }
+            if band_mismatched == 0 && alu_mismatched == 0 { return ArtifactCheck::Clean; }
+            self.health.record_artifact_failure(json!({
+                "bandProbeFailed": band_mismatched > 0,
+                "aluOracleFailed": alu_mismatched > 0,
+                "bandProbeMismatchedBytes": band_mismatched,
+                "aluOracleMismatchedBytes": alu_mismatched,
+                "target": bad_band.map(|(record, _)| record.target),
+                "bandStart": bad_band.map(|(record, _)| record.band_start),
+                "bandTick": bad_band.map(|(record, _)| record.tick),
+                "tick": pending.tick,
+                "seed": pending.seed,
+            }));
+            ArtifactCheck::Mismatch
         }
 
         /// The window-end probe, bounded by the stop deadline. Issues one final
@@ -5533,6 +5630,10 @@ mod tests {
         // a zero wait: an absent key must never read as "no probes".
         expected["workloadProbeInterval"] = json!(ARTIFACT_CHECK_INTERVAL);
         expected["workloadProbeWaitMsMax"] = json!(0);
+        // One full (target, band) cycle over zero verification targets is
+        // zero submissions and zero checks: published, never absent.
+        expected["workloadProbeCycleSubmissions"] = json!(0);
+        expected["workloadProbeCycleChecks"] = json!(0);
         expected["mode"] = Value::Null;
         expected["segmentIndex"] = json!(0);
         expected["segmentElapsedMs"] = json!(0);
@@ -6381,6 +6482,66 @@ mod tests {
         // single abort path is what keeps one corruption at one error.
         assert!(WorkloadHealth::new().artifact_checks() == 0,
             "checks are recorded by the readback, not by the verdict");
+    }
+
+    /// AC1 attribution: a corrupted band names the target/band/tick it came
+    /// from, and the first failure is kept even when a later check fails.
+    #[test]
+    fn a_band_failure_is_attributed_to_the_target_band_and_tick() {
+        let history: Vec<BandRecord> = (0..8u64).map(|tick| BandRecord {
+            tick,
+            target: verification_target_index(tick, 283).expect("283 targets reserve four"),
+            band_start: artifact_band_start(tick),
+        }).collect();
+        let records = lagged_probe_records(&history, 7);
+        let expected = artifact_band_expected();
+        let pitch = (TEXTURE_WIDTH * 4) as u32;
+        let band_bytes = pitch as usize * ARTIFACT_BAND_HEIGHT as usize;
+        let mut mapped = vec![0u8; band_bytes * records.len()];
+        for index in 0..records.len() {
+            mapped[index * band_bytes..(index + 1) * band_bytes].copy_from_slice(&expected);
+        }
+        mapped[band_bytes + 3] ^= 0xff;
+        let (record, bytes) = first_mismatched_band(&records, &expected, pitch, &mapped, false)
+            .expect("the second band is corrupted");
+        assert_eq!(record, records[1], "the attribution names the corrupted band's record");
+        assert_eq!(bytes, 1);
+
+        let health = WorkloadHealth::new();
+        assert!(health.artifact_failure().is_none());
+        health.record_artifact_failure(json!({
+            "bandProbeFailed": true, "aluOracleFailed": false,
+            "bandProbeMismatchedBytes": 1, "target": record.target,
+            "bandStart": record.band_start, "bandTick": record.tick, "tick": 7, "seed": 42,
+        }));
+        health.record_artifact_failure(json!({"aluOracleFailed": true}));
+        let failure = health.artifact_failure().expect("the first failure is kept");
+        assert_eq!(failure["bandProbeFailed"], json!(true));
+        assert_eq!(failure["target"], json!(record.target));
+        assert_eq!(failure["bandTick"], json!(record.tick));
+        assert_eq!(failure["aluOracleFailed"], json!(false),
+            "a later failure never overwrites the first attribution: {failure}");
+    }
+
+    /// The coverage unit: 47 band positions x 4 verification targets = 188
+    /// submissions. Consecutive checks OVERLAP in 3 of their 4 bands, so 47
+    /// checks read only ~50 distinct pairs - the check count is
+    /// 188 - 4 + 1 = 185, not 188/4.
+    #[test]
+    fn a_full_probe_cycle_needs_one_check_per_pair_beyond_the_first_overlap() {
+        let plan = ProbePlan::of(283, COMPUTE_ORACLE_MODE);
+        assert_eq!(plan.verification_targets, 4);
+        assert_eq!(plan.cycle_submissions, 188);
+        assert_eq!(plan.cycle_checks, 185);
+        assert_ne!(plan.cycle_checks, plan.cycle_submissions.div_ceil(plan.bands_per_check as u64),
+            "one check per band would count overlapping reads as new pairs");
+        assert_eq!(ARTIFACT_BAND_POSITIONS, 47);
+        // No reserved target means no cycle to claim: a small allocation must
+        // not publish a coverage unit it cannot exercise.
+        let small = ProbePlan::of(SWEEP_READS_PER_PIXEL + 1, COMPUTE_ORACLE_NOT_MEASURED);
+        assert_eq!(small.verification_targets, 0);
+        assert_eq!(small.cycle_submissions, 0);
+        assert_eq!(small.cycle_checks, 0);
     }
 
     /// The CPU expectation IS the oracle: a second implementation with 64-bit

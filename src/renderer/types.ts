@@ -5,6 +5,7 @@
 
 import type { Theme } from './pure/theme.ts';
 import type { VfDiagnostic } from './pure/vf-apply-outcome.ts';
+import type { StabilityLivenessChallenge } from './arcpower.d.ts';
 
 export type OcErrorCode =
   | 'waiver-not-set'
@@ -245,6 +246,8 @@ export interface PerControlResult {
   topDeltaMhz?: number;
   /** Largest absolute frequency divergence from the requested curve (MHz). */
   maxFrequencyDeltaMhz?: number;
+  searchAdmission?: boolean;
+  originDriftMv?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
   silentNoop?: boolean;
   /** The driver saved the requested GPU scaler preference while the active
@@ -973,6 +976,10 @@ export interface StabilityRunStatus {
     runId?: string | null;
     renderFaults?: StabilityRenderFault[] | null;
   } | null;
+  /** The host-issued lease of this run. A runner action presents it back;
+   *  a revoked generation is refused by the host. */
+  runnerLease?: { runId: string; generation: number } | null;
+  livenessChallenge?: StabilityLivenessChallenge | null;
   /** WebView2 process failures recorded while this run was active. */
   renderFaults?: StabilityRenderFault[] | null;
   thresholdBreaches?: number;

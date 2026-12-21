@@ -12,7 +12,7 @@ import { trapTabKey } from './modal-dialog.ts';
 import type { PageContext } from '../router.ts';
 import type {
   ApplyResponse, AutoOcGate, Capabilities, DeviceInfo, DeviceState, RecoveryTransactionReply,
-  Settings, StabilityLoadProfile, StabilityRunStatus, StabilityTdrPolicy, TelemetrySample, VfCurveRange,
+  Settings, StabilityLoadProfile, StabilityRunStatus, StabilityTdrPolicy, TelemetrySample,
 } from '../types.ts';
 import type { AutoOcJournal, AutoOcJournalVf } from '../arcpower.d.ts';
 import { isBattlemageGpuName } from '../pure/hardware-icons.ts';
@@ -20,23 +20,28 @@ import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-
 import {
   AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
   AUTO_OC_PREVIEW_CLOCK_STEP_MS,
-  autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement, autoOcRecoveryRefusal, autoOcRetestPlan,
-  autoOcStageRange, autoOcStageSupported,
-  autoOcStageUnits, buildAutoOcStagedPlan, coreOffsetsZero, coreRunStart, formatStageValue, hostClassOf,
-  preferSettledSoak, normalizeWheaRecords, readAutoOcCapsWithRetry,
-  type AutoOcFacts, type AutoOcOffsetStatus, type AutoOcRefusal, type AutoOcSoakStatus,
+  autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement,
+  autoOcRecoveryRefusal, autoOcRetestPlan, autoOcStageRange, autoOcStageSupported,
+  autoOcRowBlocks, autoOcStageUnits, buildAutoOcStagedPlan, composeAutoOcAdmissionRefusal, coreRunStart,
+  evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows,
+  formatStageValue, hostClassOf,
+  preferSettledSoak, normalizeWheaRecords, readAutoOcCapsWithRetry, readAutoOcFreshInputs,
+  type AutoOcFacts, type AutoOcOffsetStatus, type AutoOcPreflightRow, type AutoOcPreflightState,
+  type AutoOcRefusal, type AutoOcSharedPreflight, type AutoOcSoakStatus,
   type AutoOcStageName, type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
   type HostSegmentWarning, type HostVerdictReason,
 } from '../pure/auto-oc.ts';
 import { autoOcPassMark } from '../pure/auto-oc-pass.ts';
 import { isVfCleanupLatched, recordVfCleanupFromEnvelope, recordVfRecoveryReply } from '../pure/vf-apply-outcome.ts';
 import {
-  autoOcRetestAllowed, autoOcRetestCandidate, sweepJournalInterruptedNotice,
+  sweepJournalInterruptedNotice,
   type InterruptedVerifiedSummary, type RetestCandidate,
 } from '../pure/auto-oc-interrupted.ts';
 import { formatAutoTuningSummary, formatRowFailure } from '../pure/window-verdict.ts';
 import { formatValidationRowFailure } from '../pure/validation-terminal.ts';
 import { toWindowStatus } from '../pure/window-status.ts';
+import { createRunnerLiveness } from '../pure/runner-liveness.ts';
+import { createRunnerActions } from '../pure/runner-actions.ts';
 import { coreVramTempCell } from '../pure/temp-display.ts';
 import {
   AUTO_TUNING_UNSUPPORTED_NOTE, autoOcEntryVisible, autoOcLiveRunAllowed, autoTuningModelOf,
@@ -49,16 +54,17 @@ import {
   type AutoOcRunApi, type AutoOcRunStep, type AutoOcStatus,
 } from '../auto-oc-runner.ts';
 import {
-  isValidNativeVfCurve, matchesVfCurveReference, type VfCurvePoint,
+  isValidNativeVfCurve, type VfCurvePoint,
 } from '../pure/vf-curve.ts';
 import {
-  coreOffsetCurveRefusal, vfProfileSaveSettings, vfRestoreMatches,
-  vfRestoreResetSettings,
+  coreOffsetCurveRefusal, evaluateVfCurveTables, vfCurveRangeValid,
+  vfProfileSaveSettings, vfRestoreMatches, vfRestoreResetSettings,
+  type VfCurveTableFacts,
 } from '../pure/vf-scan.ts';
 import { planVramStage } from '../pure/auto-oc.ts';
 import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
 import { vfDerivedVoltageDeltaMv, vfUndervoltAnchor } from '../pure/vf-voltage.ts';
-import { runVfUndervolt, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
+import { runVfUndervolt, formatVfUndervoltClockDiagnostics, type VfArtifactFailure, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
 import { tuningFinishedCore, tuningFinishedUndervolt, TUNING_FINISHED_CAVEAT, UNDERVOLT_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
 import {
   autoTuningRecoveryAction, tuningIsStock,
@@ -85,6 +91,7 @@ import { appliedTuningProfile, type TuningComparison, type TuningTarget } from '
 import { vfResultResponse } from '../pure/auto-oc-result.ts';
 import { applyVerifiedCurveWrite } from '../vf-retest-apply.ts';
 import { autoOcPlannedRows } from '../pure/auto-oc-progress.ts';
+import type { TdrRecoveryProbe } from '../pure/tdr-salvage.ts';
 import {
   TDR_DEV_UNKNOWN_NOTE, TDR_REVERT_ENTRY_ID,
   beginTdrGateAttempt, createTdrGateAttemptState, runTdrGateRevert,
@@ -326,22 +333,6 @@ export function autoOcTableRow(row: AutoOcTableRowView): HTMLElement {
   ]);
 }
 
-interface VfModalFacts {
-  range: VfCurveRange | null;
-  stock: VfCurvePoint[] | null;
-  live: VfCurvePoint[] | null;
-  rangeOk: boolean;
-  stockOk: boolean;
-  liveOk: boolean;
-  referenceOk: boolean;
-  /** Tri-state: null = the core offsets could not be read (never a pass). */
-  coreZero: boolean | null;
-  vfSupported: boolean;
-  fanAuto: boolean;
-  elevated: boolean;
-  gateEnabled: boolean;
-  cleanupPending: boolean;
-}
 /** Id of the unsupported-model note in the Tuning Controls header. The
  *  heading toggle references it via aria-describedby (sibling pattern: the
  *  note stays outside the toggle button, so it never becomes a nested
@@ -472,6 +463,7 @@ export function showAutoOcModal(
   let status: AutoOcStatus | null = null;
   let lastProfile: AutoOcProfile | null = null;
   let lastMessage = '';
+  const runnerActions = createRunnerActions(api, (message) => toast('warn', 'Auto Tuning recovery', message));
   let scanMode: 'core' | 'vf' = options?.initialMode ?? 'core';
   // Optional VRAM stage, ON by default for every run this modal opens.
   // Per-open state only: never persisted, so reopening always starts
@@ -503,8 +495,6 @@ export function showAutoOcModal(
   /** The environment the last device read observed (the capability facts). */
   let arcSleepActive = false;
   let stabilityRunning = false;
-  /** Armed by the Re-test button for exactly the next run(). */
-  let retestTuple: RetestCandidate | null = null;
   /** Set by close(): an in-flight caps re-read must not paint afterwards. */
   let closed = false;
   let undervoltStatus: VfUndervoltStatus | null = null;
@@ -575,6 +565,8 @@ export function showAutoOcModal(
   /** The fly-in's final Reset to Defaults state; null before a transaction. */
   let pendingReset: ResetFlyinState | null = null;
   let vfRefusal: AutoOcRefusal | null = null;
+  /** The last shared preflight evaluation (rows + refusal); painted as-is. */
+  let sharedPreflight: AutoOcSharedPreflight | null = null;
   // The dial is created ONCE and updated in place; paint() only re-appends it.
   let progressView: AutoOcProgressView | null = null;
   let progressPlan: AutoOcStagedPlan | null = null;
@@ -600,6 +592,29 @@ export function showAutoOcModal(
   // "Proceed anyway" evidence: recorded in the journal entry and named in the
   // completion summary. Renderer-side only (no bridge change).
   let tdrOverride: { verdict: StabilityTdrPolicy | null; at: number; mode: 'core' | 'vf' } | null = null;
+
+  /**
+   * Read-only post-TDR recovery probe for the runners' bounded salvage.
+   *
+   * Device presence and settings readability are re-read LIVE; the TDR policy
+   * is the verdict the start gate already resolved (or a fresh catalog read) -
+   * never a fabricated safe. A pending host revert means the recovery worker
+   * still owns the device, so the runner keeps waiting instead of writing.
+   */
+  async function tdrRecoveryProbe(): Promise<TdrRecoveryProbe | null> {
+    if (!device) return { devicePresent: false, workerBusy: recoveryBusy || recoveryUnsettled, tdrPolicy: tdrState.lastVerdict };
+    const [live, run, catalog] = await Promise.all([
+      api.getCurrentSettings(device.id).catch(() => null),
+      api.stabilityRunStatus().catch(() => null),
+      tdrState.lastVerdict ? Promise.resolve(null) : api.registryCatalog().catch(() => null),
+    ]);
+    return {
+      devicePresent: live !== null,
+      workerBusy: recoveryBusy || recoveryUnsettled || run?.revertState === 'pending',
+      tdrPolicy: tdrState.lastVerdict ?? catalog?.tdrPolicy ?? null,
+      settingsReadable: live !== null,
+    };
+  }
 
   const titleId = 'auto-oc-modal-title';
   const overlay = el('div', { class: 'auto-oc-modal-overlay', id: ROOT_ID });
@@ -720,6 +735,7 @@ export function showAutoOcModal(
 
   const resultOps = createDeferredResultOperations({
     api, currentBinding,
+    clearJournal: () => runnerActions.clear(),
     selection: () => ({ deviceId: device?.id ?? null, expectedTarget }),
     applyPatch, applyWithDeadline,
     cleanupPending: isVfCleanupLatched,
@@ -910,10 +926,9 @@ export function showAutoOcModal(
         pending.outcome = 'error';
         if (transaction.kind === 'write-error') {
           pendingProfileActive = transaction.profileActive;
-          // A write error with no active profile is retryable: the retry
-          // re-plans from the live row, so a partial write is never assumed.
-          pendingRetryAvailable = !transaction.profileActive;
-          pending.error = transaction.message + (transaction.restored ? ' ' + APPLY_FAILED_RESTORED_MESSAGE : ' The pre-test settings could not be verified as restored.')
+          // A post-write mismatch may deterministically re-write the hardware.
+          pendingRetryAvailable = !transaction.profileActive && !transaction.postWriteMismatch;
+          pending.error = transaction.message + (transaction.restored ? ' ' + APPLY_FAILED_RESTORED_MESSAGE : ' The pre-test settings were not automatically restored.')
             + (isVfCleanupLatched(snapshot.deviceKey) ? ' VF cleanup is pending; no automatic recovery is available.' : '');
           if (transaction.profileActive) pending.error += transaction.profileUnknown
             ? ' Active profile state is unknown; automatic restore was not attempted.'
@@ -1167,68 +1182,67 @@ export function showAutoOcModal(
     }
   }
 
-  function vfRangeOk(range: VfCurveRange | null | undefined): range is VfCurveRange {
-    return !!range
-      && Number.isFinite(range.voltageMinV) && Number.isFinite(range.voltageMaxV)
-      && Number.isFinite(range.freqMinMhz) && Number.isFinite(range.freqMaxMhz)
-      && range.voltageMinV <= range.voltageMaxV && range.freqMinMhz <= range.freqMaxMhz
-      && Number.isFinite(range.maxPoints) && range.maxPoints >= 2;
+  /** The VF cleanup latch for the selected GPU (a non-row blocker). */
+  function vfCleanupPendingNow(): boolean {
+    return isVfCleanupLatched(
+      expectedTarget?.deviceKey
+      ?? (deviceKey.length > 0 ? deviceKey : null)
+      ?? caps?.deviceKey
+      ?? device?.deviceKey
+      ?? null,
+    );
   }
 
-  function vfFactsNow(): VfModalFacts | null {
+  /**
+   * The ONE shared preflight evaluation for both tabs. The Undervolt checklist,
+   * the Overclock checklist, the summary and both admission decisions all read
+   * this result, so they can never disagree.
+   */
+  function sharedPreflightNow(allowRetestReferenceMismatch = false): AutoOcSharedPreflight | null {
     if (!facts) return null;
-    const range = caps?.vfCurveRange ?? null;
-    const stock = currentState?.vfCurveDefault ?? null;
-    const live = currentState?.vfCurve ?? null;
-    const rangeOk = vfRangeOk(range);
-    const stockOk = rangeOk && isValidNativeVfCurve(stock, range);
-    const liveOk = rangeOk && isValidNativeVfCurve(live, range);
-    return {
-      range,
-      stock,
-      live,
-      rangeOk,
-      stockOk,
-      liveOk,
-      referenceOk: stockOk && liveOk && matchesVfCurveReference(stock, live),
-      // Unknown is NOT zero: a missing live read stays null and blocks.
-      coreZero: coreOffsetsZero(currentState?.gpuFreqOffsetMhz, currentState?.gpuVoltOffsetV),
+    return evaluateAutoOcSharedPreflight({
+      battlemage: facts.battlemage,
+      autoTuningModel: facts.autoTuningModel,
+      integrated: facts.integrated,
+      mobile: facts.mobile,
+      capsReadable: caps !== null && !capsUnverified,
       vfSupported: caps?.controls?.vfCurve === true,
-      fanAuto: !facts.fanControl || facts.fanMode === 'auto',
-      elevated: gate?.elevated === true,
-      gateEnabled: gate?.enabled === true,
-      cleanupPending: isVfCleanupLatched(
-        expectedTarget?.deviceKey
-        ?? (deviceKey.length > 0 ? deviceKey : null)
-        ?? caps?.deviceKey
-        ?? device?.deviceKey
-        ?? null,
-      ),
-    };
+      vfRange: caps?.vfCurveRange ?? null,
+      stockCurve: currentState?.vfCurveDefault ?? null,
+      liveCurve: currentState?.vfCurve ?? null,
+      freqOffsetMhz: currentState?.gpuFreqOffsetMhz,
+      voltOffsetV: currentState?.gpuVoltOffsetV,
+      fanControl: facts.fanControl,
+      fanMode: facts.fanMode,
+      activeProfile: facts.activeProfile,
+      arcSleepActive: facts.arcSleepActive,
+      stabilityRunning: facts.stabilityRunning,
+      gate: gate ? { enabled: gate.enabled === true, elevated: gate.elevated === true, reason: gate.reason ?? null } : null,
+      preview,
+      cleanupPending: vfCleanupPendingNow(),
+    }, allowRetestReferenceMismatch);
   }
 
-  function vfRefusalMessage(vf: VfModalFacts): AutoOcRefusal | null {
-    if (!facts) return { code: 'no-gpu', message: 'No GPU is selected.' };
-    if (!facts.battlemage) return { code: 'not-b-series', message: 'VF Auto Tuning needs an Intel Arc B-series GPU.' };
-    if (facts.autoTuningModel === null) return { code: 'unsupported-model', message: AUTO_TUNING_UNSUPPORTED_NOTE };
-    if (facts.integrated || facts.mobile) return { code: 'integrated-mobile', message: 'Not for integrated, mobile or hybrid graphics.' };
-    if (!vf.vfSupported) return { code: 'no-vf-curve', message: 'This GPU has no writable VF curve.' };
-    if (!vf.rangeOk) return { code: 'no-vf-range', message: 'The VF curve range is unavailable.' };
-    if (vf.cleanupPending) return { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
-    if (!vf.stockOk) return { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
-    if (!vf.liveOk) return { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
-    if (!vf.referenceOk) return { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
-    if (vf.coreZero === null) return { code: 'core-offsets-unknown', message: 'The core offsets could not be read. Refresh the GPU and try again.' };
-    if (vf.coreZero !== true) return { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
-    if (!vf.fanAuto && !preview) return { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
-    if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
-    if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
-    if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test to finish.' };
-    if (!preview) {
-      if (!vf.elevated) return { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };
-      if (!vf.gateEnabled) return { code: 'gate', message: gate?.reason ?? 'Auto Tuning is not enabled for this host.' };
-    }
-    return null;
+  /** The STOCK/LIVE/range table predicates (also used by result recovery). */
+  function curveTableFactsNow(): VfCurveTableFacts | null {
+    if (!facts) return null;
+    return evaluateVfCurveTables(
+      caps?.vfCurveRange ?? null,
+      currentState?.vfCurveDefault ?? null,
+      currentState?.vfCurve ?? null,
+    );
+  }
+
+  /**
+   * The composed admission refusal: the existing core/recovery decision plus
+   * every shared preflight predicate. A VF retest may run while its verified
+   * custom curve is live, so only the two curve-divergence refusals are exempt
+   * for it - invalid or missing curve data and every other refusal still
+   * block, and a fresh (non-retest) divergent curve blocks.
+   */
+  function admissionRefusal(retest: RetestCandidate | null = null): AutoOcRefusal | null {
+    const shared = retest?.vfCurve ? sharedPreflightNow(true) : sharedPreflight;
+    return composeAutoOcAdmissionRefusal(refusal, shared?.refusal ?? null, !!retest?.vfCurve);
   }
 
   // ---- Crash-recovery capability state --------------------------------
@@ -1281,7 +1295,7 @@ export function showAutoOcModal(
     };
     refusal = !expectedTarget && !preview
       ? { code: 'identity', message: 'GPU could not be identified for a native write.' }
-      : autoOcPreflight(facts);
+      : autoOcPreflight(facts, preview);
     // Unreadable is not unsupported, and it is not a start: the tri-state
     // blocks admission (Run and VF) instead of letting stale cached caps
     // claim a working control the dial already calls unavailable.
@@ -1292,8 +1306,10 @@ export function showAutoOcModal(
       const curveBlock = coreOffsetCurveRefusal(state?.vfCurveDefault, state?.vfCurve);
       if (curveBlock) refusal = curveBlock;
     }
-    const vf = vfFactsNow();
-    vfRefusal = vf ? vfRefusalMessage(vf) : { code: 'no-gpu', message: 'No GPU is selected.' };
+    // ONE shared evaluation feeds both checklists, both summaries and both
+    // admission decisions (the Overclock run and the Undervolt run).
+    sharedPreflight = sharedPreflightNow();
+    vfRefusal = sharedPreflight ? sharedPreflight.refusal : { code: 'no-gpu', message: 'No GPU is selected.' };
   }
 
   /**
@@ -1379,51 +1395,10 @@ export function showAutoOcModal(
     panel.focus();
   }
 
-  /** Restore is verified when the notice says restored, or no journal is pending. */
-  function restoreVerified(): boolean {
-    if (interrupted?.outcome === 'failed') return false;
-    return interrupted?.outcome === 'restored' || !pendingJournalForGpu;
-  }
-
-  /** Every condition the Re-test button needs; re-checked on click. The
-   *  caller also requires a validated retest candidate before it renders. */
-  function retestAllowed(): boolean {
-    return autoOcRetestAllowed({
-      offsetStatus,
-      capsUnverified,
-      restoreVerified: restoreVerified(),
-      tdrDecisionPending: tdrDecisionPending(),
-      runActive: running || undervoltRun || recoveryBusy || recoveryUnsettled
-        || operation !== null || pendingResult !== null,
-    });
-  }
-
-  /** The validated retest tuple from the untrusted notice + live caps. */
-  function currentRetestCandidate(): RetestCandidate | null {
-    if (!interrupted) return null;
-    return autoOcRetestCandidate({
-      mode: interrupted.mode,
-      verified: interrupted.verified ?? null,
-      coreRange: autoOcStageRange('core', caps, deviceName),
-      vfRange: caps?.vfCurveRange ?? null,
-    });
-  }
-
-  function retestButton(candidate: RetestCandidate): HTMLElement {
-    return el('button', {
-      type: 'button',
-      class: 'btn btn-primary btn-sm auto-oc-retest',
-      text: 'Re-test last verified settings',
-      title: 'Re-apply the last verified settings and run the 60 s validation',
-      onClick: () => {
-        // One click arms exactly one run: a second click while the first is
-        // in flight must not leave a tuple armed for a later run.
-        if (!retestAllowed() || running || operation !== null) return;
-        retestTuple = candidate;
-        void run();
-      },
-    });
-  }
+  // This modal's retest derives a tuple for the runner, so it never acts on
+  // the untrusted restart notice. The host-owned recovered-settings offer is
+  // presented by the recovered-retest status flow (offerId/revision), not here.
+  function phaseOneRetest(): RetestCandidate | null { return null; }
 
   /**
    * The ONE admission decision for the Undervolt CTA and its handler.
@@ -1451,9 +1426,7 @@ export function showAutoOcModal(
         target: expectedTarget,
       };
     }
-    const vf = vfFactsNow();
-    const vfBlock = vf ? vfRefusalMessage(vf) : { code: 'no-gpu', message: 'No GPU is selected.' };
-    const blocked = refusal ?? vfBlock;
+    const blocked = admissionRefusal();
     const ok = autoOcLiveRunAllowed({
       preview, refusal: blocked, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     });
@@ -1476,10 +1449,10 @@ export function showAutoOcModal(
     return buildAutoOcStagedPlan(capabilities, state, name, { includeVram });
   }
 
-  async function refresh(): Promise<void> {
+  async function refresh(requireFresh = false): Promise<boolean> {
     // A recovery write owns the modal's state until it settles; a concurrent
     // refresh would read a half-applied tuple and paint it as current.
-    if (recoveryBusy) return;
+    if (recoveryBusy) return false;
     loading = true;
     error = null;
     const stored = ctx.store.get();
@@ -1490,16 +1463,33 @@ export function showAutoOcModal(
     expectedTarget = gpuApplyTargetOptions(device).expectedTarget ?? null;
     previousMode ??= stored.ocMode ?? 'stock';
     let state: DeviceState | null = stored.state ?? null;
+    let succeeded = false;
     try {
-      if (device) state = await api.getCurrentSettings(device.id).catch(() => state);
+      if (requireFresh && !device) throw new Error('No GPU is selected.');
+      const requestedDevice = device;
+      const requestedKey = deviceKey;
+      const fresh = requireFresh && requestedDevice ? await readAutoOcFreshInputs(api, requestedDevice.id) : null;
+      if (fresh) {
+        const selected = ctx.store.get();
+        const currentDevice = selected.devices?.find((row) => row.id === selected.deviceId) ?? null;
+        if (selected.deviceId !== requestedDevice?.id || currentDevice?.deviceKey !== requestedKey) {
+          throw new Error('GPU changed during the preflight refresh.');
+        }
+        caps = fresh.caps;
+        deviceName = fresh.caps.deviceName ?? requestedDevice?.name ?? '';
+        capsUnverified = false;
+        state = fresh.state;
+      } else if (device) state = await api.getCurrentSettings(device.id).catch(() => state);
       currentState = state;
-      const [gateResult, profiles, arcSleep, stability, health] = await Promise.all([
+      const [gateResult, profiles, arcSleep, stability, health] = fresh
+        ? [fresh.gate, fresh.profiles, fresh.arcSleep, fresh.stability, fresh.health] as const
+        : await Promise.all([
         api.autoOcGate(),
         api.profilesList(),
         api.arcSleepStateGet().catch(() => null),
         api.stabilityRunStatus().catch(() => null),
         api.health().catch(() => null),
-      ]);
+        ]);
       gate = gateResult;
       preview = health?.backend === 'mock' || gateResult.preview === true;
       arcSleepActive = arcSleep?.policy === 'adaptive' || arcSleep?.status === 'recovery-pending';
@@ -1513,7 +1503,7 @@ export function showAutoOcModal(
       // A pending result's journal is NOT an interrupted run: it is the
       // deferred tuple awaiting the fly-in's decision.
       if (!running && !undervoltRun && pendingResult === null) {
-        const pendingJournal = await api.autoOcJournalGet()
+        const pendingJournal = fresh ? fresh.journal : await api.autoOcJournalGet()
           .then((journal) => journal)
           .catch(() => undefined);
         if (pendingJournal !== undefined) {
@@ -1561,17 +1551,29 @@ export function showAutoOcModal(
       updateOffsetStatus();
       applyCapabilities(caps, state);
       startTelemetry();
+      succeeded = true;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
     }
     loading = false;
     paint();
+    return succeeded;
   }
 
-  function applyPatch(patch: Settings, binding: WriteBinding | null = currentBinding()): Promise<ApplyResponse> {
+  type RunnerLease = { runId: string; generation: number };
+
+  function applyPatch(
+    patch: Settings,
+    binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
+  ): Promise<ApplyResponse> {
     if (!binding) throw new Error('No GPU is selected.');
+    const opts = {
+      ...(binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : {}),
+      ...(runnerLease ? { runnerLease } : {}),
+    };
     return api.applySettings(binding.deviceId, patch,
-      binding.expectedTarget ? { expectedTarget: binding.expectedTarget } : undefined);
+      Object.keys(opts).length > 0 ? opts : undefined);
   }
 
   type ModalJournalEntry = {
@@ -1627,6 +1629,7 @@ export function showAutoOcModal(
         if (stage === 'vram') previewVram = units.vram.toRaw(value);
       },
       applyVerifiedCurve: async () => {},
+      tdrRecovery: async () => null,
       startSoak: async (seconds: number) => {
         // Preview: no real wait; the per-stage duration is still shown in the plan.
         soak += 1;
@@ -1699,6 +1702,7 @@ export function showAutoOcModal(
   async function applyWithDeadline(
     patch: Settings,
     binding: WriteBinding | null = currentBinding(),
+    runnerLease?: RunnerLease,
   ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
@@ -1710,25 +1714,37 @@ export function showAutoOcModal(
         + ' s; the driver may be wedged.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
-      return await Promise.race([applyPatch(patch, binding), deadline]);
+      return await Promise.race([applyPatch(patch, binding, runnerLease), deadline]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
   }
 
-  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[]): AutoOcRunApi {
+  function liveApi(runId: string, startedAt: string, pushed: StabilityRunStatus[], liveness: ReturnType<typeof createRunnerLiveness>): AutoOcRunApi {
     // The status channel returns null once a run is finalised, so the last
     // non-null status (usually the pushed terminal event) is the only proof.
     const lastSoak = new Map<string, AutoOcSoakStatus & { state: 'running' | 'completed' | 'aborted' }>();
+    // The newest host-issued runner lease. Every sweep apply presents it, so a
+    // takeover's revocation refuses a stale write instead of letting it land.
+    let runnerLease: RunnerLease | null = null;
+    const noteRunnerLease = (status: { runnerLease?: { runId?: unknown; generation?: unknown } | null } | null | undefined): void => {
+      const lease = status?.runnerLease;
+      const generation = Number(lease?.generation);
+      if (lease && typeof lease.runId === 'string' && lease.runId.length > 0
+        && Number.isFinite(generation) && generation >= 1) {
+        runnerLease = { runId: lease.runId, generation };
+      }
+    };
     return {
       journal: async (entry: AutoOcJournalEntry) => {
         await writeJournal(runId, startedAt, entry);
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       applyControl: async (stage, value) => {
         const key = CONTROL_KEY[stage];
         const raw = units[stage].toRaw(value);
-        const response = await applyWithDeadline({ [key]: raw } as Settings);
+        const response = await applyWithDeadline({ [key]: raw } as Settings,
+          currentBinding(), runnerLease ?? undefined);
         const control = response?.result?.perControl?.[key];
         if (response?.result?.ok !== true || control?.ok !== true || control?.readBackEqual !== true) {
           throw driverFailureError('The driver did not verify ' + STAGE_LABEL[stage].toLowerCase() + ' '
@@ -1738,6 +1754,7 @@ export function showAutoOcModal(
       // Crash-recovery VF retest only: the injected helper owns the journal
       // ordering (never the request as verified), the cleanup-latch record and
       // the read-back proof; this closure owns the real native IO.
+      tdrRecovery: () => tdrRecoveryProbe(),
       applyVerifiedCurve: async (curve) => {
         if (!device) throw new Error('No GPU is selected.');
         const fresh = await api.getCurrentSettings(device.id);
@@ -1757,7 +1774,8 @@ export function showAutoOcModal(
             const coreOffset = Number(fresh?.gpuFreqOffsetMhz ?? 0);
             const voltOffset = Number(fresh?.gpuVoltOffsetV ?? 0);
             if (coreOffset !== 0 || voltOffset !== 0) {
-              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 });
+              const zeroed = await applyWithDeadline({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0 },
+                currentBinding(), runnerLease ?? undefined);
               if (zeroed?.result?.ok !== true) {
                 throw new Error('The core offsets could not be cleared for the VF retest.');
               }
@@ -1766,7 +1784,7 @@ export function showAutoOcModal(
               vfCurve: requested,
               vfCurveBaseline: previous,
               vfCurveSearchAdmission: true,
-            });
+            }, currentBinding(), runnerLease ?? undefined);
             return vfResultResponse(response);
           },
           journal: async (phase, verifiedCurve) => {
@@ -1786,6 +1804,7 @@ export function showAutoOcModal(
         if (!outcome.ok) throw new Error(outcome.message);
       },
       startSoak: async (seconds: number, options?: { probeInterval?: number; validation?: boolean; loadProfile?: StabilityLoadProfile }) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           // The runner owns recovery, so the host never reverts this run.
@@ -1799,11 +1818,16 @@ export function showAutoOcModal(
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
         });
+        noteRunnerLease(run);
+        runnerActions.observe(run);
+        liveness.adopt(run);
         return run.runId;
       },
       pollSoak: async (runId) => {
         const cached = lastSoak.get(runId) ?? null;
         const polled = await api.stabilityRunStatus(runId).catch(() => null);
+        if (polled) liveness.observe(polled);
+        if (polled) runnerActions.observe(polled);
         // An id the host no longer tracks answers `state: 'unknown'`, never
         // null. Treat it as "no data" (the cached/pushed proof still wins)
         // instead of mapping it to 'running' and stalling the step forever.
@@ -1832,6 +1856,7 @@ export function showAutoOcModal(
         // pending: a later settled result must replace it.
         const latest = preferSettledSoak(cached, later);
         if (!latest) return null;
+        noteRunnerLease(latest);
         if (latest === cached) return cached;
         const state: 'running' | 'completed' | 'aborted' = latest.state === 'aborted'
           ? 'aborted'
@@ -1859,7 +1884,7 @@ export function showAutoOcModal(
         }
         return status;
       },
-      cancelSoak: async (runId) => { await api.stabilityRunCancel(runId); },
+      cancelSoak: async (runId) => { await runnerActions.cancel(runId); },
       readVram: async () => {
         if (!device) return null;
         const live = await api.getCurrentSettings(device.id).catch(() => null);
@@ -1951,7 +1976,7 @@ export function showAutoOcModal(
     const range = caps.vfCurveRange;
     const stock = currentState.vfCurveDefault;
     const live = currentState.vfCurve;
-    if (!vfRangeOk(range) || !isValidNativeVfCurve(stock, range) || !isValidNativeVfCurve(live, range)) return null;
+    if (!vfCurveRangeValid(range) || !isValidNativeVfCurve(stock, range) || !isValidNativeVfCurve(live, range)) return null;
     return {
       stock: cloneVf(stock),
       live: cloneVf(live),
@@ -2164,10 +2189,7 @@ export function showAutoOcModal(
   }
 
   async function run(): Promise<void> {
-    // Consume the retest arming SYNCHRONOUSLY: one click owns exactly one run,
-    // and a refused run never leaves a tuple armed for a later one.
-    const retest = retestTuple;
-    retestTuple = null;
+    const retest = phaseOneRetest();
     // One operation at a time, and never while the preflight is still loading.
     if (running || recoveryBusy || recoveryUnsettled || !plan || !facts || !device || tdrGateBusy
       || loading || operation !== null || pendingResult !== null) return;
@@ -2178,11 +2200,13 @@ export function showAutoOcModal(
       return;
     }
     // A VF retest deliberately runs with a custom curve live (the verified
-    // tuple IS the curve), so its preflight refusal is not a start block.
-    const runRefusal = retest?.vfCurve && refusal?.code === 'vf-curve-custom' ? null : refusal;
+    // tuple IS the curve), so only its curve-divergence refusal is not a
+    // start block; invalid/missing curve data and every other refusal remain.
+    const runRefusal = admissionRefusal(retest);
     if (!autoOcLiveRunAllowed({
       preview, refusal: runRefusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) return;
+    const admittedTarget = expectedTarget;
     tdrOverride = null;
     // The guard is held from the preflight through the TDR consent AND the
     // final refresh: a second CTA (or a dismissal) cannot race the sweep.
@@ -2193,10 +2217,12 @@ export function showAutoOcModal(
     if (!(await requireSafeTdrPolicy())) { releaseOperation(runToken); return; }
     // The consent can wait on the user: RE-RESOLVE the live row and re-run the
     // preflight - a cached refusal/expectedTarget is not evidence.
-    await refresh();
-    // refresh() re-reads the preflight: the same retest exception applies.
-    const freshRefusal = retest?.vfCurve && refusal?.code === 'vf-curve-custom' ? null : refusal;
-    if (!plan || !facts || !device || !autoOcLiveRunAllowed({
+    const refreshed = await refresh(true);
+    // refresh() re-reads the preflight: the same retest exception applies,
+    // and a fresh divergent curve (reference-mismatch) now blocks.
+    const freshRefusal = admissionRefusal(retest);
+    if (!refreshed || interruptedBlocked() || recoveryOwnsModal() || !sameApplyTarget(expectedTarget, admittedTarget)
+      || !plan || !facts || !device || !autoOcLiveRunAllowed({
       preview, refusal: freshRefusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) {
       lastMessage = freshRefusal?.message
@@ -2206,6 +2232,7 @@ export function showAutoOcModal(
       return;
     }
     running = true;
+    runnerActions.reset();
     cancelled = false;
     status = null;
     lastProfile = null;
@@ -2219,8 +2246,19 @@ export function showAutoOcModal(
     // table is fed by the runner status (onStatus), never by this array, so
     // entries are dropped once pollSoak has folded them into its run cache.
     const pushed: StabilityRunStatus[] = [];
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        cancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
     try {
       if (!preview) {
+        // Keep the promotion and its cleanup bound to the same adapter even
+        // if the selected row changes while a read is in flight.
+        const runDeviceId = device.id;
+        const runDeviceKey = deviceKey;
         // Everything before the runner starts is a "pre-run" step: the journal
         // does not exist yet, so a failure here must undo the OC-mode promotion
         // instead of leaving the GPU in advanced mode.
@@ -2229,12 +2267,30 @@ export function showAutoOcModal(
         // decision owns the promotion so a refusal cannot leave advanced mode
         // behind or reach the runner's restore path.
         const [liveModeResult, freshState] = await Promise.all([
-          api.ocModeGet(device.id).catch(() => null),
-          api.getCurrentSettings(device.id).catch(() => null),
+          api.ocModeGet(runDeviceId).catch(() => null),
+          api.getCurrentSettings(runDeviceId).catch(() => null),
         ]);
+        // The extra state read is later than the consent refresh. Reevaluate
+        // every shared predicate against it before mode promotion or setters;
+        // unreadable data must not reuse the previous successful snapshot.
+        if (!freshState) throw new Error('Current GPU settings could not be read before the run.');
+        const selectedNow = ctx.store.get();
+        const selectedRow = selectedNow.devices?.find((row) => row.id === selectedNow.deviceId) ?? null;
+        const selectedTarget = gpuApplyTargetOptions(selectedRow).expectedTarget ?? null;
+        if (!selectedRow || selectedNow.deviceId !== runDeviceId || selectedRow.deviceKey !== runDeviceKey
+          || !sameApplyTarget(selectedTarget, admittedTarget)
+          || interruptedBlocked() || recoveryOwnsModal()) {
+          throw new Error('GPU or recovery state changed before the run.');
+        }
+        device = selectedRow;
+        deviceKey = runDeviceKey;
+        expectedTarget = selectedTarget;
+        currentState = freshState;
+        applyCapabilities(caps, freshState);
+        const latestRefusal = admissionRefusal(retest);
         const start = coreRunStart({
           preview,
-          preflight: freshRefusal,
+          preflight: latestRefusal,
           stockCurve: freshState?.vfCurveDefault,
           // A VF retest validates the curve that is live by design; feeding the
           // stock reference as "live" skips the stock-curve start block without
@@ -2255,19 +2311,46 @@ export function showAutoOcModal(
         }
         const promotes = start.promoteTo !== null;
         try {
-          const waiver = await api.waiverAccept(device.id, expectedTarget ?? undefined);
+          const waiver = await api.waiverAccept(runDeviceId, admittedTarget ?? undefined);
           if (waiver?.accepted !== true) throw new Error('The OC waiver was not accepted.');
-          if (start.promoteTo) await api.ocModeSet(start.promoteTo, device.id, deviceKey);
-          const freshCaps = await api.getCapabilities(device.id);
-          const freshState = await api.getCurrentSettings(device.id);
-          runFreshState = freshState;
+          if (start.promoteTo) await api.ocModeSet(start.promoteTo, runDeviceId, runDeviceKey);
+          // Promotion and waiver can take time. The exact snapshot used for
+          // the plan and baseline must pass the complete admission again,
+          // before the runner can journal or write a sweep control.
+          const finalInputs = await readAutoOcFreshInputs(api, runDeviceId);
+          const finalSelection = ctx.store.get();
+          const finalDevice = finalSelection.devices?.find((row) => row.id === finalSelection.deviceId) ?? null;
+          const finalTarget = gpuApplyTargetOptions(finalDevice).expectedTarget ?? null;
+          if (!finalDevice || finalDevice.id !== runDeviceId || finalDevice.deviceKey !== runDeviceKey
+            || !sameApplyTarget(finalTarget, admittedTarget) || interruptedBlocked() || recoveryOwnsModal()
+            || sweepJournalInterruptedNotice(finalInputs.journal)) {
+            throw new Error('GPU or recovery state changed before the sweep.');
+          }
+          if (finalInputs.health.backend === 'mock' || finalInputs.gate.preview === true) {
+            throw new Error('The live host changed before the sweep.');
+          }
+          const freshCaps = finalInputs.caps;
+          const freshState = finalInputs.state;
+          device = finalDevice;
+          deviceKey = runDeviceKey;
+          expectedTarget = finalTarget;
+          deviceName = freshCaps.deviceName ?? finalDevice.name ?? '';
+          gate = finalInputs.gate;
+          arcSleepActive = finalInputs.arcSleep.policy === 'adaptive' || finalInputs.arcSleep.status === 'recovery-pending';
+          stabilityRunning = finalInputs.stability?.state === 'running';
+          activeProfileId = resolveActiveProfile(finalInputs.profiles.settings, finalInputs.profiles.profiles, deviceKey || null)?.id ?? null;
+          pendingJournalForGpu = finalInputs.journal !== null;
           caps = freshCaps;
-          units = {
-            pl: autoOcStageUnits('pl', freshCaps, deviceName),
-            voltage: autoOcStageUnits('voltage', freshCaps, deviceName),
-            core: IDENTITY_UNITS,
-            vram: autoOcStageUnits('vram', freshCaps, deviceName),
-          };
+          capsUnverified = false;
+          currentState = freshState;
+          updateOffsetStatus();
+          applyCapabilities(freshCaps, freshState);
+          const finalRefusal = admissionRefusal(retest);
+          if (!autoOcLiveRunAllowed({ preview: false, refusal: finalRefusal,
+            gateEnabled: gate.enabled === true, hasTarget: finalTarget !== null })) {
+            throw new Error(finalRefusal?.message ?? 'Auto Tuning is no longer admitted on this GPU.');
+          }
+          runFreshState = freshState;
           // A retest never plans a sweep: one core row plus the existing 60 s
           // validation, with every other stage explicitly out of the run.
           runPlan = retest ? autoOcRetestPlan(plan, retest.coreMhz) : buildPlanFrom(freshCaps, freshState, deviceName);
@@ -2290,13 +2373,14 @@ export function showAutoOcModal(
           // Only terminal entries are ever read; a running entry would sit
           // here for the rest of the run.
           unsubscribe = api.onStabilityStatus((entry) => {
+            liveness.observe(entry);
             if (entry.state === 'completed' || entry.state === 'aborted') pushed.push(entry);
           });
         } catch (caught) {
           unsubscribe?.();
           unsubscribe = null;
           if (promotes) {
-            try { await api.ocModeSet(runStartMode ?? 'stock', device.id, deviceKey); } catch { /* best effort */ }
+            try { await api.ocModeSet(runStartMode ?? 'stock', runDeviceId, runDeviceKey); } catch { /* best effort */ }
           }
           throw caught;
         }
@@ -2324,7 +2408,7 @@ export function showAutoOcModal(
           ? preRunState.vramFreqOffsetGts
           : null,
       };
-      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed);
+      const runner = preview ? previewApi() : liveApi(runId, startedAt, pushed, liveness);
       progressPlan = runPlan;
       progressPhase = 'running';
       progressHadProfile = false;
@@ -2405,6 +2489,7 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'Auto Tuning could not run', lastMessage);
     } finally {
+      liveness.close();
       unsubscribe?.();
       running = false;
       releaseOperation(runToken);
@@ -2584,7 +2669,8 @@ export function showAutoOcModal(
               try {
                 await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
                   + (undervoltStatus?.fatal ?? '') + '\n'
-                  + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null));
+                  + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null)
+                  + (undervoltStatus ? '\n' + formatVfUndervoltClockDiagnostics(undervoltStatus) : ''));
                 copyBtn.textContent = 'Copied';
                 copyBtn.disabled = true;
               } catch { /* clipboard unavailable in this host */ }
@@ -2693,7 +2779,7 @@ export function showAutoOcModal(
       }));
       if (!admission.ok && recoveryOwnsModal()) {
         actions.append(el('span', { class: 'auto-oc-modal-note', role: 'status', text: 'Unavailable while recovery is running' }));
-      } else if (!admission.ok && vfFactsNow()?.cleanupPending) {
+      } else if (!admission.ok && vfCleanupPendingNow()) {
         actions.append(el('span', { class: 'auto-oc-modal-note', role: 'status', text: 'Unavailable until VF cleanup is recovered' }));
       }
       actions.append(closeButtonRow());
@@ -2814,9 +2900,9 @@ export function showAutoOcModal(
     if (!(await requireSafeTdrPolicy())) { releaseOperation(uvToken); return; }
     // RE-RESOLVE the live selected row and RE-RUN the preflight: the cached
     // expectedTarget/refusal captured before the consent is not evidence.
-    await refresh();
+    const refreshed = await refresh(true);
     const rechecked = undervoltAdmission();
-    if (!rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
+    if (!refreshed || !rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
       lastMessage = rechecked.reason
         ?? 'GPU changed during TDR confirmation; nothing written.';
       toast('error', 'VF Auto Tuning blocked', lastMessage);
@@ -2841,6 +2927,7 @@ export function showAutoOcModal(
       return;
     }
     undervoltRun = true;
+    runnerActions.reset();
     undervoltCancelled = false;
     undervoltStatus = null;
     lastMessage = 'Starting the VF Undervolt…';
@@ -2868,6 +2955,14 @@ export function showAutoOcModal(
         ? capture.baseline.vramFreqOffsetGts
         : (typeof currentState?.vramFreqOffsetGts === 'number' ? currentState.vramFreqOffsetGts : null),
     };
+    const liveness = createRunnerLiveness(
+      (ack) => api.stabilityRunLivenessAck(ack),
+      () => {
+        undervoltCancelled = true;
+        toast('warn', 'Auto Tuning recovery', 'The tuning run may be stale and recovery may be in progress. Wait for recovery to finish before tuning again.');
+      },
+    );
+    const unsubscribeLiveness = api.onStabilityStatus((entry) => liveness.observe(entry));
     const uvApi: VfUndervoltApi = {
       capture: async () => capture,
       journal: async (entry) => {
@@ -2885,8 +2980,9 @@ export function showAutoOcModal(
           },
         });
       },
-      clearJournal: async () => { await api.autoOcJournalClear(); },
+      clearJournal: async () => { await runnerActions.clear(); },
       startSession: async (seconds, options) => {
+        liveness.beginStart();
         const run = await api.stabilityRunStart({
           deviceKey, cadenceMs: AUTO_OC_CADENCE_MS, durationSec: seconds,
           onAbort: 'none',
@@ -2894,6 +2990,8 @@ export function showAutoOcModal(
           ...(options?.loadProfile === undefined ? {} : { loadProfile: options.loadProfile }),
           ...(options?.probeInterval === undefined ? {} : { probeInterval: options.probeInterval }),
         });
+        liveness.adopt(run);
+        runnerActions.observe(run);
         return run.runId;
       },
       pollSession: async (id) => {
@@ -2901,11 +2999,13 @@ export function showAutoOcModal(
           api.stabilityRunStatus(id).catch(() => null),
           device ? api.telemetryLatest(device.id).catch(() => null) : Promise.resolve(null),
         ]);
+        if (latest) liveness.observe(latest);
+        if (latest) runnerActions.observe(latest);
         // `state: 'unknown'` is the host saying "no such run", not a live sample.
         if (!latest || latest.state === 'unknown') return null;
         const total = Number(latest.whea?.errorCount ?? 0);
         const base = Number(latest.whea?.baselineErrorCount ?? 0);
-        const sweep = latest as typeof latest & { loadProfile?: string | null; curveCoverage?: VfCurveCoverage | null; curveSamples?: VfCurveSample[] | null; workloadPlanIntensity?: number | null; metrics?: typeof latest.metrics & { gpuVoltageV?: number | null; throttle?: Record<string, unknown> | number | null } };
+        const sweep = latest as typeof latest & { loadProfile?: string | null; curveCoverage?: VfCurveCoverage | null; curveSamples?: VfCurveSample[] | null; workloadPlanIntensity?: number | null; workloadProbeBandsPerCheck?: number | null; workloadProbeCycleSubmissions?: number | null; workloadProbeComputeOracle?: string | null; workloadArtifactFailure?: VfArtifactFailure | null; metrics?: typeof latest.metrics & { gpuVoltageV?: number | null; throttle?: Record<string, unknown> | number | null } };
         return {
           ...toWindowStatus(latest),
           ...autoOcHostTaxonomyFields(latest),
@@ -2953,9 +3053,15 @@ export function showAutoOcModal(
           workloadSubmits: latest.workloadSubmits ?? null,
           workloadUniqueBytes: latest.workloadUniqueBytes ?? null,
           workloadUniqueBytesPerSec: latest.workloadUniqueBytesPerSec ?? null,
+          workloadProbeBandsPerCheck: sweep.workloadProbeBandsPerCheck ?? null,
+          workloadProbeCycleSubmissions: sweep.workloadProbeCycleSubmissions ?? null,
+          workloadProbeComputeOracle: sweep.workloadProbeComputeOracle ?? null,
+          workloadArtifactFailure: sweep.workloadArtifactFailure ?? null,
+          renderFaults: latest.renderFaults ?? null,
+          abortDetails: latest.abortDetails ?? null,
         };
       },
-      cancelSession: async (id) => { await api.stabilityRunCancel(id).catch(() => undefined); },
+      cancelSession: async (id) => { await runnerActions.cancel(id); },
       applyCurve: async (curve, previous) => {
         const response = await applyPatch({
           vfCurve: curve, vfCurveBaseline: previous, vfCurveSearchAdmission: true,
@@ -3045,6 +3151,7 @@ export function showAutoOcModal(
             + (control?.message ? ': ' + control.message : '.'));
         }
       },
+      tdrRecovery: () => tdrRecoveryProbe(),
       restoreBaseline: applyBaselineRestore,
       verifyBaseline: (captured) => verifyBaselineMatches(captured, currentBinding(), true),
       restoreMode: async () => { if (device) await api.ocModeSet(previousMode ?? 'stock', device.id, deviceKey); },
@@ -3111,7 +3218,7 @@ export function showAutoOcModal(
       // actions and the abort message. Other fatals keep the toast.
       if (final.fatal && final.cleanupPending) {
         // Inline only — deliberately no toast (and never the success branch).
-      } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal);
+      } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal, undefined, formatVfUndervoltClockDiagnostics(final));
       else if (final.phase === 'cancelled') toast('info', 'VF Undervolt cancelled', 'The pre-sweep tuple was restored.');
       else if (final.resultReady) toast('info', 'VF Undervolt complete', 'Tested settings are live; review the result to apply or dismiss.');
       // A kept tuple whose journal could not be cleared is not a clean
@@ -3121,46 +3228,51 @@ export function showAutoOcModal(
       lastMessage = caught instanceof Error ? caught.message : String(caught);
       toast('error', 'VF Undervolt could not run', lastMessage);
     } finally {
+      liveness.close();
+      unsubscribeLiveness();
       undervoltRun = false;
       releaseOperation(uvToken);
       void refresh();
     }
   }
 
+  interface PreflightCheck {
+    label: string;
+    state: AutoOcPreflightState;
+    /** Optional stage / preview exemption: a non-ready state never blocks. */
+    optional?: boolean;
+  }
+
+  /** Admission blockers that are not one of the checklist rows. */
+  function nonRowBlockers(): string[] {
+    const blockers: string[] = [];
+    if (facts?.autoTuningModel === null) blockers.push('Unsupported model: ' + AUTO_TUNING_UNSUPPORTED_NOTE);
+    if (!preview && expectedTarget === null) blockers.push('No native apply target is resolved for this GPU.');
+    if (recoveryOwnsModal()) blockers.push('Recovery is running or unverified on this GPU.');
+    if (vfCleanupPendingNow()) blockers.push('VF cleanup latch: recover verified stock first.');
+    // An interrupted restore is the conditional Pre-sweep restore verified row.
+    return blockers;
+  }
+
   function paintVf(): void {
-    const vf = vfFactsNow();
-    if (!vf || !facts) {
+    const shared = sharedPreflight;
+    if (!shared || !facts) {
       body.append(el('p', { class: 'auto-oc-modal-note', text: 'No GPU is selected.' }));
       return;
     }
-    const checks: Array<{ label: string; ok: boolean; optional?: boolean; unknown?: boolean }> = [
-      { label: 'B-series GPU', ok: facts.battlemage },
-      { label: 'Discrete GPU', ok: !facts.integrated && !facts.mobile },
-      { label: 'VF curve', ok: vf.vfSupported },
-      { label: 'Curve range', ok: vf.rangeOk },
-      { label: 'STOCK curve', ok: vf.stockOk },
-      { label: 'Live curve', ok: vf.liveOk },
-      { label: 'Curve reference', ok: vf.referenceOk },
-      // Unknown is its own state, never a green check.
-      { label: 'Zero core offsets', ok: vf.coreZero === true, unknown: vf.coreZero === null },
-      { label: 'Fan Auto', ok: vf.fanAuto, optional: preview },
-      { label: 'No active profile', ok: !facts.activeProfile },
-      { label: 'Arc Sleep idle', ok: !facts.arcSleepActive },
-      { label: 'Stability test idle', ok: !facts.stabilityRunning },
-      { label: 'Elevated host', ok: vf.elevated, optional: preview },
-      { label: 'Live gate', ok: vf.gateEnabled, optional: preview },
-    ];
+    const cleanupPending = vfCleanupPendingNow();
+    const checks: PreflightCheck[] = [...shared.rows];
     // The core preflight is the other half of the admission decision: when it
     // refuses (custom curve, unavailable frequency control, ...) the VF list
     // must name it instead of showing an all-green checklist.
-    if (refusal) checks.push({ label: 'Core tuning: ' + refusal.message, ok: false });
-    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', ok: false });
-    if (vf.cleanupPending) checks.push({ label: 'VF cleanup latch — Blocked: recover verified stock first', ok: false });
-    const blockingCount = checks.filter((check) => !check.ok && !check.optional).length;
-    body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview', vf.cleanupPending
-      ? 'Preflight blocked — ' + blockingCount + ' check' + (blockingCount === 1 ? '' : 's') + ' needs attention'
-      : undefined, recheckButton()));
-    if (vf.cleanupPending) {
+    if (refusal) checks.push({ label: 'Core tuning: ' + refusal.message, state: 'not-ready' });
+    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', state: 'not-ready' });
+    if (cleanupPending) checks.push({ label: 'VF cleanup latch - Blocked: recover verified stock first', state: 'not-ready' });
+    const blockingCount = checks.filter(autoOcRowBlocks).length;
+    body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview', cleanupPending
+      ? 'Preflight blocked - ' + blockingCount + ' check' + (blockingCount === 1 ? '' : 's') + ' needs attention'
+      : undefined, recheckButton(), nonRowBlockers()));
+    if (cleanupPending) {
       body.append(el('p', { class: 'auto-oc-modal-note', role: 'status', text: 'Open Tuning → VF curve → “Stage stock recovery”, apply stock, then return.' }));
     }
     body.append(vramControl());
@@ -3171,20 +3283,26 @@ export function showAutoOcModal(
 
   /** One summary line + a collapsed disclosure for the full check list. */
   function preflightSection(
-    checks: Array<{ label: string; ok: boolean; optional?: boolean; unknown?: boolean }>,
+    checks: PreflightCheck[],
     refusal: AutoOcRefusal | null,
     ariaLabel = 'Preflight checks',
     optionalTitle = 'Optional stage not exposed - skipped',
     blockingSummary?: string,
     action?: HTMLElement | null,
+    blockers: string[] = [],
   ): HTMLElement {
-    const blocking = checks.filter((check) => !check.ok && !check.optional);
-    const optional = checks.filter((check) => !check.ok && check.optional);
-    const passed = checks.length - blocking.length - optional.length;
+    const blocking = checks.filter(autoOcRowBlocks);
+    const optional = checks.filter((check) => check.state === 'skipped');
+    const passed = checks.filter((check) => check.state === 'ready').length;
     const named = blocking.slice(0, 3).map((check) => check.label).join(', ')
       + (blocking.length > 3 ? ' +' + (blocking.length - 3) + ' more' : '');
-    const summary = blocking.length > 0
-      ? (blockingSummary ?? 'Preflight ⚠ ' + blocking.length + ' blocking check' + (blocking.length === 1 ? '' : 's') + ' · ' + named)
+    // The summary is derived from the EFFECTIVE admission: a non-row blocker
+    // or a refusal never lets it claim that all checks passed.
+    const blocked = blocking.length > 0 || blockers.length > 0 || refusal !== null;
+    const summary = blocked
+      ? (blockingSummary ?? 'Preflight ⚠ ' + (blocking.length > 0
+        ? blocking.length + ' blocking check' + (blocking.length === 1 ? '' : 's') + ' · ' + named
+        : 'Blocked' + (blockers[0] ? ' · ' + blockers[0] : refusal ? ' · ' + refusal.message : '')))
       : optional.length > 0
         ? 'Preflight ✓ ' + passed + ' of ' + checks.length + ' · ' + optional.length + ' optional skipped'
         : 'Preflight ✓ All checks passed';
@@ -3203,7 +3321,7 @@ export function showAutoOcModal(
     }, [
       el('span', {
         class: 'auto-oc-preflight-summary',
-        dataset: { state: blocking.length > 0 ? 'blocking' : 'ok' },
+        dataset: { state: blocked ? 'blocking' : 'ok' },
         text: summary,
       }),
       chevron,
@@ -3212,25 +3330,39 @@ export function showAutoOcModal(
     for (const check of checks) {
       // Unknown (a value that could not be read) is its own state: never a
       // green check, never silently folded into "Not ready".
-      const state = check.unknown ? 'unknown' : check.ok ? 'true' : check.optional ? 'optional' : 'false';
+      const dataOk = check.state === 'ready' ? 'true'
+        : check.state === 'skipped' ? 'optional'
+          : check.state === 'unknown' ? 'unknown' : 'false';
       // The mark glyph is decorative; the row's state is carried as text so a
       // screen reader hears "Ready/Not ready/Skipped/Unknown" before the label,
       // and the ambiguous dash becomes the word "Skipped".
-      const stateLabel = check.unknown ? 'Unknown' : check.ok ? 'Ready' : check.optional ? 'Skipped' : 'Not ready';
+      const stateLabel = check.state === 'ready' ? 'Ready'
+        : check.state === 'skipped' ? 'Skipped'
+          : check.state === 'unknown' ? 'Unknown' : 'Not ready';
       checklist.append(el('li', {
         class: 'auto-oc-check',
-        dataset: { ok: state },
-        title: check.unknown ? 'Unknown - refresh the GPU' : check.ok ? 'Ready' : check.optional ? optionalTitle : 'Not ready',
+        dataset: { ok: dataOk },
+        title: check.state === 'unknown' ? 'Unknown - refresh the GPU'
+          : check.state === 'ready' ? 'Ready'
+            : check.state === 'skipped' ? optionalTitle : 'Not ready',
       }, [
         el('span', {
           class: 'auto-oc-check-mark', 'aria-hidden': 'true',
-          text: check.unknown ? '?' : check.ok ? '✓' : check.optional ? 'Skipped' : '✗',
+          text: check.state === 'ready' ? '✓' : check.state === 'skipped' ? 'Skipped' : check.state === 'unknown' ? '?' : '✗',
         }),
         el('span', { class: 'sr-only', text: stateLabel + ': ' }),
         el('span', { text: check.label }),
       ]));
     }
     const section = el('div', { class: 'auto-oc-modal-section auto-oc-preflight' }, [toggle, checklist]);
+    if (blockers.length > 0) {
+      section.append(el('ul', { class: 'auto-oc-checks auto-oc-blockers', 'aria-label': 'Admission blockers' },
+        blockers.map((text) => el('li', { class: 'auto-oc-check', dataset: { ok: 'false' } }, [
+          el('span', { class: 'auto-oc-check-mark', 'aria-hidden': 'true', text: '✗' }),
+          el('span', { class: 'sr-only', text: 'Blocked: ' }),
+          el('span', { text }),
+        ]))));
+    }
     // The Re-check action exists only while the offset control is
     // unavailable; its announced result is one persistent status line.
     if (action) section.append(action);
@@ -3255,7 +3387,7 @@ export function showAutoOcModal(
 
   /** The facts ONE card compares with stock. Undervolt adds the VF reference. */
   function recoveryStockFacts(curve: boolean): TuningStockFacts {
-    const vf = curve ? vfFactsNow() : null;
+    const tables = curve ? curveTableFactsNow() : null;
     return {
       coreOffsetMhz: currentState?.gpuFreqOffsetMhz,
       voltOffsetV: currentState?.gpuVoltOffsetV,
@@ -3264,7 +3396,7 @@ export function showAutoOcModal(
       vramFreqOffsetGts: currentState?.vramFreqOffsetGts,
       vramFreqOffsetDefault: caps?.ranges?.vramFreqOffsetGts?.default,
       // Both sides of the curve must be readable before the reference counts.
-      curveReferenceOk: vf && vf.stockOk && vf.liveOk ? vf.referenceOk : null,
+      curveReferenceOk: tables && tables.stockOk && tables.liveOk ? tables.referenceOk : null,
     };
   }
 
@@ -3473,31 +3605,26 @@ export function showAutoOcModal(
    *  failed restore is an assertive alert naming the host error, the
    *  Re-check action and the host-backed Reset (disabled only when the host
    *  cannot run it or is busy); a verified restore is
-   *  a quiet stopped status that only offers a retest it can prove. Either
+   *  a quiet stopped status. Either
    *  way the modal opens STOPPED - nothing here starts a runner. */
   function interruptedAlertSection(): HTMLElement | null {
     if (!interrupted) return null;
     const modeLabel = interrupted.mode === 'vf' ? 'Undervolt' : 'Overclock';
     const recheck = recheckButton();
     if (interrupted.outcome === 'restored') {
-      const candidate = currentRetestCandidate();
-      const canRetest = candidate !== null && retestAllowed();
       // A fresh run is a real path only when the preflight actually admits it.
       const freshPath = !interruptedBlocked() && autoOcLiveRunAllowed({
-        preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
+        preview, refusal: admissionRefusal(), gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
       });
       const rows: HTMLElement[] = [
         el('p', { text: 'Auto Tuning stopped — settings restored. No run in progress.' }),
       ];
-      if (canRetest) rows.push(retestButton(candidate));
-      else if (candidate === null) {
-        rows.push(el('p', {
-          class: 'auto-oc-modal-note auto-oc-retest-absent',
-          text: 'No verified settings from the last run are available.',
-        }));
-      }
+      rows.push(el('p', {
+        class: 'auto-oc-modal-note auto-oc-retest-absent',
+        text: 'Retesting recovered settings is not supported yet.',
+      }));
       // Only promise a way forward that actually exists.
-      if (canRetest || freshPath) {
+      if (freshPath) {
         rows.push(el('p', { class: 'auto-oc-modal-note auto-oc-rerun-note', text: 'Re-run to continue.' }));
       }
       if (recheck) rows.push(recheck);
@@ -3597,22 +3724,25 @@ export function showAutoOcModal(
       return;
     }
 
-    // 1. Preflight: compact chips. PL and voltage are OPTIONAL stages (an
-    // unsupported one is skipped), the rest are gates.
-    const checks: Array<{ label: string; ok: boolean; optional?: boolean }> = [
-      { label: 'B-series GPU', ok: facts.battlemage },
-      { label: 'Discrete GPU', ok: !facts.integrated && !facts.mobile },
-      { label: 'Core offset', ok: facts.offsetSupported && facts.offsetRange !== null },
-      { label: 'Power limit', ok: facts.powerLimitSupported === true, optional: true },
-      { label: 'Voltage', ok: facts.voltageSupported === true, optional: true },
-      { label: 'Stock core', ok: facts.liveOffsetMhz === 0 },
-      { label: 'Fan Auto', ok: !facts.fanControl || facts.fanMode === 'auto' },
-      { label: 'No active profile', ok: !facts.activeProfile },
-      { label: 'Arc Sleep idle', ok: !facts.arcSleepActive },
-      { label: 'Stability test idle', ok: !facts.stabilityRunning },
+    // 1. Preflight: the fourteen shared Undervolt predicates first, then the
+    // Overclock-only rows. PL and voltage are OPTIONAL stages (an unsupported
+    // one is skipped), the rest are gates.
+    const checks: PreflightCheck[] = [
+      ...(sharedPreflight?.rows ?? []),
+      ...evaluateAutoOcStageRows({
+        capsReadable: caps !== null && !capsUnverified,
+        offsetSupported: facts.offsetSupported,
+        offsetRange: facts.offsetRange,
+        powerLimitSupported: facts.powerLimitSupported === true,
+        voltageSupported: facts.voltageSupported === true,
+        liveOffsetMhz: facts.liveOffsetMhz,
+        interruptedBlocked: interruptedBlocked(),
+      }),
     ];
-    if (interruptedBlocked()) checks.push({ label: 'Pre-sweep restore verified', ok: false });
-    body.append(preflightSection(checks, refusal, 'Preflight checks', 'Optional stage not exposed - skipped', undefined, recheckButton()));
+    body.append(preflightSection(
+      checks, admissionRefusal(), 'Preflight checks', 'Optional stage not exposed - skipped',
+      undefined, recheckButton(), nonRowBlockers(),
+    ));
     body.append(vramControl());
     if (!preview && gate) body.append(summarizedParagraph(gate.reason, { class: 'auto-oc-gate' }));
     const recovery = recoverySection('core');
@@ -3667,13 +3797,13 @@ export function showAutoOcModal(
       // write-free preview used to bypass it, which let the UI say "Blocked"
       // and still offer a run.
       const enabled = autoOcLiveRunAllowed({
-        preview, refusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
+        preview, refusal: admissionRefusal(), gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
       }) && !interruptedBlocked();
       actions.append(el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm auto-oc-run',
         // With nothing verified to retest, the honest next step is a new run.
-        text: interrupted !== null && interrupted.outcome === 'restored' && currentRetestCandidate() === null
+        text: interrupted !== null && interrupted.outcome === 'restored'
           ? 'Start a new run'
           : preview ? 'Run preview' : 'Run test',
         title: interruptedBlocked()

@@ -5,7 +5,7 @@
 
 use super::{
     auto_oc::{
-        journal_pending, manual_zero_stock_lease, recovery_action, validate_journal,
+        journal_pending, manual_zero_stock_lease, recovery_action, validate_journal, vf_restore_curve_matches,
         validate_journal_vf_curve, Journal, LiveRecoveryState, RecoveryAction,
     },
     platform_context,
@@ -604,6 +604,31 @@ impl AutoOcJournalStore {
         self.file.remove()
     }
 
+    /// Runner clear must not consume a later update to the same journal.
+    pub fn clear_if_unchanged(&self, expected: &Journal) -> Result<(), String> {
+        let _guard = self.guard()?;
+        let current = self.read_locked()?.ok_or("the journal changed before it could be cleared")?;
+        if current.stage.as_deref() == Some("manual") && journal_pending(&current) {
+            return Err("the manual tuning-revert lease is pending; it can only be completed by its owner".into());
+        }
+        if current != *expected { return Err("the journal changed before it could be cleared".into()); }
+        self.clear_restore_provenance_locked(&current.run_id)?;
+        self.file.remove()
+    }
+
+    /// Preserve a journal created after an earlier empty inspection.
+    pub fn clear_if_absent(&self) -> Result<(), String> {
+        let _guard = self.guard()?;
+        if self.read_locked()?.is_some() {
+            return Err("the journal changed before it could be cleared".into());
+        }
+        if let Some(run_id) = self.read_provenance_file().ok()
+            .and_then(|file| file.records.iter().find(|r| !r.retired).map(|r| r.run_id.clone())) {
+            self.clear_restore_provenance_locked(&run_id)?;
+        }
+        self.file.remove()
+    }
+
     /// Remove a journal that is not a pending manual lease. A pending manual
     /// lease belongs to the revert finalizer and can only be completed by
     /// `complete_manual_lease`.
@@ -864,19 +889,6 @@ fn journal_patch_value_matches(expected: &Value, actual: Option<&Value>) -> bool
             want.as_f64().zip(got.as_f64()).is_some_and(|(want, got)| (want - got).abs() <= 0.01)
         }
         (Value::String(want), Some(Value::String(got))) => want == got,
-        (Value::Array(want), Some(Value::Array(got))) => {
-            // A VF curve: same point count, each point's voltage/frequency
-            // read back within rounding. The recovery driver's post-read
-            // re-checks the curve exactly before the journal may clear.
-            want.len() == got.len() && want.iter().zip(got.iter()).all(|(point, read)| {
-                let close = |key: &str| {
-                    point.get(key).and_then(Value::as_f64)
-                        .zip(read.get(key).and_then(Value::as_f64))
-                        .is_some_and(|(a, b)| (a - b).abs() <= 0.01)
-                };
-                close("voltageV") && close("freqMhz")
-            })
-        }
         (want, Some(got)) => want == got,
         _ => false,
     }
@@ -888,13 +900,39 @@ fn journal_patch_value_matches(expected: &Value, actual: Option<&Value>) -> bool
 fn verify_journal_patch_readback(patch: &Value, state: &Value) -> Result<(), String> {
     let object = patch.as_object().expect("patch object");
     for (key, expected) in object {
-        if !journal_patch_value_matches(expected, state.get(key)) {
+        let matches = if key == "vfCurve" {
+            let expected = serde_json::from_value::<Vec<VfCurvePoint>>(expected.clone());
+            let actual = state.get(key).cloned().and_then(|v| serde_json::from_value::<Vec<VfCurvePoint>>(v).ok());
+            expected.ok().zip(actual).is_some_and(|(want, got)| vf_restore_curve_matches(&want, &got))
+        } else {
+            journal_patch_value_matches(expected, state.get(key))
+        };
+        if !matches {
             return Err(format!(
                 "the journal restore read-back does not match the recorded {key} value"
             ));
         }
     }
     Ok(())
+}
+
+const RESTORE_READ_ATTEMPTS: usize = 3;
+
+fn verify_curve_with_retries(
+    patch: &Value, initial: &Value, read: &dyn Fn() -> Result<Value, String>,
+) -> Result<(), String> {
+    let mut last_error = match verify_journal_patch_readback(patch, initial) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    for _ in 1..RESTORE_READ_ATTEMPTS {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match read().and_then(|state| verify_journal_patch_readback(patch, &state)) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(format!("after {RESTORE_READ_ATTEMPTS} read-back attempts: {last_error}"))
 }
 
 /// Apply a journal restore tuple through the apply channel's own contract.
@@ -908,13 +946,14 @@ fn verify_journal_patch_readback(patch: &Value, state: &Value) -> Result<(), Str
 /// verified zero core offsets, the curve alone, then the recorded scalars
 /// and fan mode (including the recorded offsets), because the driver only
 /// accepts a curve write with both core offsets at zero. Each leg is
-/// verified against the state its own apply returned, and the first
-/// failure stops the restore: the caller keeps the journal, and a retry
-/// redoes the same idempotent legs in the same order.
+/// verified against the state its own apply returned; the curve leg can
+/// retry identity-bound reads without repeating the write. A failure keeps
+/// the journal, and a later recovery retries the same idempotent legs.
 pub fn apply_journal_restore(
     settings: &Value,
     patch: &dyn Fn(&Value) -> Result<Value, String>,
     patch_temperature: &dyn Fn(&Value) -> Result<Value, String>,
+    read: &dyn Fn() -> Result<Value, String>,
 ) -> Result<(), String> {
     let mut remainder = settings.as_object().cloned()
         .ok_or("the journal restore settings must be an object")?;
@@ -973,7 +1012,7 @@ pub fn apply_journal_restore(
         let state = patch(&curve_patch).map_err(|error| {
             format!("the VF curve restore could not be applied: {error}")
         })?;
-        verify_journal_patch_readback(&curve_verify_patch, &state).map_err(|error| {
+        verify_curve_with_retries(&curve_verify_patch, &state, read).map_err(|error| {
             format!("the VF curve restore could not be verified: {error}")
         })?;
     }
@@ -1223,14 +1262,17 @@ pub fn reconcile_pending_journal_checked(
                         format!("the stock reset could not be verified: {error}")),
                 }
             } else {
-                let after = match io.read_live(&journal) {
-                    Ok(after) => after,
-                    Err(error) => return JournalRecoveryOutcome::Failed(format!("the restore could not be verified: {error}")),
-                };
-                if recovery_action(Some(&journal), &after.view()) != RecoveryAction::Clear {
-                    return JournalRecoveryOutcome::Failed(
-                        "the restore read-back does not match the pre-sweep tuple".into());
+                let mut verification = Err("the restore read-back does not match the pre-sweep tuple".to_owned());
+                for attempt in 0..RESTORE_READ_ATTEMPTS {
+                    if attempt > 0 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+                    verification = match io.read_live(&journal) {
+                        Ok(after) if recovery_action(Some(&journal), &after.view()) == RecoveryAction::Clear => Ok(()),
+                        Ok(_) => Err("the restore read-back does not match the pre-sweep tuple".into()),
+                        Err(error) => Err(format!("the restore could not be verified: {error}")),
+                    };
+                    if verification.is_ok() { break; }
                 }
+                if let Err(error) = verification { return JournalRecoveryOutcome::Failed(error); }
             }
             match io.clear(&journal) {
                 Ok(()) => JournalRecoveryOutcome::Restored,
@@ -1300,6 +1342,9 @@ mod tests {
         live: std::cell::RefCell<OwnedLiveRecovery>,
         apply_fails: bool,
         verify_matches: bool,
+        restore_shift: f64,
+        fail_after_reads: bool,
+        after_reads: std::cell::Cell<usize>,
         whole_stock: std::cell::Cell<Option<bool>>,
         applies: std::cell::Cell<usize>,
         clears: std::cell::Cell<usize>,
@@ -1310,6 +1355,7 @@ mod tests {
     impl<'a> FakeIo<'a> {
         fn new(live: OwnedLiveRecovery) -> Self {
             Self { live: std::cell::RefCell::new(live), apply_fails: false, verify_matches: true,
+                restore_shift: 0.0, fail_after_reads: false, after_reads: std::cell::Cell::new(0),
                 whole_stock: std::cell::Cell::new(Some(true)),
                 applies: std::cell::Cell::new(0), clears: std::cell::Cell::new(0), store: None }
         }
@@ -1320,6 +1366,10 @@ mod tests {
 
     impl JournalRecoveryIo for FakeIo<'_> {
         fn read_live(&self, _journal: &Journal) -> Result<OwnedLiveRecovery, String> {
+            if self.applies.get() > 0 {
+                self.after_reads.set(self.after_reads.get() + 1);
+                if self.fail_after_reads { return Err("driver read failed".into()); }
+            }
             Ok(self.live.borrow().clone())
         }
         fn apply_restore(&self, journal: &Journal) -> Result<(), String> {
@@ -1335,6 +1385,9 @@ mod tests {
                     vf_curve: journal.vf.as_ref().map(|vf| vf.restore_curve.clone())
                         .or(journal.stock_vf_curve.clone()),
                 };
+                if let Some(curve) = &mut self.live.borrow_mut().vf_curve {
+                    for point in curve { point.voltage_v += self.restore_shift; }
+                }
             }
             Ok(())
         }
@@ -1487,6 +1540,23 @@ mod tests {
     }
 
     #[test]
+    fn vf_recovery_only_clears_after_normalized_post_restore_readback() {
+        for (shift, fail_read, expected_success) in [(0.075, false, true), (0.151, false, false), (0.0, true, false)] {
+            let temp = Temp::new();
+            let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+            store.write(&vf_record("soaking")).unwrap();
+            let mut io = FakeIo::for_store(changed_live(), &store);
+            io.restore_shift = shift;
+            io.fail_after_reads = fail_read;
+            let outcome = checked_boot(&store, &io);
+            assert_eq!(outcome == JournalRecoveryOutcome::Restored, expected_success, "{outcome:?}");
+            assert_eq!(store.pending(), !expected_success);
+            assert_eq!(io.applies.get(), 1, "never retry the write or auto-resume");
+            assert_eq!(io.after_reads.get(), if expected_success { 1 } else { RESTORE_READ_ATTEMPTS });
+        }
+    }
+
+    #[test]
     fn no_journal_takes_no_action() {
         let temp = Temp::new();
         let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
@@ -1622,6 +1692,45 @@ mod tests {
         store.write(&value).and_then(|_| store.read()).unwrap().unwrap()
     }
 
+    #[test]
+    fn vf_restore_patch_accepts_only_normalized_curve_readback() {
+        let expected = journal_restore_settings(&mixed_temp_journal());
+        let patch = json!({"vfCurve": expected["vfCurve"]});
+        let mut shifted = patch.clone();
+        for point in shifted["vfCurve"].as_array_mut().unwrap() {
+            point["voltageV"] = json!(point["voltageV"].as_f64().unwrap() + 0.075);
+        }
+        assert!(verify_journal_patch_readback(&patch, &shifted).is_ok());
+        shifted["vfCurve"][1]["freqMhz"] = json!(2801);
+        assert!(verify_journal_patch_readback(&patch, &shifted).is_err());
+    }
+
+    #[test]
+    fn vf_restore_retries_readback_without_rewriting_and_fails_closed() {
+        let expected = journal_restore_settings(&mixed_temp_journal());
+        let patch = json!({"vfCurve": expected["vfCurve"]});
+        let reads = std::cell::Cell::new(0);
+        assert!(verify_curve_with_retries(&patch, &json!({}), &|| {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { Err("read failed".into()) } else { Ok(patch.clone()) }
+        }).is_ok());
+        assert_eq!(reads.get(), 2);
+        reads.set(0);
+        assert!(verify_curve_with_retries(&patch, &json!({}), &|| {
+            reads.set(reads.get() + 1);
+            Err("read failed".into())
+        }).is_err());
+        assert_eq!(reads.get(), 2);
+        reads.set(0);
+        let mut wrong = patch.clone();
+        wrong["vfCurve"][1]["freqMhz"] = json!(2801);
+        assert!(verify_curve_with_retries(&patch, &wrong, &|| {
+            reads.set(reads.get() + 1);
+            Ok(wrong.clone())
+        }).is_err());
+        assert_eq!(reads.get(), 2);
+    }
+
     fn journal_with_offsets(freq: f64, volt_raw: f64) -> Journal {
         let temp = Temp::new();
         let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
@@ -1639,7 +1748,7 @@ mod tests {
         assert!(settings["tempLimitC"].is_number() && settings.as_object().unwrap().len() > 1,
             "the fixture really is a mixed patch: {settings}");
         let fake = FakePatch::new();
-        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap();
         assert_eq!(fake.temp_calls.borrow().clone(), vec![json!({"tempLimitC": journal.stock_temp_limit.unwrap()})],
             "the temperature limit goes first, alone, through the leased lane");
         let calls = fake.calls.borrow();
@@ -1666,7 +1775,7 @@ mod tests {
         // because it routes only through the leased closure.
         let settings = json!({"tempLimitC": 90.0});
         let fake = FakePatch::new();
-        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap();
         assert!(fake.calls.borrow().is_empty(), "the direct lane never saw the temperature");
         assert_eq!(fake.temp_calls.borrow().len(), 1);
         assert_eq!(fake.state.borrow()["tempLimitC"], json!(90.0));
@@ -1677,7 +1786,7 @@ mod tests {
         let settings = journal_restore_settings(&mixed_temp_journal());
         let fake = FakePatch::new();
         fake.fail_temp.set(true);
-        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap_err();
         assert!(error.contains("temperature"), "{error}");
         assert_eq!(fake.temp_calls.borrow().len(), 1);
         assert!(fake.calls.borrow().is_empty(), "no direct-lane write after a temp failure");
@@ -1688,7 +1797,7 @@ mod tests {
         let settings = journal_restore_settings(&mixed_temp_journal());
         let fake = FakePatch::new();
         fake.fail_remainder.set(true);
-        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap_err();
         assert!(error.contains("remaining"), "{error}");
         assert_eq!(fake.state.borrow()["tempLimitC"], json!(90.0),
             "temp already landed; the caller keeps the journal for retry");
@@ -1699,7 +1808,7 @@ mod tests {
         let settings = journal_restore_settings(&mixed_temp_journal());
         let fake = FakePatch::new();
         fake.corrupt_temp_readback.set(true);
-        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap_err();
         assert!(error.contains("could not be verified"), "{error}");
         assert!(fake.calls.borrow().is_empty(), "a lied-to read-back never reaches the direct lane");
     }
@@ -1709,9 +1818,9 @@ mod tests {
         let settings = journal_restore_settings(&mixed_temp_journal());
         let fake = FakePatch::new();
         fake.fail_remainder.set(true);
-        assert!(apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).is_err());
+        assert!(apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).is_err());
         fake.fail_remainder.set(false);
-        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap();
         assert_eq!(fake.temp_calls.borrow().len(), 2, "the leased temp leg reruns identically");
         let calls = fake.calls.borrow();
         assert_eq!(calls.len(), 6, "zero+curve+remainder, twice: {calls:?}");
@@ -1734,7 +1843,7 @@ mod tests {
             state["gpuFreqOffsetMhz"] = json!(175.0);
             state["gpuVoltOffsetV"] = json!(30.0);
         }
-        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap();
         let state = fake.state.borrow();
         assert_eq!(state["gpuFreqOffsetMhz"], json!(0.0));
         assert_eq!(state["gpuVoltOffsetV"], json!(0.0));
@@ -1752,7 +1861,7 @@ mod tests {
             state["gpuFreqOffsetMhz"] = json!(175.0);
             state["gpuVoltOffsetV"] = json!(30.0);
         }
-        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap();
+        apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap();
         let state = fake.state.borrow();
         assert_eq!(state["gpuFreqOffsetMhz"], json!(50.0), "the recorded offset lands after the curve");
         assert_eq!(state["gpuVoltOffsetV"], json!(30.0));
@@ -1765,7 +1874,7 @@ mod tests {
         let settings = journal_restore_settings(&journal);
         let fake = FakePatch::new();
         fake.fail_curve.set(true);
-        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch)).unwrap_err();
+        let error = apply_journal_restore(&settings, &|patch| fake.apply(patch), &|patch| fake.apply_temp(patch), &|| Ok(fake.state.borrow().clone())).unwrap_err();
         assert!(error.contains("VF curve"), "{error}");
         let calls = fake.calls.borrow();
         assert_eq!(calls.len(), 2, "zero leg, curve leg, then stop: {calls:?}");
@@ -2668,6 +2777,19 @@ mod tests {
         let current = store.read().unwrap().unwrap();
         assert_eq!(current.stage.as_deref(), Some("manual"));
         assert_eq!(current.run_id, "run-1");
+    }
+
+    #[test]
+    fn runner_clear_refuses_a_same_phase_journal_changed_after_inspection() {
+        let temp = Temp::new();
+        let store = AutoOcJournalStore::new(temp.0.clone()).unwrap();
+        store.write(&record("applying")).unwrap();
+        let inspected = store.read().unwrap().unwrap();
+        let mut changed = record("applying");
+        changed["targetMhz"] = json!(75);
+        store.write(&changed).unwrap();
+        assert!(store.clear_if_unchanged(&inspected).unwrap_err().contains("changed"));
+        assert_eq!(store.read().unwrap().unwrap().target_mhz, 75);
     }
 
     #[test]

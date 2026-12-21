@@ -114,6 +114,61 @@ a new `power::on_ac() -> Option<bool>` is required and `None` refuses. Condition
 rely on `caps`: a hybrid laptop enumerates its discrete Arc with `integrated:false`, so the
 `deviceKeys` check plus the mobile name fallback are the honest bounds available today.
 
+### Shared VF preflight (Overclock and Undervolt)
+
+The renderer admission for BOTH tabs evaluates the same fourteen predicates from
+one function (`evaluateAutoOcSharedPreflight` in `pure/auto-oc.ts`), so the
+checklist, the summary, the initial admission and the post-consent fresh
+admission cannot disagree. Rows, in order: B-series GPU; Discrete GPU; VF curve
+(writable VF control explicitly supported); Curve range (finite bounds, ordered
+min/max, finite `maxPoints >= 2`); STOCK curve; Live curve; Curve reference
+(both tables valid and `matchesVfCurveReference(stock, live)`); Zero core
+offsets (BOTH frequency and voltage read as zero); Fan Auto; No active profile;
+Arc Sleep idle; Stability test idle; Elevated host; Live gate.
+
+The B570/B580 model restriction stays an additional blocker: B-series alone is
+not enough.
+
+After consent, both modes require fresh successful state, capabilities, gate,
+profile, Arc Sleep, Stability, health and journal reads before proceeding.
+A rejected required read never falls back to cached state. A null Stability
+status or journal denotes no active run or pending journal, respectively.
+Overclock also rechecks the later settings read before mode promotion. A VF
+retest may exempt only a valid reference mismatch; all other shared predicates
+are still evaluated and enforced.
+
+After the waiver and any mode promotion, Overclock reads the complete required
+input set again and rechecks identity, recovery and admission using the exact
+state and capabilities that become the plan and baseline. A failed read or
+refusal stops before the sweep journal or controls. If this attempt promoted
+the mode, its existing pre-run cleanup attempts to restore the captured mode;
+a failed restore is not a verified restoration.
+
+The isolated native mock explicitly reports Arc Sleep disabled and no active
+Stability run; those mock-only fixtures are not live-host safety evidence.
+
+State semantics: Ready means the predicate is known to pass. Not ready is a
+known failure. Unknown means a required read or gate was unavailable - it blocks
+and is never green. Skipped is only for a genuinely inapplicable optional Power
+limit/Voltage stage or the existing preview-only exemptions (Fan Auto, Elevated
+host, Live gate). A failed shared predicate on a live run is never Skipped.
+
+Accepted compatibility consequences (literal copy, enforced identically):
+
+- Overclock now blocks on GPUs without writable VF support, a valid VF range,
+  or valid non-divergent VF telemetry.
+- Both core offsets must be readable and zero; an unreadable offset is never
+  treated as zero.
+- The stricter `matchesVfCurveReference` check can reject a curve the old
+  Overclock divergence check (`vfRestoreMatches`, 150 mV origin tolerance)
+  allowed.
+
+The checklist is a renderer gate only: native hardware and write safeguards
+(apply verification, journal/recovery admission, the write fence) remain
+authoritative. The one retest exception is the VF retest: it may run with its
+verified custom curve live, but it never bypasses invalid or missing curve
+data and never another refusal; a fresh (non-retest) divergent curve blocks.
+
 ## 3. Sweep algorithm
 
 Inputs: `deviceKey`, `durationSec` (60-90, default 75), `capMhz` (default 150, capped
@@ -220,6 +275,12 @@ Boot behavior (implemented):
   `BootApplyStatus::PreflightBlocked` with "An Auto-OC sweep journal is
   pending; the saved profile was not applied."; `maintenance_native_boot_ready`
   is released after the gate either way.
+- VF restore read-back uses the same normalized proof at the curve write and
+  final tuple check: exact point frequencies, a common voltage-origin shift of
+  at most 150 mV and at most 1 mV residual. A mismatching or failed read gets
+  up to three bounded attempts without repeating the write; failure keeps the
+  journal. This does not enable interrupted-run retests: native retest
+  admission remains unavailable as specified by `docs/adr/0001-vram-recovery-authority.md`.
 - **Compatibility:** `src/main/auto-oc-journal.js` is a read-only, fail-closed sidecar
   probe (it never writes or deletes the file). The window-path boot apply (`main.js`)
   and the `--boot-apply` logon mode (`boot-apply-mode.js`) skip their apply while the
@@ -558,8 +619,11 @@ is gone. The two modes therefore have opposite preconditions:
   3360 MHz vs stock 3210 MHz). Reset the VF curve to stock first.` — no journal,
   no writes, no mode change. An active/applied VF profile with a divergent
   curve is refused the same way, because the comparison is against the live
-  curve. An unreadable curve is left to the existing preflight instead of
-  blocking GPUs without VF telemetry.
+  curve. An unreadable, absent or malformed curve is no longer waved through:
+  the shared VF preflight (see section 2) requires valid STOCK and LIVE tables
+  and a matching reference, so Overclock blocks on GPUs without VF telemetry
+  too. A VF retest is the only exception: it runs with its verified custom
+  curve live, but invalid or missing curve data still blocks it.
 - **VF curve writes** (Undervolt, like the removed VF scan) still require
   zero core offsets (driver constraint); the `offset 0 -> curve -> re-apply
   offset -> verify` order is unchanged.

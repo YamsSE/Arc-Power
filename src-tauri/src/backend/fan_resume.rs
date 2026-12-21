@@ -140,6 +140,18 @@ fn gated_resume_waiver<F: FnOnce()>(waiver: bool, panther_lake: bool, apply: F) 
 }
 
 fn apply_fan_to_device(store: &NativeStore, device_id: u64, device_key: &str, settings: &Value) -> Result<Value, String> {
+    with_admitted_fan_resume(super::stability_runtime::process_tuning_admissions(), || {
+        apply_fan_to_device_admitted(store, device_id, device_key, settings)
+    })
+}
+
+fn with_admitted_fan_resume<T>(admissions: &super::tuning_takeover::WriteAdmissions,
+    apply: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _admission = admissions.admit().map_err(|_| "fan-resume: GPU tuning is busy".to_owned())?;
+    apply()
+}
+
+fn apply_fan_to_device_admitted(store: &NativeStore, device_id: u64, device_key: &str, settings: &Value) -> Result<Value, String> {
     let path = gpu_devices::locate_dll().ok_or("fan-resume: IGCL runtime is unavailable")?;
     let (mode, waiver) = mode_waiver(store, device_key);
     let caps = gpu_capabilities::capabilities(&path, device_id, &mode, waiver)?;
@@ -470,6 +482,18 @@ fn one_object(args: &Value, channel: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fan_resume_refuses_closed_writer_admission() {
+        let admissions = super::super::tuning_takeover::WriteAdmissions::new();
+        let mut calls = 0;
+        assert!(admissions.begin_drain());
+        assert!(with_admitted_fan_resume(&admissions, || { calls += 1; Ok(()) }).is_err());
+        assert_eq!(calls, 0);
+        admissions.cancel_drain().unwrap();
+        assert!(with_admitted_fan_resume(&admissions, || { calls += 1; Ok(()) }).is_ok());
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn physical_proofs_require_consistent_strong_identity() {

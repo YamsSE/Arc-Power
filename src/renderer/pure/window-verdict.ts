@@ -24,19 +24,20 @@ export type WindowCause = 'thermal-missing' | 'thermal' | 'health' | 'artifact-a
   | 'no-proof' | 'threshold' | 'load' | 'unmeasured-throughput' | 'allocation' | null;
 
 /** Presentation metadata; it never participates in the window verdict. */
-export type CauseKind = 'artifact' | 'tdr' | 'whea' | 'driver-fault' | 'threshold'
+export type CauseKind = 'artifact' | 'tdr' | 'whea' | 'driver-fault' | 'render-fault' | 'threshold'
   | 'unmeasured-throughput' | 'load-collapse' | 'clock-loss' | 'early-session-end'
   | 'reach-shortfall' | 'allocation-incomplete' | 'host-measurement' | 'other';
 export interface RowCause { kind: CauseKind; text?: string }
 const CAUSE_ORDER: Record<CauseKind, number> = {
-  artifact: 0, tdr: 1, whea: 2, 'driver-fault': 3, threshold: 4,
-  'unmeasured-throughput': 5, 'load-collapse': 6, 'clock-loss': 7,
-  'early-session-end': 8, 'reach-shortfall': 9, 'allocation-incomplete': 10,
-  'host-measurement': 11, other: 12,
+  artifact: 0, tdr: 1, whea: 2, 'driver-fault': 3, 'render-fault': 4, threshold: 5,
+  'unmeasured-throughput': 6, 'load-collapse': 7, 'clock-loss': 8,
+  'early-session-end': 9, 'reach-shortfall': 10, 'allocation-incomplete': 11,
+  'host-measurement': 12, other: 13,
 };
 const CAUSE_TEXT: Record<CauseKind, string> = {
   artifact: 'artifact error', tdr: 'TDR/device removed', whea: 'WHEA error',
-  'driver-fault': 'Display driver fault', threshold: 'threshold breach',
+  'driver-fault': 'Display driver fault', 'render-fault': 'WebView2 process fault',
+  threshold: 'threshold breach',
   'unmeasured-throughput': 'throughput unmeasured', 'load-collapse': 'workload not stressing GPU',
   'clock-loss': 'clock lost beyond noise band', 'early-session-end': 'session ended early',
   'reach-shortfall': 'clock reach shortfall', 'allocation-incomplete': 'allocation target not reached',

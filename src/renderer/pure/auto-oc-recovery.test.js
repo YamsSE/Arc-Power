@@ -2,9 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AUTO_OC_CAPS_RETRY_DELAYS_MS, AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
+  classifyVramFailure,
+  planEscalationLadder,
   autoOcOffsetStatus, autoOcRecheckAnnouncement, autoOcRecoveryRefusal, autoOcRetestPlan,
   autoOcUsableRange, readAutoOcCapsWithRetry,
 } from './auto-oc.ts';
+
+test('VRAM fatal evidence wins over benign, inconclusive, and artifact verdicts', () => {
+  for (const evidence of [
+    { outcome: 'passed', tdrDelta: 1, hostClass: 'benign' },
+    { outcome: 'warning', wheaDelta: 1, hostClass: 'inconclusive' },
+    { outcome: 'health', artifactDelta: 1, tempC: 90, abortTemperatureC: 85 },
+    { outcome: 'aborted', abortReason: 'device-removed' },
+  ]) assert.equal(classifyVramFailure(evidence), 'fatal');
+});
+
+test('VRAM validation recovery only chooses preceding verified uneven rungs', () => {
+  const ladder = planEscalationLadder({ primary: 50, vram: 2460, verifiedVram: [2400, 2450, 2460] });
+  assert.deepEqual(ladder.map((rung) => [rung.primary, rung.vram]), [[50, 2460], [50, 2450], [50, 2400]]);
+});
 import { autoOcRetestAllowed, autoOcRetestCandidate } from './auto-oc-interrupted.ts';
 import { autoOcLiveRunAllowed } from './auto-oc-gate.ts';
 import { autoOcDialState } from './auto-oc-progress.ts';

@@ -10325,3 +10325,76 @@ html[data-theme="classic"] #sidebar.nav-intro-hint-visible + .sidebar-resize-han
   0%, 100% { background: transparent; }
   40%, 70% { background: color-mix(in srgb, var(--accent) 72%, transparent); }
 }
+
+/* --------------------------------------------------------------------------
+   Nav active state (Option 6, left-rail-only), continuous sidebar divider
+   and balanced footer. Every colour resolves from theme tokens, so classic,
+   dark, midnight, light, red and yellow all follow without a hardcoded hue.
+   -------------------------------------------------------------------------- */
+
+/* Active item: no pill, a 3 px accent rail, accent icon + label, 600 label.
+   The rail is a pseudo-element, so the item keeps its existing footprint
+   (no border or padding change). */
+#app-body #sidebar .sidebar-nav .sidebar-link.active,
+#app-body #sidebar .sidebar-footer-settings.active {
+  position: relative;
+  border-left: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+#app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-icon,
+#app-body #sidebar .sidebar-footer-settings.active .sidebar-icon { color: var(--accent); }
+#app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-link-label,
+#app-body #sidebar .sidebar-footer-settings.active .sidebar-link-label { font-weight: 600; }
+#app-body #sidebar .sidebar-nav .sidebar-link.active::before,
+#app-body #sidebar .sidebar-footer-settings.active::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+}
+/* Arctic Light's accent lands a hair under 4.5:1 on its white sidebar; the
+   strong accent token clears AA in the same hue family. */
+[data-theme="light"] #app-body #sidebar .sidebar-nav .sidebar-link.active,
+[data-theme="light"] #app-body #sidebar .sidebar-footer-settings.active,
+[data-theme="light"] #app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-icon,
+[data-theme="light"] #app-body #sidebar .sidebar-footer-settings.active .sidebar-icon { color: var(--accent-strong); }
+/* The sliding gradient pill is the previous active treatment. Option 6
+   replaces it; syncDockIndicator writes display inline, hence !important. */
+#app-body #sidebar .dock-active-indicator { display: none !important; }
+
+/* Continuous divider: it belongs to the non-scrolling resize gutter, never
+   to the scrollable sidebar, so it runs top-to-bottom at every height. */
+html[data-theme="classic"] #sidebar { border-right: 0; overflow: hidden; }
+html[data-theme="classic"] .sidebar-resize-handle { border-left: 1px solid var(--border); }
+/* Only the nav scrolls: the footer stays pinned and the divider is never
+   touched by the scrolled list or its scrollbar. */
+html[data-theme="classic"] #sidebar .sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent-strong) transparent;
+}
+html[data-theme="classic"] #sidebar .sidebar-nav::-webkit-scrollbar-track { background: transparent; }
+html[data-theme="classic"] #sidebar .sidebar-footer { flex: 0 0 auto; }
+
+/* Footer balance: Settings | Snow (centred) | Version. With three items
+   and space-between the snow toggle keeps equal gaps to Settings and the
+   version group at every width; Settings must not grow (it used to eat the
+   slack and shove the snow against the version) and the version group must
+   not re-add an auto margin. */
+html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-links {
+  align-items: center;
+  justify-content: space-between;
+}
+html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-settings { flex: 0 1 auto; }
+html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-version-group { margin-left: 0; }

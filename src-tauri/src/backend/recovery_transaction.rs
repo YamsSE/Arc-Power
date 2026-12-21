@@ -45,6 +45,117 @@ pub const LOCK_ORDER: &str =
 /// gates and write fence until the decision is durable.
 pub const RECOVERY_TRANSACTION_DEADLINE_MS: u64 = 20_000;
 
+/// Internal retest orchestration seam. This is deliberately not a command or
+/// bridge surface; only the native recovery owner can supply its flight.
+pub fn admit_retest_stability(
+    runtime: &super::stability_runtime::StabilityRuntime,
+    payload: &Value,
+    flight: &mut Option<super::stability_runtime::RecoveryFlight>,
+    owner: &super::stability_runtime::RecoveryOwner,
+    device_key: &str,
+    run_id: &str,
+    lease: &super::tuning_takeover::RunnerLease,
+) -> Result<Value, String> {
+    runtime.start_private_retest(payload, flight, owner, device_key, run_id, lease)
+}
+
+/// Build a retest-only patch. VRAM is observed but never written: if the
+/// candidate needs a different VRAM value the retest cannot be performed.
+/// Both tuples must cover exactly the same supported axes.
+pub fn retest_candidate_patch(
+    before: &super::tuning_checkpoint::RawTuple,
+    candidate: &super::tuning_checkpoint::RawTuple,
+) -> Result<Value, String> {
+    use super::tuning_checkpoint::Axis;
+    before.validate()?;
+    candidate.validate()?;
+    if before.retained_axes != candidate.retained_axes {
+        return Err("retest tuple axes changed".into());
+    }
+    if candidate.retained_axes.contains(&Axis::Vram) {
+        let axes = [Axis::Vram].into_iter().collect();
+        if !super::tuning_checkpoint::RawTuple::partial(&axes, before)
+            .matches(&super::tuning_checkpoint::RawTuple::partial(&axes, candidate)) {
+            return Err("retest would require a VRAM write".into());
+        }
+    }
+    let mut patch = Map::new();
+    for (axis, key) in [(Axis::Power, "powerLimitW"), (Axis::Core, "gpuFreqOffsetMhz"),
+        (Axis::Voltage, "gpuVoltOffsetV")] {
+        if candidate.retained_axes.contains(&axis) {
+            patch.insert(key.into(), json!(candidate.scalar(axis)));
+        }
+    }
+    if let Some(curve) = &candidate.vf_curve {
+        patch.insert("vfCurve".into(), serde_json::to_value(curve).map_err(|error| error.to_string())?);
+    }
+    Ok(Value::Object(patch))
+}
+
+/// A retest's identity-bound hardware seam. The implementation must write
+/// inline using the supplied held-gate token and return the full apply reply.
+pub trait RetestCandidateHardware {
+    fn apply_patch(&mut self, patch: &Value, held: HeldWriteGates) -> Result<Value, String>;
+    fn read_axis(&mut self, axis: super::tuning_checkpoint::Axis)
+        -> Result<super::tuning_checkpoint::AxisRead, String>;
+}
+
+/// Called only after durable applying intent and while the caller owns the
+/// complete write gate order. This never acquires or submits to the FIFO.
+pub fn apply_retest_candidate_under_gates(
+    permit: &super::stability_runtime::RetestApplyPermit,
+    hardware: &mut dyn RetestCandidateHardware,
+    held: HeldWriteGates,
+    before: &super::tuning_checkpoint::RawTuple,
+    candidate: &super::tuning_checkpoint::RawTuple,
+) -> Result<(), String> {
+    use super::tuning_checkpoint::Axis;
+    permit.claim()?;
+    let patch = retest_candidate_patch(before, candidate)?;
+    let settings = patch.as_object().ok_or("retest patch is invalid")?;
+    if !settings.is_empty() {
+        let reply = hardware.apply_patch(&patch, held)?;
+        let result = reply.get("result").ok_or("retest setter omitted its outcome")?;
+        if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err("retest setter failed or its outcome is unknown".into());
+        }
+        let controls = result.get("perControl").and_then(Value::as_object)
+            .ok_or("retest setter omitted per-control outcomes")?;
+        for key in settings.keys() {
+            if controls.get(key).and_then(|entry| entry.get("ok")).and_then(Value::as_bool) != Some(true) {
+                return Err(format!("retest setter did not confirm {key}"));
+            }
+        }
+    }
+    verify_retest_candidate_applied(hardware, candidate)
+}
+
+/// Independent post-window proof: one fresh identity-bound read per axis,
+/// compared with the normalized model. It writes nothing.
+pub fn verify_retest_candidate_applied(hardware: &mut dyn RetestCandidateHardware,
+    candidate: &super::tuning_checkpoint::RawTuple) -> Result<(), String> {
+    use super::tuning_checkpoint::Axis;
+    candidate.validate()?;
+    // One fresh identity-bound read per axis, including unchanged VRAM. A
+    // setter reply or a shared pre-write snapshot is not independent proof.
+    for axis in &candidate.retained_axes {
+        let observed = hardware.read_axis(*axis)?;
+        if observed.axis != *axis { return Err("retest read returned the wrong axis".into()); }
+        let matches = match axis {
+            Axis::Vf => match (candidate.vf_curve.as_deref(), observed.curve.as_deref()) {
+                (Some(expected), Some(actual)) => super::auto_oc::vf_restore_curve_matches(expected, actual),
+                _ => false,
+            },
+            _ => match (candidate.scalar(*axis), observed.value) {
+                (Some(expected), Some(actual)) => super::auto_oc::stock_matches(expected, actual),
+                _ => false,
+            },
+        };
+        if !matches { return Err(format!("retest read-back mismatch on {}", axis.as_str())); }
+    }
+    Ok(())
+}
+
 /// Which recovery the renderer asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryKind {
@@ -1055,6 +1166,68 @@ where
     }
 }
 
+/// One retest worker over injected host operations. The worker never touches
+/// hardware directly, so the chain order and every failure path are testable.
+pub trait RetestWorkerIo {
+    /// Install the retained flight and close writer admission.
+    fn retain_flight(&mut self) -> Result<(), String>;
+    /// Apply the candidate inline under the held gates and verify read-back.
+    fn apply_candidate(&mut self) -> Result<(), String>;
+    /// Start the fresh validation window.
+    fn start_window(&mut self) -> Result<(), String>;
+    /// Wait for the window and report whether it qualified.
+    fn await_window(&mut self) -> Result<bool, String>;
+    /// Persist and verify the committed success marker.
+    fn commit_success(&mut self) -> Result<(), String>;
+    /// Restore the captured pre-tuple, verify every axis and durably settle.
+    fn finalize_restore(&mut self) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetestWorkerOutcome {
+    Committed,
+    /// The candidate failed and the captured tuple was restored and verified.
+    Restored,
+}
+
+impl RetestWorkerOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Committed => "committed", Self::Restored => "restored" }
+    }
+}
+
+/// Run exactly one retest attempt. Any failure after the candidate may have
+/// been written restores and verifies; an unverified restore is an error that
+/// keeps ownership blocked, never a success.
+pub fn run_retest_worker(io: &mut dyn RetestWorkerIo) -> Result<RetestWorkerOutcome, String> {
+    io.retain_flight()?;
+    let applied = io.apply_candidate();
+    if let Err(error) = applied {
+        return io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest apply failed ({error}) and restore is unverified: {restore}"));
+    }
+    if let Err(error) = io.start_window() {
+        return io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window did not start ({error}) and restore is unverified: {restore}"));
+    }
+    match io.await_window() {
+        Ok(true) => match io.commit_success() {
+            Ok(()) => Ok(RetestWorkerOutcome::Committed),
+            Err(error) => io.finalize_restore()
+                .map(|()| RetestWorkerOutcome::Restored)
+                .map_err(|restore| format!("retest commit failed ({error}) and restore is unverified: {restore}")),
+        },
+        Ok(false) => io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window did not qualify and restore is unverified: {restore}")),
+        Err(error) => io.finalize_restore()
+            .map(|()| RetestWorkerOutcome::Restored)
+            .map_err(|restore| format!("retest window failed ({error}) and restore is unverified: {restore}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,6 +1240,200 @@ mod tests {
     use super::super::tuning_recovery::{
         ControlRead, FanSupport, RecoveryEvidence, RecoveryWitness, VfDefault,
     };
+
+    #[test]
+    fn retest_worker_commits_once_or_restores_on_every_failure() {
+        struct Fake {
+            log: Vec<&'static str>, apply: Result<(), &'static str>, start: Result<(), &'static str>,
+            window: Result<bool, &'static str>, commit: Result<(), &'static str>,
+            restore: Result<(), &'static str>,
+        }
+        impl RetestWorkerIo for Fake {
+            fn retain_flight(&mut self) -> Result<(), String> { self.log.push("retain"); Ok(()) }
+            fn apply_candidate(&mut self) -> Result<(), String> { self.log.push("apply"); self.apply.map_err(str::to_owned) }
+            fn start_window(&mut self) -> Result<(), String> { self.log.push("start"); self.start.map_err(str::to_owned) }
+            fn await_window(&mut self) -> Result<bool, String> { self.log.push("await"); self.window.map_err(str::to_owned) }
+            fn commit_success(&mut self) -> Result<(), String> { self.log.push("commit"); self.commit.map_err(str::to_owned) }
+            fn finalize_restore(&mut self) -> Result<(), String> { self.log.push("restore"); self.restore.map_err(str::to_owned) }
+        }
+        let fake = |apply, start, window, commit, restore| Fake {
+            log: Vec::new(), apply, start, window, commit, restore,
+        };
+        let mut success = fake(Ok(()), Ok(()), Ok(true), Ok(()), Ok(()));
+        assert_eq!(run_retest_worker(&mut success).unwrap(), RetestWorkerOutcome::Committed);
+        // A committed retest never restores: the marker is the final step.
+        assert_eq!(success.log, ["retain", "apply", "start", "await", "commit"]);
+        for (mut fake, expected_log, expected) in [
+            // Apply failed before any window existed: restore anyway.
+            (fake(Err("setter"), Ok(()), Ok(true), Ok(()), Ok(())),
+                &["retain", "apply", "restore"][..], "retest apply failed"),
+            // Window start failed after a verified apply: restore.
+            (fake(Ok(()), Err("no window"), Ok(true), Ok(()), Ok(())),
+                &["retain", "apply", "start", "restore"][..], "window did not start"),
+            (fake(Ok(()), Ok(()), Ok(false), Ok(()), Ok(())),
+                &["retain", "apply", "start", "await", "restore"][..], "did not qualify"),
+            (fake(Ok(()), Ok(()), Err("timeout"), Ok(()), Ok(())),
+                &["retain", "apply", "start", "await", "restore"][..], "window failed"),
+            (fake(Ok(()), Ok(()), Ok(true), Err("commit"), Ok(())),
+                &["retain", "apply", "start", "await", "commit", "restore"][..], "commit failed"),
+        ] {
+            assert_eq!(run_retest_worker(&mut fake).unwrap(), RetestWorkerOutcome::Restored);
+            // Every failure after retain takes the restore exactly once, after
+            // the step that failed.
+            assert_eq!(fake.log, expected_log, "{expected}");
+        }
+        let mut uncertain = fake(Ok(()), Ok(()), Ok(true), Err("commit"), Err("mismatch"));
+        let error = run_retest_worker(&mut uncertain).unwrap_err();
+        assert!(error.contains("restore is unverified"), "{error}");
+    }
+
+    #[test]
+    fn retest_candidate_patch_never_writes_vram_and_refuses_a_mismatch() {
+        use super::super::tuning_checkpoint::{Axis, RawTuple};
+        let before = RawTuple {
+            power_limit_raw: Some(100.0), core_offset_mhz: Some(20.0),
+            vram_freq_raw: Some(125.0),
+            retained_axes: [Axis::Power, Axis::Core, Axis::Vram].into(),
+            ..RawTuple::default()
+        };
+        let mut candidate = before.clone();
+        candidate.core_offset_mhz = Some(50.0);
+        let patch = retest_candidate_patch(&before, &candidate).unwrap();
+        assert_eq!(patch, json!({"powerLimitW":100.0, "gpuFreqOffsetMhz":50.0}));
+        assert!(patch.get("vramFreqOffsetGts").is_none());
+        candidate.vram_freq_raw = Some(250.0);
+        assert!(retest_candidate_patch(&before, &candidate).is_err());
+        candidate = before.clone();
+        candidate.retained_axes.remove(&Axis::Vram);
+        candidate.vram_freq_raw = None;
+        assert!(retest_candidate_patch(&before, &candidate).is_err());
+    }
+
+    #[test]
+    fn retest_inline_apply_checks_setter_result_and_every_axis() {
+        use super::super::tuning_checkpoint::{Axis, AxisRead, RawTuple};
+        use std::collections::BTreeMap;
+        struct Fake {
+            state: BTreeMap<Axis, f64>,
+            writes: Vec<Value>,
+            fail_setter: bool,
+            mismatch: bool,
+            reads: Vec<Axis>,
+        }
+        impl RetestCandidateHardware for Fake {
+            fn apply_patch(&mut self, patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                self.writes.push(patch.clone());
+                Ok(json!({"result":{"ok": true, "perControl":{
+                    "powerLimitW":{"ok": !self.fail_setter}, "gpuFreqOffsetMhz":{"ok":true}
+                }}}))
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                self.reads.push(axis);
+                let mut value = self.state.get(&axis).copied();
+                if self.mismatch && axis == Axis::Core { value = Some(-1.0); }
+                Ok(AxisRead::scalar(axis, value))
+            }
+        }
+        let before = RawTuple { power_limit_raw: Some(100.0), core_offset_mhz: Some(20.0),
+            vram_freq_raw: Some(125.0), retained_axes: [Axis::Power, Axis::Core, Axis::Vram].into(),
+            ..RawTuple::default() };
+        let candidate = RawTuple { core_offset_mhz: Some(50.0), ..before.clone() };
+        let make_fake = || Fake { state: [(Axis::Power,100.0),(Axis::Core,50.0),(Axis::Vram,125.0)].into(),
+            writes: Vec::new(), fail_setter: false, mismatch: false, reads: Vec::new() };
+        let mut good = make_fake();
+        let permit = super::super::stability_runtime::RetestApplyPermit::for_test();
+        apply_retest_candidate_under_gates(&permit, &mut good, HeldWriteGates::held_by_gate_owner(), &before, &candidate).unwrap();
+        assert_eq!(good.writes.len(), 1);
+        assert!(good.writes[0].get("vramFreqOffsetGts").is_none());
+        assert_eq!(good.reads, vec![Axis::Power, Axis::Core, Axis::Vram]);
+        let mut failed = make_fake();
+        failed.fail_setter = true;
+        let failed_permit = super::super::stability_runtime::RetestApplyPermit::for_test();
+        assert!(apply_retest_candidate_under_gates(&failed_permit, &mut failed, HeldWriteGates::held_by_gate_owner(), &before, &candidate).is_err(),
+            "matching state cannot override a failed setter");
+        let mut mismatch = make_fake();
+        mismatch.mismatch = true;
+        let mismatch_permit = super::super::stability_runtime::RetestApplyPermit::for_test();
+        assert!(apply_retest_candidate_under_gates(&mismatch_permit, &mut mismatch, HeldWriteGates::held_by_gate_owner(), &before, &candidate).is_err());
+        assert!(apply_retest_candidate_under_gates(&permit, &mut good, HeldWriteGates::held_by_gate_owner(), &before, &candidate).is_err());
+        assert_eq!(good.writes.len(), 1, "one permit cannot dispatch twice");
+    }
+
+    #[test]
+    fn post_window_verification_reads_every_axis_without_writing() {
+        use super::super::tuning_checkpoint::{Axis, AxisRead, RawTuple};
+        struct Fake { values: std::collections::BTreeMap<Axis, f64>, writes: usize, reads: usize }
+        impl RetestCandidateHardware for Fake {
+            fn apply_patch(&mut self, _patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                self.writes += 1; Ok(Value::Null)
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                self.reads += 1; Ok(AxisRead::scalar(axis, self.values.get(&axis).copied()))
+            }
+        }
+        let tuple = RawTuple { power_limit_raw: Some(100.0), core_offset_mhz: Some(50.0),
+            retained_axes: [Axis::Power, Axis::Core].into(), ..RawTuple::default() };
+        let mut fake = Fake { values: [(Axis::Power, 100.0), (Axis::Core, 50.0)].into(), writes: 0, reads: 0 };
+        assert!(verify_retest_candidate_applied(&mut fake, &tuple).is_ok());
+        assert_eq!((fake.writes, fake.reads), (0, 2));
+        fake.values.insert(Axis::Core, 51.0);
+        assert!(verify_retest_candidate_applied(&mut fake, &tuple).is_err());
+        assert_eq!(fake.writes, 0);
+    }
+
+    #[test]
+    fn retest_readback_uses_normalized_vf_shape_not_raw_origin() {
+        use super::super::{tuning_checkpoint::{Axis, AxisRead, RawTuple}, vf_curve::VfCurvePoint};
+        struct Fake { curve: Vec<VfCurvePoint> }
+        impl RetestCandidateHardware for Fake {
+            fn apply_patch(&mut self, _patch: &Value, _held: HeldWriteGates) -> Result<Value, String> {
+                Ok(json!({"result":{"ok":true,"perControl":{"vfCurve":{"ok":true}}}}))
+            }
+            fn read_axis(&mut self, axis: Axis) -> Result<AxisRead, String> {
+                Ok(AxisRead::curve((axis == Axis::Vf).then(|| self.curve.clone())))
+            }
+        }
+        let curve = vec![VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            VfCurvePoint { voltage_v: 0.9, freq_mhz: 2400.0 }];
+        let tuple = RawTuple { vf_curve: Some(curve.clone()), retained_axes: [Axis::Vf].into(),
+            ..RawTuple::default() };
+        let mut shifted = Fake { curve: curve.iter().map(|point| VfCurvePoint {
+            voltage_v: point.voltage_v + 0.05, freq_mhz: point.freq_mhz }).collect() };
+        let permit = super::super::stability_runtime::RetestApplyPermit::for_test();
+        assert!(apply_retest_candidate_under_gates(&permit, &mut shifted,
+            HeldWriteGates::held_by_gate_owner(), &tuple, &tuple).is_ok());
+        shifted.curve[1].freq_mhz += 1.0;
+        let mismatch_permit = super::super::stability_runtime::RetestApplyPermit::for_test();
+        assert!(apply_retest_candidate_under_gates(&mismatch_permit, &mut shifted,
+            HeldWriteGates::held_by_gate_owner(), &tuple, &tuple).is_err());
+    }
+
+    #[test]
+    fn native_retest_wiring_persists_intent_before_one_inline_gate_turn() {
+        let host = include_str!("../native_checkpoint.rs");
+        let start = host.find("fn apply_reserved_retest_candidate(").unwrap();
+        let end = host[start..].find("\nfn with_retest_gates").unwrap() + start;
+        let body = &host[start..end];
+        let applying = body.find("store.transition_retest(inspected, RetestPhase::Applying)").unwrap();
+        let verify = body.find("store.inspect_retest_document()").unwrap();
+        let gated = body.find("with_retest_gates(broker").unwrap();
+        let write = body.find("apply_retest_candidate_under_gates(").unwrap();
+        assert!(applying < verify && verify < gated && gated < write);
+        let gates_end = host[end..].find("\nimpl TupleIo").unwrap() + end;
+        let gates = &host[end..gates_end];
+        assert_eq!(gates.matches("acquire_internal(").count(), 1);
+        assert!(gates.find("settings_patch::with_save_queue").unwrap()
+            < gates.find("process_tuning_admissions().wait").unwrap());
+        assert!(gates.find("process_tuning_admissions().wait").unwrap()
+            < gates.find("acquire_internal(").unwrap());
+        let native = include_str!("../native_tuning_safety.rs");
+        let start = native.find("fn patch_with_gates_reply(").unwrap();
+        let end = native[start..].find("\n    }\n}").unwrap() + start;
+        let setter = &native[start..end];
+        assert!(setter.contains("services::invoke("));
+        assert!(!setter.contains("run_native_apply"));
+        assert!(!setter.contains("acquire_internal("));
+    }
 
     fn gpu_row(id: u64, bus: u32, luid: &str) -> Value {
         let key = format!("pci:0x00008086:0x0000e20b@{bus}:0.0");

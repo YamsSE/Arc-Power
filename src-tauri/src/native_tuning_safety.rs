@@ -210,6 +210,7 @@ pub(crate) fn recovery_owner_label(owner: &RecoveryOwner) -> &'static str {
         RecoveryOwner::ShutdownRecovery => "shutdown",
         RecoveryOwner::WebViewFaultRecovery => "webview2-process-failed",
         RecoveryOwner::InteractiveReset => "interactive-reset",
+        RecoveryOwner::RecoveredRetest => "recovered-retest",
         RecoveryOwner::RunRevert(_) => "run-revert",
     }
 }
@@ -937,6 +938,38 @@ impl<'a> BrokerHardware<'a> {
         refuse_mock(self.broker.mock_mode)?;
         Ok(self.broker)
     }
+
+    /// Inline held-gate apply preserving every per-control outcome. The
+    /// retest caller must inspect this reply and independently re-read state.
+    pub(crate) fn patch_with_gates_reply(&self, t: &RecoveryTarget, settings: &Value,
+        _held: HeldWriteGates) -> Result<Value, String> {
+        let broker = self.host()?;
+        let args = arc_power_tauri::backend::wire::encode_json(&json!([
+            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
+        ]))?;
+        let store = broker.native_store.clone();
+        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            services::invoke("apply-settings", &args, services::ServiceContext {
+                build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &store,
+            })
+        }));
+        match native {
+            Ok(Some(Ok(encoded))) => {
+                crate::native_checkpoint::note_unaccounted_mutation(
+                    broker.native_store.tuning_checkpoint(), "gated recovery patch",
+                    crate::wall_clock_ms() as u64);
+                arc_power_tauri::backend::wire::decode(&encoded)?.into_json()
+            }
+            Ok(Some(Err(error))) => {
+                if crate::is_device_lost_error(&error) {
+                    arc_power_tauri::backend::stability_runtime::note_device_lost_during_apply();
+                }
+                Err(error)
+            }
+            Ok(None) => Err("recovery: the native apply declined the restore before any write".into()),
+            Err(_) => Err("recovery: the native apply panicked before completion".into()),
+        }
+    }
 }
 
 /// True when an identity-bound state read already carries the recorded
@@ -992,7 +1025,15 @@ impl RecoveryHardware for BrokerHardware<'_> {
         let _broker = self.host()?;
         let path = gpu_devices::locate_dll()
             .ok_or_else(|| "reset-to-defaults: Intel graphics runtime was not found".to_owned())?;
-        gpu_capabilities::reset_to_default_for_identity(&path, &t.expected_target()["physicalTarget"])
+        let result = gpu_capabilities::reset_to_default_for_identity(&path, &t.expected_target()["physicalTarget"]);
+        if result.is_ok() {
+            // A whole-device reset is outside the write ledger: no checkpoint
+            // at or below this generation may be trusted afterwards.
+            crate::native_checkpoint::note_unaccounted_mutation(
+                _broker.native_store.tuning_checkpoint(), "whole-device driver reset",
+                crate::wall_clock_ms() as u64);
+        }
+        result
     }
 
     fn patch_reset(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String> {
@@ -1017,38 +1058,10 @@ impl RecoveryHardware for BrokerHardware<'_> {
         &self,
         t: &RecoveryTarget,
         settings: &Value,
-        _held: HeldWriteGates,
+        held: HeldWriteGates,
     ) -> Result<Value, String> {
-        let broker = self.host()?;
-        let args = arc_power_tauri::backend::wire::encode_json(&json!([
-            t.ordinal(), settings, {"expectedTarget": t.expected_target()},
-        ]))?;
-        // Never submit to the apply worker while this thread owns its FIFO
-        // turn: the worker would wait on the turn we hold. The setter runs
-        // inline under the gates the caller already owns.
-        let store = broker.native_store.clone();
-        let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            services::invoke("apply-settings", &args, services::ServiceContext {
-                build_kind: broker.build_kind,
-                mock_mode: broker.mock_mode,
-                store: &store,
-            })
-        }));
-        match native {
-            Ok(Some(Ok(encoded))) => {
-                let reply = arc_power_tauri::backend::wire::decode(&encoded)?.into_json()?;
-                Ok(reply.get("state").cloned().unwrap_or(reply))
-            }
-            Ok(Some(Err(error))) => {
-                if crate::is_device_lost_error(&error) {
-                    arc_power_tauri::backend::stability_runtime::note_device_lost_during_apply();
-                }
-                Err(error)
-            }
-            Ok(None) =>
-                Err("recovery: the native apply declined the restore before any write".to_owned()),
-            Err(_) => Err("recovery: the native apply panicked before completion".to_owned()),
-        }
+        let reply = self.patch_with_gates_reply(t, settings, held)?;
+        Ok(reply.get("state").cloned().unwrap_or(reply))
     }
 
     fn patch_temperature(&self, t: &RecoveryTarget, settings: &Value) -> Result<Value, String> {

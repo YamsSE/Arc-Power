@@ -10,6 +10,35 @@ function q(value) {
   return JSON.stringify(value);
 }
 
+async function installFreshInstrumentation(cdp) {
+  return cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    window.__freshReload = crypto.randomUUID();
+    const freeze = Object.freeze;
+    window.__restoreFreshFreeze = () => { Object.freeze = freeze; };
+    Object.freeze = function(value) {
+      if (value && typeof value === 'object' && typeof value.getCurrentSettings === 'function'
+          && typeof value.autoOcGate === 'function') return value;
+      return freeze(value);
+    };
+  })()` });
+}
+
+/** Restore the current mock document as well as future documents, even when
+ * a fault-injection scenario throws. A failed cleanup is always reported. */
+async function cleanupFreshInstrumentation(cdp, identifier) {
+  const errors = [];
+  try { await cdp.evaluate(`(() => { window.__restoreFreshBridge?.(); window.__restoreFreshFreeze?.(); })()`); }
+  catch (error) { errors.push(`restore: ${error.message}`); }
+  try { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }); }
+  catch (error) { errors.push(`remove: ${error.message}`); }
+  try {
+    await cdp.reload();
+    await cdp.waitFor(`window.arcPower && Object.isFrozen(window.arcPower) && !window.__freshReload`,
+      { timeoutMs: 20000, description: 'uninstrumented bridge after reload' });
+  } catch (error) { errors.push(`reload: ${error.message}`); }
+  if (errors.length) throw new Error('Fresh-admission instrumentation cleanup failed: ' + errors.join('; '));
+}
+
 async function goto(ctx, page) {
   await ctx.cdp.evaluate(`location.hash = '#/${page}'`);
   await ctx.cdp.waitFor(`location.hash === '#/${page}'`, { timeoutMs: 5000, description: `#/${page}` });
@@ -95,6 +124,55 @@ async function clickProfileRowButton(ctx, name, label) {
 }
 
 export const SUITES = {
+  'recovered-retest': {
+    description: 'Mock-only recovered retest status, reload and fail-closed start',
+    steps: [{
+      name: 'retest-variants-and-reload',
+      async run(ctx) {
+        const fixtures = [
+          ['available', 'ready to re-apply and test'], ['recovery_pending', 'recovery is pending'],
+          ['authority_unproven', 'authority could not be established'],
+          ['reconciliation_required', 'until recovery is reconciled'],
+          ['device_unavailable', 'device is unavailable'], ['no_proven_candidate', 'No proven settings'],
+          ['not_supported', 'not supported yet'], ['consumed', 'no longer available'], ['stale', 'out of date'],
+        ];
+        for (const [fixture, expected] of fixtures) {
+          ctx.setRecoveredRetestFixture(fixture);
+          const loaded = new Promise(resolve => {
+            const off = ctx.cdp.on('Page.loadEventFired', () => { off(); resolve(); });
+          });
+          await ctx.cdp.send('Page.reload');
+          await loaded;
+          if (fixture === 'not_supported') {
+            await ctx.cdp.waitFor(`typeof window.arcPower?.recoveredRetestStatus === 'function' && !!document.querySelector('.card-grid .device-card')`,
+              { timeoutMs: ctx.timeoutMs, description: 'bridge and ordinary startup ready' });
+            const status = await ctx.cdp.evaluate('window.arcPower.recoveredRetestStatus()');
+            if (status.state !== 'unavailable' || status.reason !== 'not_supported') throw new Error('unsupported fixture status missing');
+            const displayed = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`);
+            if (displayed) throw new Error('unsupported status appeared on ordinary startup');
+          } else {
+            await ctx.cdp.waitFor(`Array.from(document.querySelectorAll('.toast')).some(t => (t.textContent ?? '').includes(${q(expected)}))`,
+              { timeoutMs: ctx.timeoutMs, description: `retest ${fixture} after reload` });
+          }
+          const actions = await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button.toast-action')).filter(b => (b.textContent ?? '').trim() === 'Re-test recovered settings').length`);
+          if (fixture === 'available' ? actions !== 1 : actions !== 0) throw new Error(`retest action count ${actions} for ${fixture}`);
+        }
+        // The mock host has no start interception point for the renderer's
+        // click closure, so the bridge is exercised directly: the stale
+        // revision is refused and the current identity is rejected by the mock
+        // host. One-shot click gating and the exact request payload are proven
+        // by the renderer unit test, not here.
+        const results = await ctx.cdp.evaluate(`Promise.all([
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'old'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'}),
+          window.arcPower.startRecoveredRetest({offerId:'mock-offer',revision:'mock-revision'})])`);
+        if (results.some(result => result.outcome !== 'rejected') || results[0].status.state !== 'stale') {
+          throw new Error(`retest rejection mismatch: ${JSON.stringify(results)}`);
+        }
+        return 'all nine statuses read on reload; only available renders one CTA; ordinary unsupported startup stays quiet; stale identity and repeated start reject (the mock cannot observe the click closure)';
+      },
+    }],
+  },
   dashboard: {
     description: 'Shell chrome, dashboard cards and the live Performance Pulse',
     steps: [
@@ -213,6 +291,199 @@ export const SUITES = {
         },
       },
     ],
+  },
+
+  'auto-preflight': {
+    description: 'Auto Tuning passing Undervolt preflight',
+    steps: [{
+      name: 'undervolt-passing-preflight',
+      async run(ctx) {
+        await goto(ctx, 'tuning');
+        await ctx.cdp.waitFor(`document.querySelector('.auto-oc-open:not([hidden])')`, { timeoutMs: 15000 });
+        await ctx.cdp.evaluate(`document.querySelector('.auto-oc-open').click()`);
+        await ctx.cdp.waitFor(`document.querySelector('.auto-oc-mode-button[data-mode="vf"]')`, { timeoutMs: 15000 });
+        await ctx.cdp.evaluate(`document.querySelector('.auto-oc-mode-button[data-mode="vf"]').click()`);
+        const state = await ctx.cdp.evaluate(`(() => ({
+          summary: document.querySelector('.auto-oc-preflight-summary')?.textContent,
+          kind: document.querySelector('.auto-oc-preflight-summary')?.dataset.state,
+          disabled: document.querySelector('.auto-oc-uv-run')?.disabled,
+        }))()`);
+        if (state.kind !== 'ok' || state.disabled !== false) throw new Error(`passing UV preflight disagrees with CTA: ${JSON.stringify(state)}`);
+        return JSON.stringify(state);
+      },
+    }, {
+      name: 'overclock-nonzero-offset-blocked',
+      async run(ctx) {
+        const applied = await ctx.cdp.evaluate(`(async () => {
+          const api = window.arcPower;
+          const [health, devices] = await Promise.all([api.health(), api.listDevices()]);
+          if (health.backend !== 'mock' || devices[0]?.backendKind !== 'mock') throw Error('host or device is not mock');
+          await api.waiverAccept(0);
+          await api.applySettings(0, { gpuFreqOffsetMhz: 25 });
+          return (await api.getCurrentSettings(0)).gpuFreqOffsetMhz;
+        })()`);
+        if (applied !== 25) throw new Error(`mock offset readback is ${JSON.stringify(applied)}`);
+        await ctx.cdp.evaluate(`document.querySelector('.auto-oc-mode-button[data-mode="core"]').click()`);
+        await ctx.cdp.evaluate(`Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Refresh' && !b.disabled)?.click()`);
+        await ctx.cdp.waitFor(`document.querySelector('.auto-oc-preflight-summary')?.textContent?.includes('Stock core')`, { timeoutMs: 15000 });
+        const blocked = await ctx.cdp.evaluate(`({summary: document.querySelector('.auto-oc-preflight-summary')?.textContent, disabled: document.querySelector('.auto-oc-run')?.disabled})`);
+        if (!blocked.disabled || !blocked.summary.includes('Zero core offsets')) throw new Error(`nonzero offset was not blocked: ${JSON.stringify(blocked)}`);
+        const restored = await ctx.cdp.evaluate(`(async () => { await window.arcPower.applySettings(0, { gpuFreqOffsetMhz: 0 }); return (await window.arcPower.getCurrentSettings(0)).gpuFreqOffsetMhz; })()`);
+        if (restored !== 0) throw new Error(`mock offset cleanup failed: ${JSON.stringify(restored)}`);
+        return JSON.stringify(blocked);
+      },
+    }],
+  },
+
+  'auto-fresh-admission': {
+    description: 'Mock-only post-consent fresh-admission fault injection',
+    steps: [{
+      name: 'fresh-reads-before-writes',
+      async run(ctx) {
+        // The production bridge is frozen. Only in this isolated mock test,
+        // leave that one object mutable so its reads/writes can be instrumented.
+        const installed = await installFreshInstrumentation(ctx.cdp);
+        try {
+          const records = [];
+          for (const scenario of ['state-error', 'caps-error', 'voltage', 'curve', 'late-voltage', 'late-curve', 'uv-state-error', 'uv-voltage', 'valid', 'final-voltage', 'final-curve-missing', 'final-curve-invalid', 'final-vf-unsupported', 'final-range-missing', 'final-range-invalid', 'final-state-error', 'final-caps-error', 'final-state-null', 'final-caps-null', 'final-gate', 'final-not-elevated', 'final-profile', 'final-sleep', 'final-stability', 'final-journal', 'final-valid']) {
+            const previous = await ctx.cdp.evaluate(`window.__freshReload ?? null`);
+            await ctx.cdp.reload();
+            await ctx.cdp.waitFor(`window.__freshReload && window.__freshReload !== ${q(previous)}`, { timeoutMs: 20000 });
+            await ctx.cdp.waitFor(`document.querySelectorAll('.card-grid .device-card').length > 0 || document.querySelectorAll('.oc-card').length >= 4`, { timeoutMs: 20000 });
+            const setup = await ctx.cdp.evaluate(`(async () => {
+              const api = window.arcPower;
+              const [health, devices] = await Promise.all([api.health(), api.listDevices()]);
+              if (health.backend !== 'mock' || devices[0]?.backendKind !== 'mock' || Object.isFrozen(api)) return false;
+              const original = Object.fromEntries(['getCurrentSettings','getCapabilities','autoOcGate','health','registryCatalog','waiverAccept','ocModeSet','autoOcJournalWrite','applySettings','ocModeGet','profilesList','arcSleepStateGet','stabilityRunStatus','autoOcJournalGet'].map(k => [k,api[k]]));
+              window.__restoreFreshBridge = () => { for (const [name, method] of Object.entries(original)) api[name] = method; };
+              const test = window.__freshAdmissionTest = { armed: false, promoted: false, finalReads: 0, stateReads: 0, writes: [], modeTargets: [], deviceKey: devices[0].deviceKey, scenario: ${q(scenario)} };
+              api.getCurrentSettings = async id => {
+                if (test.armed) test.stateReads++;
+                if (test.armed && (test.scenario === 'state-error' || test.scenario === 'uv-state-error')) throw Error('injected state read failure');
+                if (test.promoted) {
+                  test.finalReads++;
+                  if (test.scenario === 'final-state-error') throw Error('injected final state failure');
+                  if (test.scenario === 'final-state-null') return null;
+                }
+                const state = await original.getCurrentSettings(id);
+                const result = { ...state, fanMode: 'auto' };
+                if (test.armed && (test.scenario === 'voltage' || test.scenario === 'uv-voltage' || (test.scenario === 'late-voltage' && test.stateReads >= 2))) result.gpuVoltOffsetV = 0.05;
+                if (test.armed && (test.scenario === 'curve' || (test.scenario === 'late-curve' && test.stateReads >= 2))) result.vfCurve = state.vfCurve.map((p,i) => i === 1 ? {...p, freqMhz: p.freqMhz + 10} : p);
+                if (test.promoted && test.scenario === 'final-voltage') result.gpuVoltOffsetV = 0.05;
+                if (test.promoted && test.scenario === 'final-curve-missing') result.vfCurve = null;
+                if (test.promoted && test.scenario === 'final-curve-invalid') result.vfCurve = [{voltageV: 0.8, freqMhz: 1000}];
+                return result;
+              };
+              api.getCapabilities = async id => {
+                if (test.armed && test.scenario === 'caps-error') throw Error('injected caps read failure');
+                if (test.promoted && test.scenario === 'final-caps-error') throw Error('injected final caps failure');
+                if (test.promoted && test.scenario === 'final-caps-null') return null;
+                const caps = await original.getCapabilities(id);
+                if (test.promoted && test.scenario === 'final-vf-unsupported') return { ...caps, controls: { ...caps.controls, vfCurve: false } };
+                if (test.promoted && test.scenario === 'final-range-missing') return { ...caps, vfCurveRange: null };
+                if (test.promoted && test.scenario === 'final-range-invalid') return { ...caps, vfCurveRange: { ...caps.vfCurveRange, maxPoints: 1 } };
+                return caps;
+              };
+              // Simulate renderer live admission while the verified host remains mock-only.
+              api.health = async () => ({ ...(await original.health()), backend: 'test-live' });
+              api.autoOcGate = async () => ({ ...(await original.autoOcGate()), enabled: !(test.promoted && test.scenario === 'final-gate'), elevated: !(test.promoted && test.scenario === 'final-not-elevated'), preview: false, build: 'dev' });
+              api.profilesList = async () => {
+                const profiles = await original.profilesList();
+                return test.promoted && test.scenario === 'final-profile'
+                  ? { ...profiles, settings: { ...profiles.settings, activeProfileId: 'test-active' }, profiles: [{ id: 'test-active', deviceKey: devices[0].deviceKey }] }
+                  : profiles;
+              };
+              api.arcSleepStateGet = async () => test.promoted && test.scenario === 'final-sleep'
+                ? { ...(await original.arcSleepStateGet()), policy: 'adaptive', status: 'adaptive' } : original.arcSleepStateGet();
+              api.stabilityRunStatus = async () => test.promoted && test.scenario === 'final-stability' ? { state: 'running' } : original.stabilityRunStatus();
+              api.autoOcJournalGet = async () => test.promoted && test.scenario === 'final-journal'
+                ? { runId: 'other-sweep', phase: 'soaking', stage: 'core' } : original.autoOcJournalGet();
+              api.registryCatalog = async () => { const result = await original.registryCatalog(); test.armed = true; return { ...result, tdrPolicy: null }; };
+              for (const name of ['waiverAccept','ocModeSet','autoOcJournalWrite','applySettings']) {
+                api[name] = async () => { test.writes.push(name); throw Error('mock write sentinel'); };
+              }
+              if (test.scenario.startsWith('final-')) {
+                api.ocModeGet = async () => ({ ocMode: 'stock' });
+                api.waiverAccept = async () => { test.writes.push('waiverAccept'); return { accepted: true }; };
+                api.ocModeSet = async (mode, id, key) => { test.writes.push('ocModeSet:' + mode); test.modeTargets.push({ mode, id, key }); test.promoted = mode === 'advanced'; return { ocMode: mode }; };
+              }
+              return true;
+            })()`);
+            if (!setup) throw new Error('test bridge unavailable or host is not mock');
+            await goto(ctx, 'tuning');
+            await ctx.cdp.waitFor(`document.querySelector('.auto-oc-open:not([hidden])')`, { timeoutMs: 15000 });
+            await ctx.cdp.evaluate(`document.querySelector('.auto-oc-open').click()`);
+            if (scenario.startsWith('uv-')) {
+              await ctx.cdp.waitFor(`document.querySelector('.auto-oc-mode-button[data-mode="vf"]')`, { timeoutMs: 15000 });
+              await ctx.cdp.evaluate(`document.querySelector('.auto-oc-mode-button[data-mode="vf"]').click()`);
+            }
+            await ctx.cdp.waitFor(`document.querySelector('.auto-oc-run') && !document.querySelector('.auto-oc-run').disabled`, { timeoutMs: 15000 });
+            await ctx.cdp.evaluate(`document.querySelector('.auto-oc-run').click()`);
+            if (scenario === 'final-valid') {
+              await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.includes('autoOcJournalWrite')`, { timeoutMs: 15000, description: 'valid final snapshot reaches journal sentinel' });
+            } else if (scenario.startsWith('final-')) {
+              await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.includes('ocModeSet:stock')`, { timeoutMs: 15000, description: scenario + ' restores promotion' });
+            } else if (scenario === 'valid') {
+              await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.length > 0`, { timeoutMs: 15000, description: 'valid snapshot reaching waiver sentinel' });
+            } else if (scenario.endsWith('-error')) {
+              await ctx.cdp.waitFor(`document.body.innerText.includes('Could not read Auto Tuning preflight')`, { timeoutMs: 15000, description: scenario });
+            } else {
+              await ctx.cdp.waitFor(`document.querySelector('.auto-oc-run')?.disabled === true`, { timeoutMs: 15000, description: scenario });
+            }
+            const result = await ctx.cdp.evaluate(`({writes: window.__freshAdmissionTest.writes, stateReads: window.__freshAdmissionTest.stateReads, finalReads: window.__freshAdmissionTest.finalReads, modeTargets: window.__freshAdmissionTest.modeTargets, deviceKey: window.__freshAdmissionTest.deviceKey})`);
+            const { writes } = result;
+            if (scenario.startsWith('late-') && result.stateReads < 2) throw new Error(`${scenario}: second state read was not reached`);
+            if (scenario.startsWith('final-') && !writes.includes('ocModeSet:advanced')) throw new Error(`${scenario}: promotion was not reached`);
+            if (scenario.startsWith('final-') && !scenario.endsWith('caps-error') && result.finalReads < 1) throw new Error(`${scenario}: final state read was not reached`);
+            if (scenario.startsWith('final-') && result.modeTargets.some(target => target.id !== 0 || target.key !== result.deviceKey)) throw new Error(`${scenario}: mode operation changed target: ${JSON.stringify(result.modeTargets)}`);
+            if (scenario.startsWith('final-') && scenario !== 'final-valid'
+                ? writes.join(',') !== 'waiverAccept,ocModeSet:advanced,ocModeSet:stock'
+                : scenario === 'final-valid' ? !writes.includes('autoOcJournalWrite')
+                  : scenario === 'valid' ? writes.join(',') !== 'waiverAccept' : writes.length !== 0) {
+              throw new Error(`${scenario}: unexpected writes ${JSON.stringify(writes)}`);
+            }
+            records.push({ scenario, stateReads: result.stateReads, finalReads: result.finalReads, writes });
+          }
+          return JSON.stringify(records);
+        } finally {
+          await cleanupFreshInstrumentation(ctx.cdp, installed.identifier);
+        }
+      },
+    }],
+  },
+
+  'auto-fresh-cleanup-failure': {
+    description: 'Mock bridge cleanup after an injected scenario error',
+    steps: [{
+      name: 'instrumentation-cleaned-after-failure',
+      async run(ctx) {
+        const installed = await installFreshInstrumentation(ctx.cdp);
+        let expectedFailure = false;
+        try {
+          await ctx.cdp.reload();
+          await ctx.cdp.waitFor(`window.__freshReload && window.arcPower`, { timeoutMs: 20000 });
+          const mocked = await ctx.cdp.evaluate(`(async () => {
+            const api = window.arcPower;
+            const health = await api.health();
+            if (health.backend !== 'mock' || Object.isFrozen(api)) return false;
+            const original = api.health;
+            window.__restoreFreshBridge = () => { api.health = original; };
+            api.health = async () => ({ backend: 'injected' });
+            return (await api.health()).backend === 'injected';
+          })()`);
+          if (!mocked) throw new Error('mock instrumentation setup failed');
+          throw new Error('intentional scenario failure');
+        } catch (error) {
+          if (error.message !== 'intentional scenario failure') throw error;
+          expectedFailure = true;
+        } finally {
+          await cleanupFreshInstrumentation(ctx.cdp, installed.identifier);
+        }
+        const clean = await ctx.cdp.evaluate(`(async () => ({ frozen: Object.isFrozen(window.arcPower), backend: (await window.arcPower.health()).backend, injected: !!window.__freshReload }))()`);
+        if (!expectedFailure || !clean.frozen || clean.backend !== 'mock' || clean.injected) throw new Error(`cleanup failed: ${JSON.stringify(clean)}`);
+        return 'intentional failure unwound to a frozen, uninstrumented mock bridge';
+      },
+    }],
   },
 
   tuning: {

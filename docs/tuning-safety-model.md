@@ -19,6 +19,19 @@ card keeps running the failed settings. The host therefore needs a revert that
 is journaled before the write, bounded, performed off the run thread, and
 reported honestly - including when it fails.
 
+### Renderer preflight is advisory, never the safeguard
+
+The Auto Tuning modal now evaluates the same fourteen VF predicates for
+Overclock and Undervolt (`evaluateAutoOcSharedPreflight` in
+`pure/auto-oc.ts`): mandatory VF telemetry (writable control, valid range,
+valid STOCK/LIVE tables, matching reference), BOTH core offsets readable and
+zero, fan/profile/sleep/stability idle, and the elevated/live gate. Unknown
+reads block and are never green. This checklist only decides whether the
+renderer offers a start; it does not replace the host's native admission,
+apply verification, journal-before-write or the recovery owner's single
+admission described below. A VF retest may run with its verified custom curve
+live, but never with invalid or missing curve data.
+
 ## Request contract (additive)
 
 `stability-run-start` accepts these additive fields:
@@ -262,6 +275,40 @@ The taxonomy is verified by fake/fixture evidence only: native contract and
 runtime unit fixtures, and renderer tests over a fake bridge API. No live
 GPU, driver, WebView2 or Event Log proof has been performed for these
 classes; a live pass on real hardware remains an approval gate.
+
+## In-run VRAM fallback (Auto Tuning)
+
+A failed VRAM rung is recovered inside the same run before any post-run
+recovery is considered. This is the renderer runner's own fallback, distinct
+from the host checkpoint/takeover authority below.
+
+- **Two-zone device-grid ladder.** The planned rungs are the 25 MHz zone
+  through 2450 MHz, then the 10 MHz zone 2460-2500 MHz, deduped after the
+  device snap. Each rung is snapped DOWN to the min-anchored capability grid
+  and capped by `min(2500, range.max)` and by the live value (rungs at or
+  below it are dropped). A rung whose native setter snap would move the
+  target is dropped and named in `unusableRungs`/`note` - the ladder never
+  rounds a target up silently.
+- **Read-back is the credit.** A rung counts only when the live memory-clock
+  read-back matches the applied value within the read-back tolerance (0.5 MHz,
+  tighter when the next rung is closer than 2 MHz) and actually moved the
+  clock up by at least half the expected step. A write that is accepted but
+  unreadable, or that does not move the clock, is unverified and is not
+  credited.
+- **Cap at the last verified rung.** The tuple that goes to combined
+  validation is the highest rung proved in this run (the pre-sweep value when
+  none passed). Soft validation recovery may only step down to rungs already
+  proved in this run (`planEscalationLadder`, at most two VRAM rungs); it
+  never invents or re-tests an unproven value.
+- **Fresh combined validation.** Each candidate - and each step-down - is
+  re-applied and read-back verified first, then validated in a FRESH 60 s
+  autonomous session. The failed window's evidence is never reused as the
+  validation of the kept tuple.
+- **Fatal precedence.** TDR/device loss, WHEA (outcome, reason, delta or
+  cause), an over-limit temperature, or a session that never started is
+  `fatal`: it aborts the sweep and restores. Fatal evidence is never an
+  input to the soft ladder. A bare unattributable abort is a named
+  infrastructure stop, never relabelled as VRAM instability.
 
 ## Seam
 
@@ -802,3 +849,235 @@ The Auto-OC journal schema stays **2**; changes are additive:
   read-back. The journal still accepts `stockVfCurve` for the lease.
 - **B4**: surface the block in the Stability UI/report list, including the
   loud failed state, the pending window and `lkgError`.
+
+## Host-owned tuning checkpoint authority (VRAM recovery, Phase 2)
+
+The LKG store restores a tuple the user already proved *in this session*. The
+VRAM-recovery work adds a stricter, separately persisted proof for a
+multi-axis tuple (power, core, voltage, VF, VRAM): `backend::tuning_checkpoint`
+in `%APPDATA%\ArcPower\tuning-checkpoint.json`. It is not an LKG substitute
+and never writes or relaxes `tuning-lkg.json`.
+
+- **Host evidence only.** The complete raw supported tuple is read natively.
+  A `StabilityWindow` carries host provenance, a host window id, the native
+  classifier's outcome AND verdict class, and coverage of every required axis
+  (a VRAM/multi-axis window must observe VRAM) plus artifact/workload/WHEA
+  coverage. A renderer-asserted window is refused; an explicit driver default
+  (`Some(0)`) is kept distinct from an unsupported axis (absent).
+- **Pre-sweep baseline first.** The pre-sweep tuple is captured and flushed
+  before the first sweep write. An incomplete read refuses the sweep; it is
+  never recorded as a partial baseline.
+- **Candidate rule.** A checkpoint is published only when the pre-window read,
+  a qualifying identity-bound window and the post-window read all agree, the
+  read provenance matches the binding, and no write, device change, reset,
+  unknown mutation, timeout or competing operation intervened.
+- **Write coordination.** Every mutation takes a persisted write intent that
+  advances the generation BEFORE dispatch. A crash leaves the intent pending,
+  so a later tuple can never look untouched; an unaccounted mutation is
+  sticky. The checkpoint is a historical restore candidate across later
+  accounted writes, never proof the hardware is currently there. A failed
+  rung is recorded beside, never over, the last passing checkpoint.
+- **Mediation gate.** Accepted-tuple recovery stays DISABLED (baseline-only)
+  until the host admission explicitly asserts that every mutation path
+  participates. This slice does not wire that admission: Phase 3 owns the
+  `main.rs` fencing/recovery-admission work.
+- **Corrupt is never overwritten.** Exact schema version, `deny_unknown_fields`,
+  whole-document validation and the existing atomic replace mean a torn,
+  future, tampered or mismatched document grants no authority and keeps its
+  bytes.
+- **Grid reconciliation.** `gpu_units::clamp_and_snap` remains the
+  JavaScript-parity oracle (zero-anchored drift guard). The native apply path
+  uses `clamp_and_snap_device_grid`, which keeps the min-anchored capability
+  grid so a planned rung is never silently re-rounded.
+## Runner leases, liveness and native takeover (VRAM recovery, Phase 3)
+
+The checkpoint authority above answers "what tuple did the host prove". Phase 3
+answers "may this runner still act on it". It is implemented by
+`backend::tuning_takeover` plus the host wiring in `native_checkpoint.rs`.
+
+### Lease and stale-run fencing
+
+- Every Stability run is issued a host lease `{runId, generation}` at start;
+  the generation only increases. Revocation bumps it, so the old value can
+  never match again.
+- Runner actions that can write, start/cancel a relevant window, move run
+  state or clear recovery evidence validate the lease at dispatch. A refusal
+  is the typed stale-run error (`stale-run:<code> runId=...`), never host
+  prose: `lease-missing`, `run-mismatch`, `generation-mismatch`, `revoked`,
+  `takeover-in-progress`.
+- The durable sweep run id is bound to the same lease book when the pre-sweep
+  baseline is captured. A revoked generation refuses `stability-run-cancel`,
+  `auto-oc-journal-write` and `auto-oc-journal-clear` with no side effect,
+  while `stability-run-status` stays readable (a takeover may be observed,
+  never inherited).
+- `apply-settings` carries an optional `opts.runnerLease` `{runId,
+  generation}`; the apply worker validates it against the live lease book in
+  `MediationTicket::begin` before any write is dispatched. Even without a
+  presented lease, a checkpointed run is fenced by `validate_active` on its
+  durable run id, so a revoked or takeover-owned sweep can never write. A
+  malformed lease is refused, never treated as absent.
+- `auto-oc-journal-clear` is a runner action too: it validates the pending
+  record's run and refuses while a takeover record is unresolved or the
+  journal/checkpoint is unreadable (evidence is kept, never guessed away).
+- The Auto Tuning renderer presents its host-issued Stability lease in the
+  optional `runnerLease` options on cancel and journal clear, including result
+  review. The host rejects malformed, revoked or stale presented leases, and
+  independently fences the durable journal run when the lease is absent. A
+  lease is never reconstructed from a journal. Cancel and clear retain an
+  admission guard and serialize their check/effect with lease revocation;
+  journal removal also verifies the inspected record still matches.
+- A run that was never leased keeps the legacy path: the older renderer sends
+  no lease, and the host must not break it while the renderer adoption lands.
+
+### Liveness challenge
+
+A WebView2 GPU-process fault (or an unresponsive renderer) during an active
+run records the render fault as run evidence and sends a challenge bound to
+`{challengeId, runId, generation}`; the status push carries it
+(`livenessChallenge`) and the runner answers on
+`stability-run-liveness-ack`. The runner has **2 s**:
+
+- a valid ack settles the challenge as acknowledged. The run continues, but the
+  fault stays in the evidence and the existing classifier still decides the
+  window: an ack proves liveness, not stability. A render fault is always
+  filed as a fixed `render-fault` **inconclusive** finding, so an
+  acknowledged fault can complete but never pass, and `abortReason:
+  render-fault` is never left unattributed. The fatal taxonomy is unchanged;
+- an invalid ack (wrong run/generation/challenge, or late) is rejected and can
+  never revive the challenge;
+- no ack, a destroyed renderer or an invalid answer after the deadline starts
+  the takeover.
+
+### Takeover
+
+The takeover sequence is fixed and durable-first:
+
+1. revoke the runner generation (both the window lease and the checkpoint run
+   lease), so every later action is stale;
+2. finish the unresponsive run (a runner that acknowledged in the race keeps
+   its run);
+3. persist the takeover intent in the checkpoint document - the durable step,
+   BEFORE any gate;
+4. take the single Stability recovery admission (`RecoveryFlight`) and the
+   established gate order: RecoveryFlight -> SAVE_QUEUE -> apply FIFO turn ->
+   process apply lock -> write fence -> journal mutex;
+5. close write admission and drain every already-admitted write/window
+   operation with a **5 s** deadline;
+6. select the last eligible host checkpoint when policy permits, otherwise the
+   recorded complete pre-sweep baseline;
+7. restore it and verify EVERY axis by an independent read;
+8. record the result and clear the takeover only when the restore was verified
+   and the durable transition succeeded.
+
+Checkpoint selection inspects the actual journal only after the admission
+drain and under the recovery write gates. Admitted sweep-journal updates are
+included in that drain; a timed-out manual-lease worker retains its write
+fence. A pending journal permits only the baseline, a completed matching
+journal can associate an otherwise eligible checkpoint, and a missing journal
+does not manufacture an association. An unreadable journal blocks recovery
+and keeps the durable takeover rather than being treated as absent. This does
+not assert `mediationComplete` or enable checkpoint recovery in production.
+If that admission is established later, a settled matching record also requires
+a fresh identity-bound capability and unit fingerprint before checkpoint
+selection. This read never invokes the reversible fan probe; a failed read
+falls back to baseline-only, and a changed identity cannot authorize the
+stored checkpoint. Baseline-only recovery does not perform that read.
+
+A drain timeout does **not** cancel an unknown hardware write: the takeover
+stays in `drain-timeout`, keeps the gate and the evidence, and issues no
+competing restore. A failed or partial restore is kept as `failed`, visible and
+blocking. An incomplete or unreadable baseline is a refusal that blocks tuning,
+never a "defaults" restore: the driver-default reset remains the separate
+`reset-to-defaults` operation, explicitly verified.
+
+The durable takeover record lives in `tuning-checkpoint.json`
+(`takeover`), written before any gate is taken. `auto-oc-journal-write` and
+journal recovery refuse while it is unresolved, so a crash mid-takeover is
+visible and blocking on the next start instead of looking like a clean run.
+
+### Mediation status
+
+Every native apply on the shared apply worker takes a write-admission guard,
+validates the runner lease against the live lease book, and - when a sweep is
+active - a persisted checkpoint write intent before the setter. Gated recovery
+patches and whole-device driver resets are recorded as unaccounted mutations
+instead. The host does **not** assert
+`mediationComplete`: accepted-tuple recovery remains disabled and recovery is
+baseline-only until a later slice proves every mutation path participates.
+
+### Bridge surface
+
+`stability-run-liveness-ack` is the only new invoke channel (main role); the
+status document adds `runnerLease` and `livenessChallenge`. The private
+transport and role model are unchanged.
+
+The Auto Tuning core and VF runners subscribe while their run is active and
+answer a challenge immediately, only after the start response established the
+matching run and generation. A challenge arriving during start is held until
+that response; a reloaded renderer cannot adopt another run's lease. Duplicate
+and already-expired challenges are not answered again. A refusal or failed
+bridge call stops the renderer runner and warns that recovery may be in
+progress; it does not claim that recovery succeeded. An accepted answer does
+not remove render-fault evidence or establish stability.
+
+### Verification limits
+
+Leases, challenge races, drain outcomes, takeover phases and the per-axis
+read-back are verified by native unit tests with fake hardware. No live GPU,
+WebView2 or driver proof has been performed; a live run remains an approval
+gate.
+
+## Recovered-settings retest
+
+The typed retest contract replaces the notice-derived retest. It is a
+host-owned, explicitly requested retest of one proven LKG tuple, not a
+same-window proof and not generic accepted-tuple recovery.
+
+- **Bridge contract.** The main renderer alone may call
+  `recovered-retest-status` (no arguments) and `recovered-retest-start`
+  (`{offerId, revision}`) through `recoveredRetestStatus()` /
+  `startRecoveredRetest(request)`. The typed status union is `available`
+  (`offerId`, `revision`), `blocked` (`recovery_pending`,
+  `authority_unproven`, `reconciliation_required`, `device_unavailable`),
+  `unavailable` (`no_proven_candidate`, `not_supported`), `consumed`,
+  `stale`, or the durable phases `in_progress`, `committed`, `restored` and
+  `recovery_blocked`. Start returns `started`, or `rejected` with a status.
+  `offerId`/`revision` are opaque, bounded, host-generated correlation
+  values - never authorization credentials - and a request cannot supply the
+  device or the tuple.
+- **Host-owned offer and admission.** The host derives the status from the
+  durable schema-2 checkpoint, not from a renderer hint. It re-resolves the
+  checkpoint device key against the merged inventory, then maps live facts -
+  device identity, capability fingerprint, fan mode (only `auto`), recorded
+  versus live VRAM and LKG validity - to eligible or blocked. When every gate
+  is proven the host issues the one-shot offer itself; a consumed offer is
+  reported as `consumed` and never re-issued. Start revalidates the request
+  against that offer, consumes it atomically together with a fresh pre-retest
+  tuple read, takes the single recovery admission and runs one background
+  worker: gated apply and read-back, a fresh window, a bounded status poll,
+  then either a durable success marker or a verified restore. A failed or
+  unverified restore keeps ownership and blocks tuning. No retest resumes
+  automatically after a restart.
+- **One action, one shot.** The renderer shows ONE "Re-test recovered
+  settings" action, and only for a host `available` offer. The restart notice
+  is a refresh trigger, never evidence. The confirmation states that an
+  UNVERIFIED HISTORICAL candidate will be re-applied and tested, that success
+  keeps it, and that failure attempts restoration of the freshly captured
+  prior state; it never claims the candidate matches the current GPU. A click
+  is claimed before the confirmation await (a duplicate click is inert), only
+  `offerId`/`revision` are sent, and status is refreshed after start, a
+  restart notice, settlement and a stale rejection. A generation guard drops
+  stale async replies. `blocked`, `unavailable`, `consumed`, `stale`,
+  `committed`, `restored`, `in_progress` and `recovery_blocked` map to honest text with
+  no action. The isolated mock fixture can exercise the union, but its starts
+  are rejected; production ignores the fixture.
+- **Three separate authorities.** An explicitly requested UNVERIFIED-LKG
+  retest re-applies a historical candidate and runs a fresh validation window
+  on it; it does not claim the original window was live. Checkpoint
+  same-window proof - binding a window to the tuple that was actually live -
+  is still NOT established: WHEA has no proven live watermark and the other
+  producers cannot prove cut-off attribution. Generic accepted-tuple recovery
+  also stays disabled because the host never asserts `mediationComplete`.
+  [ADR 0002](adr/0002-unverified-lkg-retest.md) supersedes
+  [ADR 0001](adr/0001-vram-recovery-authority.md) for this feature; bridge
+  details are in [tauri-migration.md](tauri-migration.md).

@@ -115,8 +115,27 @@ export interface RenderProcessRestartedPayload {
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  takeover?: string | null;
+  settled?: boolean;
   interruptedRun?: InterruptedRunPayload | null;
 }
+
+/** Host-generated correlation values, never authorization credentials. */
+export type RecoveredRetestStatus =
+  | { state: 'available'; offerId: string; revision: string }
+  // The host names the gate that is unproven; the renderer never maps it to an
+  // action it was not offered.
+  | { state: 'blocked'; reason: 'recovery_pending' | 'authority_unproven' | 'reconciliation_required' | 'device_unavailable' | (string & {}) }
+  | { state: 'unavailable'; reason: 'no_proven_candidate' | 'not_supported' }
+  | { state: 'consumed' } | { state: 'stale' }
+  // Durable phases reported after a start: a reload maps them to the same
+  // honest state and never claims success before the committed marker.
+  | { state: 'committed' }
+  | { state: 'restored' }
+  | { state: 'in_progress'; phase?: 'intent' | 'applying' | 'running' }
+  | { state: 'recovery_blocked'; reason?: 'recovery_pending' | 'restore_verified_pending_clear' };
+export interface StartRecoveredRetestRequest { offerId: string; revision: string }
+export type StartRecoveredRetestResult = { outcome: 'started' } | { outcome: 'rejected'; status: RecoveredRetestStatus };
 
 export interface RenderProcessFailedPayload {
   reason?: string;
@@ -280,6 +299,19 @@ export interface ChangelogLatest {
   publishedAt: string | null;
 }
 
+export interface StabilityLivenessChallenge {
+  challengeId: string;
+  runId: string;
+  generation: number;
+  issuedAtMs: number;
+  deadlineMs: number;
+}
+
+export type StabilityLivenessAck = Pick<StabilityLivenessChallenge, 'challengeId' | 'runId' | 'generation'>;
+export interface StabilityLivenessAckResult { accepted: boolean; reason?: string }
+export interface RunnerLease { runId: string; generation: number }
+export interface RunnerActionOptions { runnerLease?: RunnerLease }
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -344,6 +376,10 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
+    /** The runner lease this write acts under. The host validates it against
+     *  its live lease book: a revoked or takeover-owned generation never
+     *  reaches the setter. Absent on ordinary Tuning-page applies. */
+    runnerLease?: { runId: string; generation: number };
     /** The Tuning Apply row's opt-in Stability test. `true` asks the native
      *  owner to write the durable manual-apply lease for this write; `false`
      *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning
@@ -387,7 +423,8 @@ export interface ArcPowerApi {
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
   stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
-  stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunCancel(runId?: string, options?: RunnerActionOptions): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunLivenessAck(ack: StabilityLivenessAck): Promise<StabilityLivenessAckResult>;
   stabilityReportsList(): Promise<StabilityReport[]>;
   stabilityReportLatest(): Promise<StabilityReport | null>;
   overlayLayoutsList(): Promise<OverlayLayoutsEnvelope>;
@@ -572,10 +609,12 @@ export interface ArcPowerApi {
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
   /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
+  recoveredRetestStatus(): Promise<RecoveredRetestStatus>;
+  startRecoveredRetest(request: StartRecoveredRetestRequest): Promise<StartRecoveredRetestResult>;
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;
   autoOcJournalWrite(journal: AutoOcJournal): Promise<AutoOcJournal>;
-  autoOcJournalClear(): Promise<null>;
+  autoOcJournalClear(options?: RunnerActionOptions): Promise<null>;
   driverMonitorStatus(): Promise<DriverMonitorStatus>;
   driverMonitorCheck(): Promise<DriverMonitorStatus & { changes: unknown[] }>;
   gamesScan(): Promise<{ apps: GameApplication[]; error?: string; sidecarError?: string }>;

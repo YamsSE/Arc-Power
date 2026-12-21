@@ -38,9 +38,11 @@ import { normalizeBuildCommit } from './pure/build-commit.ts';
 import type { RecordingEngineState, TelemetrySample } from './types.ts';
 import { closeDropdownMenus } from './components/dropdown.ts';
 import { showAutoOcModal } from './components/auto-oc-modal.ts';
+import { createRecoveredRetestFlow } from './recovered-retest.ts';
 import { createSnowLayer, createSnowToggle } from './components/snow.ts';
 import { runNavIntro } from './components/nav-intro.ts';
 import { dockCollapseActive, dockCollapseLabel, readDockCollapsed, writeDockCollapsed } from './pure/dock-collapse.ts';
+import { navIntroWaiverDelayMs } from './pure/nav-intro.ts';
 
 const PAGES: Record<PageId, Page> = {
   dashboard: dashboardPage,
@@ -105,6 +107,13 @@ function refreshSnowSeason(): void {
 // One interrupted Auto Tuning run gets one return trip: a duplicate notice
 // for the same run id never reopens (or replaces) the modal twice.
 let lastInterruptedRunId: string | null = null;
+const refreshRecoveredRetest = createRecoveredRetestFlow({
+  read: () => api.recoveredRetestStatus(),
+  start: request => api.startRecoveredRetest(request),
+  render: notice => toast('info', 'Recovered settings', notice.message, notice.action),
+  confirm: message => window.confirm(message),
+});
+void refreshRecoveredRetest();
 const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
   const ready = () => {
     const live = store.get();
@@ -117,6 +126,7 @@ const waitForSelectedDevice = (): Promise<boolean> => new Promise((resolve) => {
   });
 });
 api.onRenderProcessRestarted?.((payload) => {
+  void refreshRecoveredRetest(payload);
   const process = payload?.process && payload.process !== 'unknown' ? payload.process : payload?.kind ?? 'WebView2 process';
   const run = payload?.interruptedRun;
   if (!run?.runId || (run.mode !== 'core' && run.mode !== 'vf')) {
@@ -827,6 +837,9 @@ function syncDockIndicator(animate: boolean): void {
 let resolveBootWaiverSettled: () => void = () => {};
 const bootWaiverSettled = new Promise<void>((resolve) => { resolveBootWaiverSettled = resolve; });
 let bootWaiverSettledDone = false;
+// True once the boot waiver dialog is actually on screen: the navbar intro
+// then waits for the accept/decline decision plus a short beat.
+let bootWaiverShown = false;
 /** Resolved once the boot waiver branch has fully completed (all outcomes). */
 function settleBootWaiver(): void {
   if (bootWaiverSettledDone) return;
@@ -907,6 +920,13 @@ async function startNavIntro(
   firstPaint: Promise<void>,
 ): Promise<void> {
   await firstPaint;
+  // The intro must not play behind the warranty waiver: wait for the boot
+  // waiver branch to settle, then hold one quiet second after a decision
+  // the user actually made. A vacuous settle (already accepted, no waiver
+  // device) adds no delay.
+  await bootWaiverSettled;
+  const waiverDelay = navIntroWaiverDelayMs(bootWaiverShown);
+  if (waiverDelay > 0) await new Promise<void>((resolve) => setTimeout(resolve, waiverDelay));
   const sidebar = document.getElementById('sidebar');
   if (!sidebar) return;
   const run = runNavIntro({
@@ -1264,14 +1284,14 @@ async function boot() {
 
   // Every error toast offers "Copy diagnostics": version, platform, GPU,
   // startup state and the log tails, with the toast text at the top.
-  setErrorDiagnosticsHandler(async ({ kind, title, message }) => {
+  setErrorDiagnosticsHandler(async ({ kind, title, message, detail }) => {
     const snapshot = await api.diagnosticsText();
     const header = `[${kind}] ${title}${message ? `: ${message}` : ''}`;
     const vfDiagnostic = lastVfDiagnostic();
     const vfText = vfDiagnostic
       ? `\n\nLast VF diagnostic:\n${JSON.stringify(vfDiagnostic).slice(0, 2048)}`
       : '';
-    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}`);
+    await api.clipboardCopyText(`${header}\n\n${snapshot}${vfText}${detail ? `\n\n${detail}` : ''}`);
   });
 
   // App version in the sidebar footer. Failure degrades to the 0.0.0
@@ -1689,6 +1709,7 @@ async function boot() {
           && waiverDevice?.deviceKey && caps.deviceKey === waiverDevice.deviceKey
           && store.get().deviceId === deviceId
           && store.get().devices.find((device) => device.id === deviceId)?.deviceKey === waiverDevice.deviceKey) {
+          bootWaiverShown = true;
           void (async () => {
             try {
               const decision = await promptWaiverAtBoot(deviceId as number, caps.deviceName || 'this GPU', waiverDevice);

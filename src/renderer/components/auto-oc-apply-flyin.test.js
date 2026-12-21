@@ -1,7 +1,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { columnForAction, createApplyFlyin, resetComparisonRows } from './auto-oc-apply-flyin.ts';
+import { buildComparison, columnForAction, createApplyFlyin, resetComparisonRows } from './auto-oc-apply-flyin.ts';
 
 // Small DOM fake; no browser, process, or application is launched.
 class FakeClassList {
@@ -63,6 +63,41 @@ const COLUMN_ROWS = [
 
 const idleReset = (overrides = {}) => ({
   available: true, reason: null, busy: false, done: false, message: null, rows: null, ...overrides,
+});
+
+test('VF safer action identifies stock and custom before-test curves without changing its target', () => {
+  const stock = [{ voltageV: 0.9, freqMhz: 3210 }];
+  const custom = [{ voltageV: 0.88, freqMhz: 3210 }];
+  const other = [{ voltageV: 0.87, freqMhz: 3210 }];
+  const winner = [{ voltageV: 0.83, freqMhz: 3200 }];
+  let choice = null;
+  const { view, state, restore } = flyinFixture({ apply(kind) { choice = kind; } }, 'vf');
+  try {
+    const snapshot = { mode: 'vf', units: { pl: { toDisplay: v => v }, vram: { toDisplay: v => v } },
+      baseline: { powerLimitW: null, vfCurve: custom }, vfCurveDefault: stock, preRunVramMhz: null };
+    const status = { winner, voltageDeltaMv: 71, winnerVramMhz: null, vramIncluded: false,
+      vramTracked: false, vramStepMhz: null, vramFloorMhz: null, winnerMeanMhz: 3200 };
+    const safe = find(view.panel, 'auto-oc-flyin-apply-safe');
+    for (const [curve, label, note] of [
+      [stock, 'Apply safer step (stock)', /stock curve: no intermediate rung was accepted/i],
+      [custom, 'Apply safer step (before-test curve)', /before-test curve: no intermediate rung was accepted/i],
+      [other, 'Apply safer step', null],
+    ]) {
+      const comparison = buildComparison(snapshot, { ...status, stepBackCurve: curve });
+      view.update({ ...state, comparison });
+      assert.equal(safe.textContent, label);
+      assert.equal(safe.hidden, false);
+      assert.equal(safe.disabled, false);
+      assert.deepEqual(comparison.safeTarget.vfCurve, curve);
+      const warning = find(view.panel, 'auto-oc-flyin-footnote').textContent;
+      assert.match(warning, /Safer step not re-tested/);
+      if (note) assert.match(warning, note);
+      else assert.doesNotMatch(warning, /no intermediate rung was accepted/i);
+      choice = null;
+      safe.click();
+      assert.equal(choice, 'safe');
+    }
+  } finally { restore(); }
 });
 
 function flyinFixture(handlers = {}, mode = 'core') {

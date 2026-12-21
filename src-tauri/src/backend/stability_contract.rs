@@ -342,6 +342,9 @@ pub fn classify_stability_run(input:&Value)->Value {
         // live runtime always sends the explicit counter.
         else if input.get("artifactChecks").is_some_and(|value|numeric_or_zero(Some(value))<=0.0){"warning"}
         else if fresh/count<0.8||missing>0.0||numeric_or_zero(input.get("driverErrorCount"))>0.0||numeric_or_zero(input.get("thresholdBreaches"))>0.0||numeric_or_zero(input.get("wheaErrorCount"))>0.0||input.get("allocationComplete")==Some(&Value::Bool(false)){"warning"}
+        // A render fault the runner acknowledged is not a forced abort, but
+        // the window is still a host measurement gap: never a pass.
+        else if render_fault_count(input)>0.0{"warning"}
         else{"passed"};
     let mut seen=HashSet::new();let missing_metrics:Vec<String>=input["missingMetrics"].as_array().into_iter().flatten().map(js_string).filter(|s|seen.insert(s.clone())).take(32).collect();
     // Additive taxonomy: the legacy outcome above is untouched, and the class
@@ -398,6 +401,7 @@ const STABILITY_FINDING_CODES:&[(&str,StabilityClass)]=&[
     ("segment-idle-mid",StabilityClass::Inconclusive),
     ("segment-copy-evidence",StabilityClass::Benign),("driver-sampler-errors",StabilityClass::Benign),
     ("sysman-unreadable",StabilityClass::Benign),("segment-idle",StabilityClass::Benign),
+    ("render-fault",StabilityClass::Inconclusive),
 ];
 fn finding_class_for_code(code:&str)->Option<StabilityClass> {
     STABILITY_FINDING_CODES.iter().find(|(known,_)|*known==code).map(|(_,class)|*class)
@@ -430,6 +434,15 @@ fn abort_reason_gate(reason:&str)->Option<&'static str> {
         "workload-error"=>"workload-error","driver-fault"=>"driver-fault",
         _=>return None,
     })
+}
+
+/// WebView2 process faults the host recorded while the run was active. The
+/// runner's acknowledgement suppresses only the forced abort, never the
+/// evidence: any fault is a host measurement gap that can never be a pass.
+fn render_fault_count(input:&Value)->f64 {
+    let count=numeric_or_zero(input.get("renderFaultCount"));
+    if count>0.0 { return count; }
+    input.get("renderFaults").and_then(Value::as_array).map_or(0.0,|rows|rows.len() as f64)
 }
 
 /// Whether the aborted run already carries a counter finding, so a nameless
@@ -507,6 +520,11 @@ pub fn stability_findings(input:&Value)->Vec<StabilityFinding> {
             None if !abort_has_counter(input)=>findings.push(StabilityFinding::new("abort-unattributed",StabilityClass::Inconclusive)),
             None=>{}
         }
+    }
+    // A render fault is host evidence whatever its abortReason says: an
+    // acknowledged fault may let the run continue, but it can never pass.
+    if render_fault_count(input)>0.0 {
+        findings.push(StabilityFinding::new("render-fault",StabilityClass::Inconclusive));
     }
     if input.get("unavailable")==Some(&Value::Bool(true))||hint==Some("unavailable") {
         findings.push(StabilityFinding::new("unavailable",StabilityClass::Inconclusive));
@@ -1133,7 +1151,8 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             .filter(|mode|["exact-alu","not-measured"].contains(mode)) {
             clean.insert("computeOracle".into(),json!(mode));
         }
-        for (key,bound) in [("lagSubmissions",64.0),("bandsPerCheck",16.0),("verificationTargets",8.0),("aluBands",8.0)] {
+        for (key,bound) in [("lagSubmissions",64.0),("bandsPerCheck",16.0),("verificationTargets",8.0),("aluBands",8.0),
+            ("cycleSubmissions",4096.0),("cycleChecks",4096.0)] {
             if let Some(value)=finite(coverage.get(key)).filter(|value|*value>=0.0&&*value<=bound) {
                 clean.insert(key.into(),json!(js_round(value)));
             }
@@ -1150,6 +1169,24 @@ pub fn normalize_stability_report(report:&Value,clock:&impl StabilityClock)->Res
             clean.insert("probeWaitMsMax".into(),json!(js_round(value)));
         }
         if !clean.is_empty() { normalized["probeCoverage"]=Value::Object(clean); }
+    }
+    // First render-integrity failure attribution: which half of the probe
+    // failed and where. Additive - a clean run writes no key, and a report from
+    // before the field keeps its exact shape.
+    if let Some(failure)=report.get("workloadArtifactFailure").filter(|value|value.is_object()) {
+        let mut clean=serde_json::Map::new();
+        for key in ["bandProbeFailed","aluOracleFailed"] {
+            if let Some(value)=failure.get(key).and_then(Value::as_bool) { clean.insert(key.into(),json!(value)); }
+        }
+        for key in ["bandProbeMismatchedBytes","aluOracleMismatchedBytes"] {
+            if let Some(value)=finite(failure.get(key)).filter(|value|*value>=0.0) { clean.insert(key.into(),json!(js_round(value))); }
+        }
+        for (key,bound) in [("target",4096.0),("bandStart",4096.0),("bandTick",1e15),("tick",1e15),("seed",4_294_967_296.0)] {
+            if let Some(value)=finite(failure.get(key)).filter(|value|*value>=0.0&&*value<=bound) {
+                clean.insert(key.into(),json!(js_round(value)));
+            }
+        }
+        if !clean.is_empty() { normalized["workloadArtifactFailure"]=Value::Object(clean); }
     }
     // Sysman health: read-only evidence, bounded to the fields the verdict and
     // the UI use.
@@ -1890,6 +1927,38 @@ mod tests {
         assert!(invalid.get("workloadProbeWaitMs").is_none(),"{invalid}");
     }
 
+    /// The coverage unit and the first-failure attribution are additive report
+    /// fields: a stored run can now say whether the band probe or the exact-ALU
+    /// oracle failed and which target/band/tick it came from. Old reports keep
+    /// their exact shape, and out-of-vocabulary values are dropped, not clamped.
+    #[test]
+    fn the_probe_cycle_and_artifact_failure_attribution_normalize_additively() {
+        let clock=Clock{ms:1000.25,iso:"fixed".into()};
+        let report=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"aborted","abortReason":"artifact-error",
+            "workloadArtifactFailure":{"bandProbeFailed":true,"aluOracleFailed":false,
+                "bandProbeMismatchedBytes":1,"aluOracleMismatchedBytes":0,
+                "target":279,"bandStart":256,"bandTick":4,"tick":7,"seed":42},
+            "probeCoverage":{"checks":47,"cycleSubmissions":188,"cycleChecks":47}}),
+            &clock).unwrap().unwrap();
+        assert_eq!(report["workloadArtifactFailure"],json!({
+            "bandProbeFailed":true,"aluOracleFailed":false,
+            "bandProbeMismatchedBytes":1.0,"aluOracleMismatchedBytes":0.0,
+            "target":279.0,"bandStart":256.0,"bandTick":4.0,"tick":7.0,"seed":42.0}));
+        assert_eq!(report["probeCoverage"],json!({"checks":47.0,"cycleSubmissions":188.0,"cycleChecks":47.0}));
+        // Re-normalising the stored shape is byte-identical.
+        assert_eq!(normalize_stability_report(&report,&clock).unwrap().unwrap(),report);
+
+        // A non-boolean flag and an unbounded cycle are not evidence: dropped.
+        let bad=normalize_stability_report(&json!({"target":{"deviceKey":"gpu-a"},
+            "outcome":"passed",
+            "workloadArtifactFailure":{"bandProbeFailed":"yes","target":-1,"seed":1e30},
+            "probeCoverage":{"checks":1,"cycleSubmissions":99999}}),
+            &clock).unwrap().unwrap();
+        assert!(bad.get("workloadArtifactFailure").is_none(),"{bad}");
+        assert!(bad["probeCoverage"].get("cycleSubmissions").is_none(),"{bad}");
+    }
+
     /// AC-A7: the probe residency contract and the run's VRAM temperature are
     /// additive report fields. The coverage counters keep their meaning; the
     /// mode/lag/bands/targets say *how* the readback reached DRAM.
@@ -2146,6 +2215,11 @@ mod tests {
             (with(json!({"sysmanAvailable":false})),"unavailable","benign",false),
             (with(json!({"cancelled":true})),"cancelled","pass",true),
             (with(json!({"segmentEvidence":[{"mode":"copy-engine","segmentIndex":0,"verdict":"inconclusive","failingGate":"copy-evidence"}]})),"warning","benign",false),
+            // An acknowledged render fault: the run may complete, never pass.
+            (with(json!({"renderFaultCount":1})),"warning","inconclusive",false),
+            // A render-fault abort is a host gap, so it joins the documented
+            // inconclusive-abort exception instead of claiming fatal evidence.
+            (with(json!({"aborted":true,"abortReason":"render-fault","renderFaultCount":1})),"aborted","inconclusive",true),
         ];
         for (input,outcome,class,exception) in rows {
             let verdict=classify_stability_run(&input);
