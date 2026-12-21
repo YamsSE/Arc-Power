@@ -158,6 +158,23 @@ fn dispatch(cmd: &str, args: &Value, store: &NativeStore) -> Option<MockResult> 
                 "levelZeroOk": true,
             })))
         })),
+        // The isolated native mock cannot start a real Arc Sleep policy or
+        // Stability workload. Report that mock-only idle state explicitly;
+        // never infer live-host idleness from a failed read.
+        "arc-sleep-state-get" => Some((|| {
+            no_payload(cmd, args)?;
+            Ok(MockReply::json(json!({
+                "rtssAvailable": false, "baseCapFps": null, "baseFrameLimit": null,
+                "effectiveCapFps": null, "policy": null, "status": "disabled", "message": null
+            })))
+        })()),
+        "stability-run-status" => Some((|| {
+            let items = wire_args(args)?;
+            if items.len() > 1 || items.first().is_some_and(|item| !matches!(item, WireValue::String(_) | WireValue::Undefined | WireValue::Null)) {
+                return Err(format!("{cmd}: invalid run id"));
+            }
+            Ok(MockReply::json(Value::Null))
+        })()),
         "sysinfo:get" => Some((|| {
             no_payload(cmd, args)?;
             Ok(MockReply::json(fixtures::sysinfo().clone()))

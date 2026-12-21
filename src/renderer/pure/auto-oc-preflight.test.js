@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, autoOcPreflight, composeAutoOcAdmissionRefusal, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, } from './auto-oc.ts';
+import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, autoOcPreflight, composeAutoOcAdmissionRefusal, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, readAutoOcFreshInputs, } from './auto-oc.ts';
 import { autoOcLiveRunAllowed } from './auto-oc-gate.ts';
 import { evaluateVfCurveTables, vfCurveRangeValid, vfRestoreMatches, } from './vf-scan.ts';
 import { matchesVfCurveReference } from './vf-curve.ts';
@@ -95,6 +95,61 @@ test('curve reference uses matchesVfCurveReference, not the looser restore match
     assert.equal(evaluateVfCurveTables(RANGE, STOCK, shifted).referenceOk, true);
     const divergent = LIVE.map((point, index) => index === 1 ? { ...point, freqMhz: point.freqMhz + 100 } : { ...point });
     assert.equal(evaluateVfCurveTables(RANGE, STOCK, divergent).referenceOk, false);
+});
+test('VF retest exempts only a valid reference mismatch, never a simultaneous blocker', () => {
+    const divergent = LIVE.map((point, index) => index === 1 ? { ...point, freqMhz: point.freqMhz + 100 } : { ...point });
+    const mismatch = baseInput({ liveCurve: divergent });
+    assert.equal(evaluateAutoOcSharedPreflight(mismatch).refusal?.code, 'reference-mismatch');
+    assert.equal(evaluateAutoOcSharedPreflight(mismatch, true).refusal, null);
+    assert.equal(evaluateAutoOcSharedPreflight({ ...mismatch, voltOffsetV: 0.05 }, true).refusal?.code, 'core-offsets');
+    assert.equal(composeAutoOcAdmissionRefusal(null, evaluateAutoOcSharedPreflight(mismatch, true).refusal, true), null);
+    assert.equal(composeAutoOcAdmissionRefusal({ code: 'vf-curve-custom', message: 'custom' }, evaluateAutoOcSharedPreflight({ ...mismatch, voltOffsetV: 0.05 }, true).refusal, true)?.code, 'core-offsets');
+    assert.equal(evaluateAutoOcSharedPreflight({ ...mismatch, activeProfile: true }, true).refusal?.code, 'manual-profile-active');
+    assert.equal(evaluateAutoOcSharedPreflight({ ...mismatch, liveCurve: null }, true).refusal?.code, 'invalid-live');
+});
+test('fresh admission fails closed on rejected reads and changed voltage or curve', async () => {
+    const makeApi = () => ({
+        getCurrentSettings: async () => ({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, vfCurveDefault: STOCK, vfCurve: LIVE }),
+        getCapabilities: async () => ({ vfCurveRange: RANGE }),
+        autoOcGate: async () => ({ enabled: true, elevated: true }),
+        profilesList: async () => ({ settings: {}, profiles: [] }),
+        arcSleepStateGet: async () => ({ policy: null, status: 'disabled' }),
+        stabilityRunStatus: async () => null,
+        health: async () => ({ backend: 'mock' }),
+        autoOcJournalGet: async () => null,
+    });
+    for (const method of ['getCurrentSettings', 'getCapabilities', 'autoOcGate', 'profilesList', 'arcSleepStateGet', 'stabilityRunStatus', 'health', 'autoOcJournalGet']) {
+        const api = makeApi();
+        api[method] = async () => { throw new Error('unavailable'); };
+        await assert.rejects(() => readAutoOcFreshInputs(api, 0), /unavailable/, method);
+    }
+    for (const method of ['getCurrentSettings', 'getCapabilities', 'autoOcGate', 'profilesList', 'arcSleepStateGet', 'health', 'stabilityRunStatus', 'autoOcJournalGet']) {
+        const api = makeApi();
+        api[method] = async () => undefined;
+        await assert.rejects(() => readAutoOcFreshInputs(api, 0), /unavailable/, method + ' missing payload');
+    }
+    for (const [method, value] of [
+        ['stabilityRunStatus', { state: 'unknown' }],
+        ['arcSleepStateGet', { status: 'error', policy: null }],
+        ['arcSleepStateGet', { policy: null }],
+    ]) {
+        const api = makeApi();
+        api[method] = async () => value;
+        await assert.rejects(() => readAutoOcFreshInputs(api, 0), /unavailable/, method + ' unproven status');
+    }
+    for (const [change, expected] of [
+        [{ gpuVoltOffsetV: 0.05 }, 'core-offsets'],
+        [{ vfCurve: LIVE.map((point, index) => index === 1 ? { ...point, freqMhz: point.freqMhz + 100 } : point) }, 'reference-mismatch'],
+    ]) {
+        const api = makeApi();
+        const state = await api.getCurrentSettings();
+        api.getCurrentSettings = async () => ({ ...state, ...change });
+        const fresh = await readAutoOcFreshInputs(api, 0);
+        const refusal = evaluateAutoOcSharedPreflight(baseInput({ freqOffsetMhz: fresh.state.gpuFreqOffsetMhz, voltOffsetV: fresh.state.gpuVoltOffsetV, stockCurve: fresh.state.vfCurveDefault, liveCurve: fresh.state.vfCurve })).refusal;
+        assert.equal(refusal?.code, expected);
+    }
+    const fresh = await readAutoOcFreshInputs(makeApi(), 0);
+    assert.equal(evaluateAutoOcSharedPreflight(baseInput({ freqOffsetMhz: fresh.state.gpuFreqOffsetMhz, voltOffsetV: fresh.state.gpuVoltOffsetV, stockCurve: fresh.state.vfCurveDefault, liveCurve: fresh.state.vfCurve })).refusal, null);
 });
 test('the shared checklist is exactly the fourteen rows in order and can all pass', () => {
     const result = evaluateAutoOcSharedPreflight(baseInput());

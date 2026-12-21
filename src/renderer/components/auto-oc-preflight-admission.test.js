@@ -23,7 +23,9 @@ test('the core refusal keeps first-refusal priority', () => {
 });
 test('a VF retest is exempt only from the two curve-divergence refusals', () => {
     const retest = { vfCurve: [{ voltageV: 0.8, freqMhz: 1000 }, { voltageV: 0.9, freqMhz: 1800 }] };
-    assert.equal(admissionRefusal(referenceMismatch, customCurve)(retest), null);
+    assert.equal(admissionRefusal(null, customCurve)(retest), null);
+    assert.deepEqual(admissionRefusal(referenceMismatch, customCurve)(retest), referenceMismatch);
+    assert.deepEqual(admissionRefusal(referenceMismatch, null)(retest), referenceMismatch);
     assert.deepEqual(admissionRefusal(invalidLive, customCurve)(retest), invalidLive);
     assert.deepEqual(admissionRefusal(referenceMismatch, notStock)(retest), notStock);
     assert.deepEqual(admissionRefusal(noElevation, customCurve)(retest), noElevation);
@@ -32,9 +34,9 @@ test('a VF retest is exempt only from the two curve-divergence refusals', () => 
     assert.deepEqual(admissionRefusal(referenceMismatch, null)(null), referenceMismatch);
 });
 test('both the pre-consent and the post-consent admission use the composed refusal', () => {
-    assert.equal([...source.matchAll(/admissionRefusal\(retest\)/g)].length, 2, 'pre-consent and post-refresh');
+    assert.equal([...source.matchAll(/admissionRefusal\(retest\)/g)].length, 3, 'pre-consent, post-refresh, and latest state');
     assert.doesNotMatch(source, /refusal\?\.code === 'vf-curve-custom'/);
-    const refreshAt = source.indexOf('await refresh();', source.indexOf('async function run(): Promise<void>'));
+    const refreshAt = source.indexOf('await refresh(true);', source.indexOf('async function run(): Promise<void>'));
     const freshAt = source.indexOf('const freshRefusal = admissionRefusal(retest)');
     const runningAt = source.indexOf('running = true;', source.indexOf('async function run(): Promise<void>'));
     assert.ok(refreshAt > 0 && freshAt > refreshAt && runningAt > freshAt, 'fresh check sits between refresh and writes');

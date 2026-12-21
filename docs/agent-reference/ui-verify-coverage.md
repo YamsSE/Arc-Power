@@ -53,6 +53,12 @@ host rejects. This proves renderer presentation, one-shot click gating and the
 bridge payload shape only - not native admission, hardware safety or the host's
 single-use offer. Production ignores the fixture file.
 
+The opt-in `auto-preflight` suite checks the rendered Undervolt summary and CTA.
+`auto-fresh-admission` instruments the bridge only after verifying the isolated
+host and selected device are mock. It simulates live renderer admission and
+injects read failures and changed settings; writes are replaced with sentinels.
+It does not prove native write gates or live-hardware behavior.
+
 | CDP suite | Steps | Ports from `runUiVerify` | Notes |
 | --- | --- | --- | --- |
 | `dashboard` | 8 | shell chrome, sidebar version line, card-grid order, GPU card title, retired PCI/status chrome, CPU & Memory rows, Performance Pulse, boot theme | `performance-pulse-live` skips when the host delivers no telemetry samples |

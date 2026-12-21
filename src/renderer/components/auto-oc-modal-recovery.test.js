@@ -32,7 +32,7 @@ test('deferred write failure copy is honest and post-write mismatch cannot retry
 });
 
 test('opening with an interrupted notice never starts a runner', () => {
-  const refresh = section(modal, 'async function refresh(): Promise<void> {', 'function applyPatch(');
+  const refresh = section(modal, 'async function refresh(requireFresh = false): Promise<boolean> {', 'function applyPatch(');
   const paint = section(modal, 'function paint(): void {', 'function resultLine(');
   const alert = section(modal, 'function interruptedAlertSection(): HTMLElement | null {', 'function paint(): void {');
   for (const body of [refresh, paint, alert]) {

@@ -129,6 +129,17 @@ Arc Sleep idle; Stability test idle; Elevated host; Live gate.
 The B570/B580 model restriction stays an additional blocker: B-series alone is
 not enough.
 
+After consent, both modes require fresh successful state, capabilities, gate,
+profile, Arc Sleep, Stability, health and journal reads before proceeding.
+A rejected required read never falls back to cached state. A null Stability
+status or journal denotes no active run or pending journal, respectively.
+Overclock also rechecks the later settings read before mode promotion. A VF
+retest may exempt only a valid reference mismatch; all other shared predicates
+are still evaluated and enforced.
+
+The isolated native mock explicitly reports Arc Sleep disabled and no active
+Stability run; those mock-only fixtures are not live-host safety evidence.
+
 State semantics: Ready means the predicate is known to pass. Not ready is a
 known failure. Unknown means a required read or gate was unavailable - it blocks
 and is never green. Skipped is only for a genuinely inapplicable optional Power

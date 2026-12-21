@@ -11462,16 +11462,19 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
-    fn arc_sleep_state_get_is_absent_without_a_native_controller() {
+    fn arc_sleep_mock_idle_and_nonmock_without_controller() {
         let (root, store) = fixture();
         let empty = encode_json(&json!([])).unwrap();
-        // Mock runs keep Electron ownership.
+        // The isolated native mock explicitly reports a disabled policy.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").is_err());
-        // Lib tests never install the process-wide controller, so the native arm
-        // must stay absent rather than answering a fabricated snapshot: Electron
-        // starts its controller in exactly this situation (mock, unelevated, or a
-        // failed install) and owns the channel.
+        let reply = invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&reply).unwrap().into_json().unwrap()["status"], "disabled");
+        let status = invoke("stability-run-status", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&status).unwrap().into_json().unwrap(), Value::Null);
+        let invalid = encode_json(&json!([42])).unwrap();
+        assert!(invoke("stability-run-status", &invalid, mock).expect("mock mode claims the channel").is_err());
+        // Lib tests never install the process-wide controller, so the non-mock
+        // native arm must stay absent rather than fabricating a live snapshot.
         assert!(invoke("arc-sleep-state-get", &empty, context(&store)).is_none());
         // The documented fallback shape still exists for the defensive path.
         assert_eq!(

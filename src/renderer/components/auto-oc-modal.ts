@@ -25,7 +25,7 @@ import {
   autoOcRowBlocks, autoOcStageUnits, buildAutoOcStagedPlan, composeAutoOcAdmissionRefusal, coreRunStart,
   evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows,
   formatStageValue, hostClassOf,
-  preferSettledSoak, normalizeWheaRecords, readAutoOcCapsWithRetry,
+  preferSettledSoak, normalizeWheaRecords, readAutoOcCapsWithRetry, readAutoOcFreshInputs,
   type AutoOcFacts, type AutoOcOffsetStatus, type AutoOcPreflightRow, type AutoOcPreflightState,
   type AutoOcRefusal, type AutoOcSharedPreflight, type AutoOcSoakStatus,
   type AutoOcStageName, type AutoOcStagePlan, type AutoOcStagedPlan, type AutoOcUnitConversion,
@@ -1198,7 +1198,7 @@ export function showAutoOcModal(
    * the Overclock checklist, the summary and both admission decisions all read
    * this result, so they can never disagree.
    */
-  function sharedPreflightNow(): AutoOcSharedPreflight | null {
+  function sharedPreflightNow(allowRetestReferenceMismatch = false): AutoOcSharedPreflight | null {
     if (!facts) return null;
     return evaluateAutoOcSharedPreflight({
       battlemage: facts.battlemage,
@@ -1220,7 +1220,7 @@ export function showAutoOcModal(
       gate: gate ? { enabled: gate.enabled === true, elevated: gate.elevated === true, reason: gate.reason ?? null } : null,
       preview,
       cleanupPending: vfCleanupPendingNow(),
-    });
+    }, allowRetestReferenceMismatch);
   }
 
   /** The STOCK/LIVE/range table predicates (also used by result recovery). */
@@ -1241,7 +1241,8 @@ export function showAutoOcModal(
    * block, and a fresh (non-retest) divergent curve blocks.
    */
   function admissionRefusal(retest: RetestCandidate | null = null): AutoOcRefusal | null {
-    return composeAutoOcAdmissionRefusal(refusal, sharedPreflight?.refusal ?? null, !!retest?.vfCurve);
+    const shared = retest?.vfCurve ? sharedPreflightNow(true) : sharedPreflight;
+    return composeAutoOcAdmissionRefusal(refusal, shared?.refusal ?? null, !!retest?.vfCurve);
   }
 
   // ---- Crash-recovery capability state --------------------------------
@@ -1308,7 +1309,7 @@ export function showAutoOcModal(
     // ONE shared evaluation feeds both checklists, both summaries and both
     // admission decisions (the Overclock run and the Undervolt run).
     sharedPreflight = sharedPreflightNow();
-    vfRefusal = sharedPreflight?.refusal ?? { code: 'no-gpu', message: 'No GPU is selected.' };
+    vfRefusal = sharedPreflight ? sharedPreflight.refusal : { code: 'no-gpu', message: 'No GPU is selected.' };
   }
 
   /**
@@ -1448,10 +1449,10 @@ export function showAutoOcModal(
     return buildAutoOcStagedPlan(capabilities, state, name, { includeVram });
   }
 
-  async function refresh(): Promise<void> {
+  async function refresh(requireFresh = false): Promise<boolean> {
     // A recovery write owns the modal's state until it settles; a concurrent
     // refresh would read a half-applied tuple and paint it as current.
-    if (recoveryBusy) return;
+    if (recoveryBusy) return false;
     loading = true;
     error = null;
     const stored = ctx.store.get();
@@ -1462,16 +1463,33 @@ export function showAutoOcModal(
     expectedTarget = gpuApplyTargetOptions(device).expectedTarget ?? null;
     previousMode ??= stored.ocMode ?? 'stock';
     let state: DeviceState | null = stored.state ?? null;
+    let succeeded = false;
     try {
-      if (device) state = await api.getCurrentSettings(device.id).catch(() => state);
+      if (requireFresh && !device) throw new Error('No GPU is selected.');
+      const requestedDevice = device;
+      const requestedKey = deviceKey;
+      const fresh = requireFresh && requestedDevice ? await readAutoOcFreshInputs(api, requestedDevice.id) : null;
+      if (fresh) {
+        const selected = ctx.store.get();
+        const currentDevice = selected.devices?.find((row) => row.id === selected.deviceId) ?? null;
+        if (selected.deviceId !== requestedDevice?.id || currentDevice?.deviceKey !== requestedKey) {
+          throw new Error('GPU changed during the preflight refresh.');
+        }
+        caps = fresh.caps;
+        deviceName = fresh.caps.deviceName ?? requestedDevice?.name ?? '';
+        capsUnverified = false;
+        state = fresh.state;
+      } else if (device) state = await api.getCurrentSettings(device.id).catch(() => state);
       currentState = state;
-      const [gateResult, profiles, arcSleep, stability, health] = await Promise.all([
+      const [gateResult, profiles, arcSleep, stability, health] = fresh
+        ? [fresh.gate, fresh.profiles, fresh.arcSleep, fresh.stability, fresh.health] as const
+        : await Promise.all([
         api.autoOcGate(),
         api.profilesList(),
         api.arcSleepStateGet().catch(() => null),
         api.stabilityRunStatus().catch(() => null),
         api.health().catch(() => null),
-      ]);
+        ]);
       gate = gateResult;
       preview = health?.backend === 'mock' || gateResult.preview === true;
       arcSleepActive = arcSleep?.policy === 'adaptive' || arcSleep?.status === 'recovery-pending';
@@ -1485,7 +1503,7 @@ export function showAutoOcModal(
       // A pending result's journal is NOT an interrupted run: it is the
       // deferred tuple awaiting the fly-in's decision.
       if (!running && !undervoltRun && pendingResult === null) {
-        const pendingJournal = await api.autoOcJournalGet()
+        const pendingJournal = fresh ? fresh.journal : await api.autoOcJournalGet()
           .then((journal) => journal)
           .catch(() => undefined);
         if (pendingJournal !== undefined) {
@@ -1533,11 +1551,13 @@ export function showAutoOcModal(
       updateOffsetStatus();
       applyCapabilities(caps, state);
       startTelemetry();
+      succeeded = true;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
     }
     loading = false;
     paint();
+    return succeeded;
   }
 
   type RunnerLease = { runId: string; generation: number };
@@ -2186,6 +2206,7 @@ export function showAutoOcModal(
     if (!autoOcLiveRunAllowed({
       preview, refusal: runRefusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) return;
+    const admittedTarget = expectedTarget;
     tdrOverride = null;
     // The guard is held from the preflight through the TDR consent AND the
     // final refresh: a second CTA (or a dismissal) cannot race the sweep.
@@ -2196,11 +2217,12 @@ export function showAutoOcModal(
     if (!(await requireSafeTdrPolicy())) { releaseOperation(runToken); return; }
     // The consent can wait on the user: RE-RESOLVE the live row and re-run the
     // preflight - a cached refusal/expectedTarget is not evidence.
-    await refresh();
+    const refreshed = await refresh(true);
     // refresh() re-reads the preflight: the same retest exception applies,
     // and a fresh divergent curve (reference-mismatch) now blocks.
     const freshRefusal = admissionRefusal(retest);
-    if (!plan || !facts || !device || !autoOcLiveRunAllowed({
+    if (!refreshed || interruptedBlocked() || recoveryOwnsModal() || !sameApplyTarget(expectedTarget, admittedTarget)
+      || !plan || !facts || !device || !autoOcLiveRunAllowed({
       preview, refusal: freshRefusal, gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
     })) {
       lastMessage = freshRefusal?.message
@@ -2244,9 +2266,22 @@ export function showAutoOcModal(
           api.ocModeGet(device.id).catch(() => null),
           api.getCurrentSettings(device.id).catch(() => null),
         ]);
+        // The extra state read is later than the consent refresh. Reevaluate
+        // every shared predicate against it before mode promotion or setters;
+        // unreadable data must not reuse the previous successful snapshot.
+        if (!freshState) throw new Error('Current GPU settings could not be read before the run.');
+        const selectedNow = ctx.store.get();
+        const selectedRow = selectedNow.devices?.find((row) => row.id === selectedNow.deviceId) ?? null;
+        if (selectedNow.deviceId !== device.id || selectedRow?.deviceKey !== deviceKey
+          || interruptedBlocked() || recoveryOwnsModal()) {
+          throw new Error('GPU or recovery state changed before the run.');
+        }
+        currentState = freshState;
+        applyCapabilities(caps, freshState);
+        const latestRefusal = admissionRefusal(retest);
         const start = coreRunStart({
           preview,
-          preflight: freshRefusal,
+          preflight: latestRefusal,
           stockCurve: freshState?.vfCurveDefault,
           // A VF retest validates the curve that is live by design; feeding the
           // stock reference as "live" skips the stock-curve start block without
@@ -2829,9 +2864,9 @@ export function showAutoOcModal(
     if (!(await requireSafeTdrPolicy())) { releaseOperation(uvToken); return; }
     // RE-RESOLVE the live selected row and RE-RUN the preflight: the cached
     // expectedTarget/refusal captured before the consent is not evidence.
-    await refresh();
+    const refreshed = await refresh(true);
     const rechecked = undervoltAdmission();
-    if (!rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
+    if (!refreshed || !rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
       lastMessage = rechecked.reason
         ?? 'GPU changed during TDR confirmation; nothing written.';
       toast('error', 'VF Auto Tuning blocked', lastMessage);

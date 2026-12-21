@@ -2,6 +2,7 @@ import { controlDisplay } from './slider.ts';
 import type { RangeInfo, VfCurveRange } from '../types.ts';
 import { coreOffsetCurveRefusal, evaluateVfCurveTables, vfCurveRangeValid } from './vf-scan.ts';
 import type { VfCurvePoint } from './vf-curve.ts';
+import type { ArcPowerApi } from '../arcpower.d.ts';
 
 // Auto Tuning staged planning and soak classification (pure, DOM-free).
 //
@@ -679,6 +680,29 @@ export interface AutoOcFacts {
 
 export interface AutoOcRefusal { code: string; message: string }
 
+/** Read the complete post-consent inputs without using cached fallbacks. */
+export async function readAutoOcFreshInputs(api: Pick<ArcPowerApi,
+  'getCurrentSettings' | 'getCapabilities' | 'autoOcGate' | 'profilesList'
+  | 'arcSleepStateGet' | 'stabilityRunStatus' | 'health' | 'autoOcJournalGet'>, deviceId: number) {
+  const [state, caps, gate, profiles, arcSleep, stability, health, journal] = await Promise.all([
+    api.getCurrentSettings(deviceId), api.getCapabilities(deviceId), api.autoOcGate(), api.profilesList(),
+    api.arcSleepStateGet(), api.stabilityRunStatus(), api.health(), api.autoOcJournalGet(),
+  ]);
+  // A null Stability status means no active run, and a null journal means no
+  // pending record. Other missing payloads are not evidence of a safe state.
+  if (!state || !caps || !gate || !profiles || !arcSleep || !health
+    || stability === undefined || journal === undefined) {
+    throw new Error('Required Auto Tuning preflight data is unavailable.');
+  }
+  if (!['disabled', 'ready', 'idle', 'adaptive', 'rtss-unavailable', 'limiter-unavailable',
+    'igcl-static-only', 'elevation-required', 'external-change', 'recovery-pending'].includes(arcSleep.status)
+    || ![null, 'idle', 'adaptive'].includes(arcSleep.policy)
+    || (stability !== null && !['running', 'completed', 'aborted'].includes(stability.state))) {
+    throw new Error('Required Auto Tuning preflight status is unavailable.');
+  }
+  return { state, caps, gate, profiles, arcSleep, stability, health, journal };
+}
+
 /** Mirrors the native preflight; preview exempts the fan check only. */
 export function autoOcPreflight(facts: AutoOcFacts, preview = false): AutoOcRefusal | null {
   if (!facts.battlemage) return { code: 'not-b-series', message: 'Auto Tuning needs an Intel Arc B-series GPU.' };
@@ -766,7 +790,7 @@ export interface AutoOcSharedPreflight {
  * green; skipped is reserved for an unsupported optional stage and the
  * documented preview-only exemptions.
  */
-export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput): AutoOcSharedPreflight {
+export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput, allowRetestReferenceMismatch = false): AutoOcSharedPreflight {
   const tables = evaluateVfCurveTables(input.vfRange, input.stockCurve, input.liveCurve);
   const rangePresent = input.vfRange !== null && input.vfRange !== undefined;
   const coreZero = coreOffsetsZero(input.freqOffsetMhz, input.voltOffsetV);
@@ -822,7 +846,7 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput)
   else if (input.cleanupPending === true) refusal = { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
   else if (!tables.stockOk) refusal = { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
   else if (!tables.liveOk) refusal = { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
-  else if (!tables.referenceOk) refusal = { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
+  else if (!tables.referenceOk && !allowRetestReferenceMismatch) refusal = { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
   else if (coreZero === null) refusal = { code: 'core-offsets-unknown', message: 'The core offsets could not be read. Refresh the GPU and try again.' };
   else if (coreZero !== true) refusal = { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
   else if (input.fanControl && input.fanMode !== 'auto' && !input.preview) refusal = { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
@@ -888,9 +912,10 @@ export function composeAutoOcAdmissionRefusal(
   shared: AutoOcRefusal | null,
   retestVfCurve: boolean,
 ): AutoOcRefusal | null {
-  const exempt = (entry: AutoOcRefusal | null): boolean => retestVfCurve
-    && (entry?.code === 'vf-curve-custom' || entry?.code === 'reference-mismatch');
-  if (exempt(core)) return exempt(shared) ? null : shared;
+  // The caller must reevaluate all shared predicates with the reference-only
+  // exception before composing. Never discard a first shared refusal here:
+  // another failing predicate may follow a reference mismatch.
+  if (retestVfCurve && core?.code === 'vf-curve-custom') return shared;
   return core ?? shared;
 }
 
