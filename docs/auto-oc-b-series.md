@@ -137,6 +137,13 @@ Overclock also rechecks the later settings read before mode promotion. A VF
 retest may exempt only a valid reference mismatch; all other shared predicates
 are still evaluated and enforced.
 
+After the waiver and any mode promotion, Overclock reads the complete required
+input set again and rechecks identity, recovery and admission using the exact
+state and capabilities that become the plan and baseline. A failed read or
+refusal stops before the sweep journal or controls. If this attempt promoted
+the mode, its existing pre-run cleanup attempts to restore the captured mode;
+a failed restore is not a verified restoration.
+
 The isolated native mock explicitly reports Arc Sleep disabled and no active
 Stability run; those mock-only fixtures are not live-host safety evidence.
 

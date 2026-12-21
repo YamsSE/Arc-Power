@@ -58,6 +58,12 @@ The opt-in `auto-preflight` suite checks the rendered Undervolt summary and CTA.
 host and selected device are mock. It simulates live renderer admission and
 injects read failures and changed settings; writes are replaced with sentinels.
 It does not prove native write gates or live-hardware behavior.
+It also tests the final post-promotion snapshot and the attempted promotion
+restore on refusal. Instrumentation is removed from the current document and
+the page reloaded; `auto-fresh-cleanup-failure` checks the same cleanup after
+an intentionally failed scenario. The isolation check runs the order
+`auto-preflight,auto-fresh-admission,auto-preflight`, so the preflight is
+proven again on the reloaded, uninstrumented document.
 
 | CDP suite | Steps | Ports from `runUiVerify` | Notes |
 | --- | --- | --- | --- |

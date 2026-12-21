@@ -34,12 +34,15 @@ test('a VF retest is exempt only from the two curve-divergence refusals', () => 
     assert.deepEqual(admissionRefusal(referenceMismatch, null)(null), referenceMismatch);
 });
 test('both the pre-consent and the post-consent admission use the composed refusal', () => {
-    assert.equal([...source.matchAll(/admissionRefusal\(retest\)/g)].length, 3, 'pre-consent, post-refresh, and latest state');
+    assert.equal([...source.matchAll(/admissionRefusal\(retest\)/g)].length, 4, 'pre-consent, post-refresh, latest state, and final snapshot');
     assert.doesNotMatch(source, /refusal\?\.code === 'vf-curve-custom'/);
     const refreshAt = source.indexOf('await refresh(true);', source.indexOf('async function run(): Promise<void>'));
     const freshAt = source.indexOf('const freshRefusal = admissionRefusal(retest)');
     const runningAt = source.indexOf('running = true;', source.indexOf('async function run(): Promise<void>'));
     assert.ok(refreshAt > 0 && freshAt > refreshAt && runningAt > freshAt, 'fresh check sits between refresh and writes');
+    const finalAt = source.indexOf('const finalRefusal = admissionRefusal(retest)');
+    const runnerAt = source.indexOf('const final = await runAutoOc(', runningAt);
+    assert.ok(finalAt > runningAt && runnerAt > finalAt, 'final snapshot check precedes the sweep runner');
 });
 test('the Overclock checklist composes the shared rows and the OC-only rows', () => {
     assert.match(source, /\.\.\.\(sharedPreflight\?\.rows \?\? \[\]\)/);

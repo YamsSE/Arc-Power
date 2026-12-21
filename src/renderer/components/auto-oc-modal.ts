@@ -2255,6 +2255,10 @@ export function showAutoOcModal(
     );
     try {
       if (!preview) {
+        // Keep the promotion and its cleanup bound to the same adapter even
+        // if the selected row changes while a read is in flight.
+        const runDeviceId = device.id;
+        const runDeviceKey = deviceKey;
         // Everything before the runner starts is a "pre-run" step: the journal
         // does not exist yet, so a failure here must undo the OC-mode promotion
         // instead of leaving the GPU in advanced mode.
@@ -2263,8 +2267,8 @@ export function showAutoOcModal(
         // decision owns the promotion so a refusal cannot leave advanced mode
         // behind or reach the runner's restore path.
         const [liveModeResult, freshState] = await Promise.all([
-          api.ocModeGet(device.id).catch(() => null),
-          api.getCurrentSettings(device.id).catch(() => null),
+          api.ocModeGet(runDeviceId).catch(() => null),
+          api.getCurrentSettings(runDeviceId).catch(() => null),
         ]);
         // The extra state read is later than the consent refresh. Reevaluate
         // every shared predicate against it before mode promotion or setters;
@@ -2272,10 +2276,15 @@ export function showAutoOcModal(
         if (!freshState) throw new Error('Current GPU settings could not be read before the run.');
         const selectedNow = ctx.store.get();
         const selectedRow = selectedNow.devices?.find((row) => row.id === selectedNow.deviceId) ?? null;
-        if (selectedNow.deviceId !== device.id || selectedRow?.deviceKey !== deviceKey
+        const selectedTarget = gpuApplyTargetOptions(selectedRow).expectedTarget ?? null;
+        if (!selectedRow || selectedNow.deviceId !== runDeviceId || selectedRow.deviceKey !== runDeviceKey
+          || !sameApplyTarget(selectedTarget, admittedTarget)
           || interruptedBlocked() || recoveryOwnsModal()) {
           throw new Error('GPU or recovery state changed before the run.');
         }
+        device = selectedRow;
+        deviceKey = runDeviceKey;
+        expectedTarget = selectedTarget;
         currentState = freshState;
         applyCapabilities(caps, freshState);
         const latestRefusal = admissionRefusal(retest);
@@ -2302,19 +2311,46 @@ export function showAutoOcModal(
         }
         const promotes = start.promoteTo !== null;
         try {
-          const waiver = await api.waiverAccept(device.id, expectedTarget ?? undefined);
+          const waiver = await api.waiverAccept(runDeviceId, admittedTarget ?? undefined);
           if (waiver?.accepted !== true) throw new Error('The OC waiver was not accepted.');
-          if (start.promoteTo) await api.ocModeSet(start.promoteTo, device.id, deviceKey);
-          const freshCaps = await api.getCapabilities(device.id);
-          const freshState = await api.getCurrentSettings(device.id);
-          runFreshState = freshState;
+          if (start.promoteTo) await api.ocModeSet(start.promoteTo, runDeviceId, runDeviceKey);
+          // Promotion and waiver can take time. The exact snapshot used for
+          // the plan and baseline must pass the complete admission again,
+          // before the runner can journal or write a sweep control.
+          const finalInputs = await readAutoOcFreshInputs(api, runDeviceId);
+          const finalSelection = ctx.store.get();
+          const finalDevice = finalSelection.devices?.find((row) => row.id === finalSelection.deviceId) ?? null;
+          const finalTarget = gpuApplyTargetOptions(finalDevice).expectedTarget ?? null;
+          if (!finalDevice || finalDevice.id !== runDeviceId || finalDevice.deviceKey !== runDeviceKey
+            || !sameApplyTarget(finalTarget, admittedTarget) || interruptedBlocked() || recoveryOwnsModal()
+            || sweepJournalInterruptedNotice(finalInputs.journal)) {
+            throw new Error('GPU or recovery state changed before the sweep.');
+          }
+          if (finalInputs.health.backend === 'mock' || finalInputs.gate.preview === true) {
+            throw new Error('The live host changed before the sweep.');
+          }
+          const freshCaps = finalInputs.caps;
+          const freshState = finalInputs.state;
+          device = finalDevice;
+          deviceKey = runDeviceKey;
+          expectedTarget = finalTarget;
+          deviceName = freshCaps.deviceName ?? finalDevice.name ?? '';
+          gate = finalInputs.gate;
+          arcSleepActive = finalInputs.arcSleep.policy === 'adaptive' || finalInputs.arcSleep.status === 'recovery-pending';
+          stabilityRunning = finalInputs.stability?.state === 'running';
+          activeProfileId = resolveActiveProfile(finalInputs.profiles.settings, finalInputs.profiles.profiles, deviceKey || null)?.id ?? null;
+          pendingJournalForGpu = finalInputs.journal !== null;
           caps = freshCaps;
-          units = {
-            pl: autoOcStageUnits('pl', freshCaps, deviceName),
-            voltage: autoOcStageUnits('voltage', freshCaps, deviceName),
-            core: IDENTITY_UNITS,
-            vram: autoOcStageUnits('vram', freshCaps, deviceName),
-          };
+          capsUnverified = false;
+          currentState = freshState;
+          updateOffsetStatus();
+          applyCapabilities(freshCaps, freshState);
+          const finalRefusal = admissionRefusal(retest);
+          if (!autoOcLiveRunAllowed({ preview: false, refusal: finalRefusal,
+            gateEnabled: gate.enabled === true, hasTarget: finalTarget !== null })) {
+            throw new Error(finalRefusal?.message ?? 'Auto Tuning is no longer admitted on this GPU.');
+          }
+          runFreshState = freshState;
           // A retest never plans a sweep: one core row plus the existing 60 s
           // validation, with every other stage explicitly out of the run.
           runPlan = retest ? autoOcRetestPlan(plan, retest.coreMhz) : buildPlanFrom(freshCaps, freshState, deviceName);
@@ -2344,7 +2380,7 @@ export function showAutoOcModal(
           unsubscribe?.();
           unsubscribe = null;
           if (promotes) {
-            try { await api.ocModeSet(runStartMode ?? 'stock', device.id, deviceKey); } catch { /* best effort */ }
+            try { await api.ocModeSet(runStartMode ?? 'stock', runDeviceId, runDeviceKey); } catch { /* best effort */ }
           }
           throw caught;
         }

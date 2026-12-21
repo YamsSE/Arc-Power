@@ -10,6 +10,35 @@ function q(value) {
   return JSON.stringify(value);
 }
 
+async function installFreshInstrumentation(cdp) {
+  return cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    window.__freshReload = crypto.randomUUID();
+    const freeze = Object.freeze;
+    window.__restoreFreshFreeze = () => { Object.freeze = freeze; };
+    Object.freeze = function(value) {
+      if (value && typeof value === 'object' && typeof value.getCurrentSettings === 'function'
+          && typeof value.autoOcGate === 'function') return value;
+      return freeze(value);
+    };
+  })()` });
+}
+
+/** Restore the current mock document as well as future documents, even when
+ * a fault-injection scenario throws. A failed cleanup is always reported. */
+async function cleanupFreshInstrumentation(cdp, identifier) {
+  const errors = [];
+  try { await cdp.evaluate(`(() => { window.__restoreFreshBridge?.(); window.__restoreFreshFreeze?.(); })()`); }
+  catch (error) { errors.push(`restore: ${error.message}`); }
+  try { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }); }
+  catch (error) { errors.push(`remove: ${error.message}`); }
+  try {
+    await cdp.reload();
+    await cdp.waitFor(`window.arcPower && Object.isFrozen(window.arcPower) && !window.__freshReload`,
+      { timeoutMs: 20000, description: 'uninstrumented bridge after reload' });
+  } catch (error) { errors.push(`reload: ${error.message}`); }
+  if (errors.length) throw new Error('Fresh-admission instrumentation cleanup failed: ' + errors.join('; '));
+}
+
 async function goto(ctx, page) {
   await ctx.cdp.evaluate(`location.hash = '#/${page}'`);
   await ctx.cdp.waitFor(`location.hash === '#/${page}'`, { timeoutMs: 5000, description: `#/${page}` });
@@ -313,17 +342,10 @@ export const SUITES = {
       async run(ctx) {
         // The production bridge is frozen. Only in this isolated mock test,
         // leave that one object mutable so its reads/writes can be instrumented.
-        const installed = await ctx.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
-          window.__freshReload = crypto.randomUUID();
-          const freeze = Object.freeze;
-          Object.freeze = function(value) {
-            if (value && typeof value === 'object' && typeof value.getCurrentSettings === 'function'
-                && typeof value.autoOcGate === 'function') return value;
-            return freeze(value);
-          };
-        })()` });
+        const installed = await installFreshInstrumentation(ctx.cdp);
         try {
-          for (const scenario of ['state-error', 'caps-error', 'voltage', 'curve', 'late-voltage', 'late-curve', 'uv-state-error', 'uv-voltage', 'valid']) {
+          const records = [];
+          for (const scenario of ['state-error', 'caps-error', 'voltage', 'curve', 'late-voltage', 'late-curve', 'uv-state-error', 'uv-voltage', 'valid', 'final-voltage', 'final-curve-missing', 'final-curve-invalid', 'final-vf-unsupported', 'final-range-missing', 'final-range-invalid', 'final-state-error', 'final-caps-error', 'final-state-null', 'final-caps-null', 'final-gate', 'final-not-elevated', 'final-profile', 'final-sleep', 'final-stability', 'final-journal', 'final-valid']) {
             const previous = await ctx.cdp.evaluate(`window.__freshReload ?? null`);
             await ctx.cdp.reload();
             await ctx.cdp.waitFor(`window.__freshReload && window.__freshReload !== ${q(previous)}`, { timeoutMs: 20000 });
@@ -332,27 +354,58 @@ export const SUITES = {
               const api = window.arcPower;
               const [health, devices] = await Promise.all([api.health(), api.listDevices()]);
               if (health.backend !== 'mock' || devices[0]?.backendKind !== 'mock' || Object.isFrozen(api)) return false;
-              const original = Object.fromEntries(['getCurrentSettings','getCapabilities','autoOcGate','health','registryCatalog'].map(k => [k,api[k]]));
-              const test = window.__freshAdmissionTest = { armed: false, stateReads: 0, writes: [], scenario: ${q(scenario)} };
+              const original = Object.fromEntries(['getCurrentSettings','getCapabilities','autoOcGate','health','registryCatalog','waiverAccept','ocModeSet','autoOcJournalWrite','applySettings','ocModeGet','profilesList','arcSleepStateGet','stabilityRunStatus','autoOcJournalGet'].map(k => [k,api[k]]));
+              window.__restoreFreshBridge = () => { for (const [name, method] of Object.entries(original)) api[name] = method; };
+              const test = window.__freshAdmissionTest = { armed: false, promoted: false, finalReads: 0, stateReads: 0, writes: [], modeTargets: [], deviceKey: devices[0].deviceKey, scenario: ${q(scenario)} };
               api.getCurrentSettings = async id => {
                 if (test.armed) test.stateReads++;
-                if (test.armed && test.scenario.endsWith('state-error')) throw Error('injected state read failure');
+                if (test.armed && (test.scenario === 'state-error' || test.scenario === 'uv-state-error')) throw Error('injected state read failure');
+                if (test.promoted) {
+                  test.finalReads++;
+                  if (test.scenario === 'final-state-error') throw Error('injected final state failure');
+                  if (test.scenario === 'final-state-null') return null;
+                }
                 const state = await original.getCurrentSettings(id);
                 const result = { ...state, fanMode: 'auto' };
                 if (test.armed && (test.scenario === 'voltage' || test.scenario === 'uv-voltage' || (test.scenario === 'late-voltage' && test.stateReads >= 2))) result.gpuVoltOffsetV = 0.05;
                 if (test.armed && (test.scenario === 'curve' || (test.scenario === 'late-curve' && test.stateReads >= 2))) result.vfCurve = state.vfCurve.map((p,i) => i === 1 ? {...p, freqMhz: p.freqMhz + 10} : p);
+                if (test.promoted && test.scenario === 'final-voltage') result.gpuVoltOffsetV = 0.05;
+                if (test.promoted && test.scenario === 'final-curve-missing') result.vfCurve = null;
+                if (test.promoted && test.scenario === 'final-curve-invalid') result.vfCurve = [{voltageV: 0.8, freqMhz: 1000}];
                 return result;
               };
               api.getCapabilities = async id => {
                 if (test.armed && test.scenario === 'caps-error') throw Error('injected caps read failure');
-                return original.getCapabilities(id);
+                if (test.promoted && test.scenario === 'final-caps-error') throw Error('injected final caps failure');
+                if (test.promoted && test.scenario === 'final-caps-null') return null;
+                const caps = await original.getCapabilities(id);
+                if (test.promoted && test.scenario === 'final-vf-unsupported') return { ...caps, controls: { ...caps.controls, vfCurve: false } };
+                if (test.promoted && test.scenario === 'final-range-missing') return { ...caps, vfCurveRange: null };
+                if (test.promoted && test.scenario === 'final-range-invalid') return { ...caps, vfCurveRange: { ...caps.vfCurveRange, maxPoints: 1 } };
+                return caps;
               };
               // Simulate renderer live admission while the verified host remains mock-only.
               api.health = async () => ({ ...(await original.health()), backend: 'test-live' });
-              api.autoOcGate = async () => ({ ...(await original.autoOcGate()), enabled: true, elevated: true, preview: false, build: 'dev' });
+              api.autoOcGate = async () => ({ ...(await original.autoOcGate()), enabled: !(test.promoted && test.scenario === 'final-gate'), elevated: !(test.promoted && test.scenario === 'final-not-elevated'), preview: false, build: 'dev' });
+              api.profilesList = async () => {
+                const profiles = await original.profilesList();
+                return test.promoted && test.scenario === 'final-profile'
+                  ? { ...profiles, settings: { ...profiles.settings, activeProfileId: 'test-active' }, profiles: [{ id: 'test-active', deviceKey: devices[0].deviceKey }] }
+                  : profiles;
+              };
+              api.arcSleepStateGet = async () => test.promoted && test.scenario === 'final-sleep'
+                ? { ...(await original.arcSleepStateGet()), policy: 'adaptive', status: 'adaptive' } : original.arcSleepStateGet();
+              api.stabilityRunStatus = async () => test.promoted && test.scenario === 'final-stability' ? { state: 'running' } : original.stabilityRunStatus();
+              api.autoOcJournalGet = async () => test.promoted && test.scenario === 'final-journal'
+                ? { runId: 'other-sweep', phase: 'soaking', stage: 'core' } : original.autoOcJournalGet();
               api.registryCatalog = async () => { const result = await original.registryCatalog(); test.armed = true; return { ...result, tdrPolicy: null }; };
               for (const name of ['waiverAccept','ocModeSet','autoOcJournalWrite','applySettings']) {
                 api[name] = async () => { test.writes.push(name); throw Error('mock write sentinel'); };
+              }
+              if (test.scenario.startsWith('final-')) {
+                api.ocModeGet = async () => ({ ocMode: 'stock' });
+                api.waiverAccept = async () => { test.writes.push('waiverAccept'); return { accepted: true }; };
+                api.ocModeSet = async (mode, id, key) => { test.writes.push('ocModeSet:' + mode); test.modeTargets.push({ mode, id, key }); test.promoted = mode === 'advanced'; return { ocMode: mode }; };
               }
               return true;
             })()`);
@@ -366,24 +419,69 @@ export const SUITES = {
             }
             await ctx.cdp.waitFor(`document.querySelector('.auto-oc-run') && !document.querySelector('.auto-oc-run').disabled`, { timeoutMs: 15000 });
             await ctx.cdp.evaluate(`document.querySelector('.auto-oc-run').click()`);
-            if (scenario === 'valid') {
+            if (scenario === 'final-valid') {
+              await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.includes('autoOcJournalWrite')`, { timeoutMs: 15000, description: 'valid final snapshot reaches journal sentinel' });
+            } else if (scenario.startsWith('final-')) {
+              await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.includes('ocModeSet:stock')`, { timeoutMs: 15000, description: scenario + ' restores promotion' });
+            } else if (scenario === 'valid') {
               await ctx.cdp.waitFor(`window.__freshAdmissionTest.writes.length > 0`, { timeoutMs: 15000, description: 'valid snapshot reaching waiver sentinel' });
             } else if (scenario.endsWith('-error')) {
               await ctx.cdp.waitFor(`document.body.innerText.includes('Could not read Auto Tuning preflight')`, { timeoutMs: 15000, description: scenario });
             } else {
               await ctx.cdp.waitFor(`document.querySelector('.auto-oc-run')?.disabled === true`, { timeoutMs: 15000, description: scenario });
             }
-            const result = await ctx.cdp.evaluate(`({writes: window.__freshAdmissionTest.writes, stateReads: window.__freshAdmissionTest.stateReads})`);
+            const result = await ctx.cdp.evaluate(`({writes: window.__freshAdmissionTest.writes, stateReads: window.__freshAdmissionTest.stateReads, finalReads: window.__freshAdmissionTest.finalReads, modeTargets: window.__freshAdmissionTest.modeTargets, deviceKey: window.__freshAdmissionTest.deviceKey})`);
             const { writes } = result;
             if (scenario.startsWith('late-') && result.stateReads < 2) throw new Error(`${scenario}: second state read was not reached`);
-            if (scenario === 'valid' ? writes.join(',') !== 'waiverAccept' : writes.length !== 0) {
+            if (scenario.startsWith('final-') && !writes.includes('ocModeSet:advanced')) throw new Error(`${scenario}: promotion was not reached`);
+            if (scenario.startsWith('final-') && !scenario.endsWith('caps-error') && result.finalReads < 1) throw new Error(`${scenario}: final state read was not reached`);
+            if (scenario.startsWith('final-') && result.modeTargets.some(target => target.id !== 0 || target.key !== result.deviceKey)) throw new Error(`${scenario}: mode operation changed target: ${JSON.stringify(result.modeTargets)}`);
+            if (scenario.startsWith('final-') && scenario !== 'final-valid'
+                ? writes.join(',') !== 'waiverAccept,ocModeSet:advanced,ocModeSet:stock'
+                : scenario === 'final-valid' ? !writes.includes('autoOcJournalWrite')
+                  : scenario === 'valid' ? writes.join(',') !== 'waiverAccept' : writes.length !== 0) {
               throw new Error(`${scenario}: unexpected writes ${JSON.stringify(writes)}`);
             }
+            records.push({ scenario, stateReads: result.stateReads, finalReads: result.finalReads, writes });
           }
-          return 'state/capability failures and post-consent or later voltage/curve changes refused before writes; valid snapshot reached waiver sentinel';
+          return JSON.stringify(records);
         } finally {
-          await ctx.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: installed.identifier });
+          await cleanupFreshInstrumentation(ctx.cdp, installed.identifier);
         }
+      },
+    }],
+  },
+
+  'auto-fresh-cleanup-failure': {
+    description: 'Mock bridge cleanup after an injected scenario error',
+    steps: [{
+      name: 'instrumentation-cleaned-after-failure',
+      async run(ctx) {
+        const installed = await installFreshInstrumentation(ctx.cdp);
+        let expectedFailure = false;
+        try {
+          await ctx.cdp.reload();
+          await ctx.cdp.waitFor(`window.__freshReload && window.arcPower`, { timeoutMs: 20000 });
+          const mocked = await ctx.cdp.evaluate(`(async () => {
+            const api = window.arcPower;
+            const health = await api.health();
+            if (health.backend !== 'mock' || Object.isFrozen(api)) return false;
+            const original = api.health;
+            window.__restoreFreshBridge = () => { api.health = original; };
+            api.health = async () => ({ backend: 'injected' });
+            return (await api.health()).backend === 'injected';
+          })()`);
+          if (!mocked) throw new Error('mock instrumentation setup failed');
+          throw new Error('intentional scenario failure');
+        } catch (error) {
+          if (error.message !== 'intentional scenario failure') throw error;
+          expectedFailure = true;
+        } finally {
+          await cleanupFreshInstrumentation(ctx.cdp, installed.identifier);
+        }
+        const clean = await ctx.cdp.evaluate(`(async () => ({ frozen: Object.isFrozen(window.arcPower), backend: (await window.arcPower.health()).backend, injected: !!window.__freshReload }))()`);
+        if (!expectedFailure || !clean.frozen || clean.backend !== 'mock' || clean.injected) throw new Error(`cleanup failed: ${JSON.stringify(clean)}`);
+        return 'intentional failure unwound to a frozen, uninstrumented mock bridge';
       },
     }],
   },
