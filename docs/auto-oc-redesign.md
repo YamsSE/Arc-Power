@@ -424,11 +424,13 @@ when the sensor exists, otherwise the derived effect is labelled.
   the stock peak is not credited (no usable baseline peak = unverified). A
   VRAM window that ends the session early is a STEP failure, not a run abort:
   revert to the last passing VRAM value, prove it by read-back, and run the
-  60 s combined validation on a fresh session. A coverage-only failure spends
-  one
+  60 s combined session. A candidate or final-validation coverage-only failure
+  spends one
   60 s same-tuple retest (at most `VF_UNDERVOLT_MAX_RETESTS` = 2 per run; the
   session budget is computed from that allowance and asserted under the host's
-  900 s cap). The VRAM stage then runs the same 25 MHz steps, each credited only
+  900 s cap). The VRAM stage then runs the same 25 MHz steps on a 12 s screen
+  window (a probe-cycle shortfall alone is advisory: never an error, a demotion
+  or a step-back; its coverage retest is 12 s), each credited only
   after the setter's live read-back matches, with a verified step-back; the kept
   tuple gets one 60 s validation per distinct tuple (up to three) and the
   combined curve+VRAM tuple is re-read before the save. Rows are

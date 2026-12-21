@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AUTO_OC_FINAL_VALIDATION_STEP_DOWNS } from './auto-oc.ts';
 import {
-  autoOcCredit, autoOcDisplayTotal, autoOcPlannedRows, autoOcStepText,
+  autoOcCredit, autoOcDialState, autoOcDisplayTotal, autoOcPlannedRows, autoOcStepText,
 } from './auto-oc-progress.ts';
 
 // Pure fixtures: no host, GPU, DOM or process is touched.
@@ -67,6 +67,19 @@ test('a non-terminal run keeps the planned total', () => {
     assert.equal(autoOcDisplayTotal(12, 17, phase), 17);
   }
   assert.equal(autoOcStepText(12, autoOcDisplayTotal(12, 17, 'running')), '12 / 17 steps');
+});
+
+test('a soaking row drives the shared "Testing … / Window in progress" caption', () => {
+  const state = autoOcDialState({
+    running: true, cancelled: false, preview: false, gateEnabled: true, gateReason: '',
+    refusal: null, message: '',
+    status: {
+      phase: 'running', applied: false, message: '', failure: null, activeIndex: 0,
+      steps: [{ stage: 'vram', value: 2425, state: 'soaking', label: 'VRAM 2425 MHz' }],
+    },
+  });
+  assert.equal(state.head, 'Testing VRAM 2425 MHz');
+  assert.equal(state.sub, 'Window in progress');
 });
 
 test('the 99 % credit cap is unchanged', () => {

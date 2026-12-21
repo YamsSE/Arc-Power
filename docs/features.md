@@ -354,7 +354,9 @@ window is noisy), then walks the voltage rungs downward in a **-20/-40/-60 mV**
 ladder (three candidates) and keeps the deepest candidate that holds the stock
 clock inside the baseline noise band. Each candidate settles 3 s and runs a
 24 s evidence window; the walk then runs the same 25 MHz VRAM steps as
-Overclock, and the kept tuple gets one 60 s validation (a failing tuple steps
+Overclock on a 12 s screen window (its probe-cycle shortfall is advisory - it
+never surfaces as an error and never demotes or steps the ladder back), and the
+kept tuple gets one 60 s validation (a failing tuple steps
 down to the next distinct tuple, up to three). Undervolt varies the load to
 exercise the voltage-frequency curve rather than only its top operating point;
 a window that did not demonstrate a sweep is unverified, not a pass. Every
@@ -366,8 +368,10 @@ reference - the lower of the requested rung and the stock peak the baseline
 measured - within 50 MHz, so a curve point above the card's boost ceiling is
 never the bar). A VRAM step that ends the session early is that step failing:
 the ladder reverts to the last passing VRAM value, proves it, and the 60 s
-combined validation runs on a fresh session. A coverage-only failure gets one 60 s
-same-tuple retest (the run spends at most two), and a terminal the host
+combined validation runs on a fresh session. A candidate or final-validation
+coverage-only failure gets one 60 s same-tuple retest (the run spends at most
+two); a VRAM coverage retest is 12 s, and a VRAM probe shortfall alone is
+advisory and never surfaces as an error. A terminal the host
 publishes before the window's own duration never validates anything. The saved
 **Auto UV** profile (legacy **Auto UV VFCurve** profiles still apply) carries
 the VF curve, its STOCK reference, the raw power-limit value, fan Auto and

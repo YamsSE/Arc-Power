@@ -58,7 +58,7 @@ import {
   vfRestoreResetSettings,
 } from '../pure/vf-scan.ts';
 import { planVramStage } from '../pure/auto-oc.ts';
-import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
+import { AUTO_UV_TARGETS_MV, VF_UNDERVOLT_TARGET_MV, buildVfUndervoltPlan, VF_UNDERVOLT_VALIDATION_SEC, VF_UNDERVOLT_VRAM_WINDOW_SEC, VF_UNDERVOLT_WINDOW_SEC, vfUndervoltCandidatesFor, type VfCurveCoverage, type VfCurveSample } from '../pure/vf-undervolt.ts';
 import { vfDerivedVoltageDeltaMv, vfUndervoltAnchor } from '../pure/vf-voltage.ts';
 import { runVfUndervolt, formatVfUndervoltClockDiagnostics, type VfArtifactFailure, type VfUndervoltApi, type VfUndervoltCapture, type VfUndervoltStatus } from '../vf-undervolt-runner.ts';
 import { tuningFinishedCore, tuningFinishedUndervolt, TUNING_FINISHED_CAVEAT, UNDERVOLT_FINISHED_CAVEAT } from '../pure/auto-tuning-copy.ts';
@@ -2540,10 +2540,15 @@ export function showAutoOcModal(
           : row.kind === 'vram'
             ? 'VRAM ' + Math.round(row.vramMhz ?? 0) + ' MHz'
             : 'VALIDATION 60 s';
+      // The shared dial only starts a window countdown for the soaking /
+      // applying states the Overclock runner uses. The Undervolt runner marks a
+      // live window 'running', so map it to 'soaking': the same "Testing
+      // <step>" head, "Window in progress · X s left" sub and step counter.
+      const mappedState = state === 'running' ? 'soaking' : state === 'skipped' ? 'pending' : state;
       return {
         stage: 'core',
         value: result?.meanClockMhz ?? row.offset ?? row.vramMhz ?? 0,
-        state: (state === 'skipped' ? 'pending' : state) as AutoOcRunStep['state'],
+        state: mappedState as AutoOcRunStep['state'],
         // 'unverified' stays neutral in the progress band: it is neither a
         // passed row nor a failure, and it is never counted as credit.
         label: row.label,
@@ -2561,8 +2566,14 @@ export function showAutoOcModal(
     if (details instanceof HTMLElement) details.hidden = false;
     const active = undervoltStatus?.activeIndex ?? -1;
     const row = active >= 0 ? undervoltStatus?.rows[active] : null;
-    const windowSeconds = row && row.kind === 'validation'
-      ? 60 : VF_UNDERVOLT_WINDOW_SEC;
+    // The VRAM stage runs the 12 s screen window (its coverage retest row is
+    // labelled "…VRAM…" but is a validation-kind row), the final validation
+    // keeps its 60 s window, and every curve candidate keeps 24 s.
+    const rowLabel = row?.label ?? '';
+    const isVramRow = row?.kind === 'vram' || (row?.kind === 'validation' && /VRAM/.test(rowLabel));
+    const windowSeconds = isVramRow ? VF_UNDERVOLT_VRAM_WINDOW_SEC
+      : row?.kind === 'validation' ? VF_UNDERVOLT_VALIDATION_SEC
+        : VF_UNDERVOLT_WINDOW_SEC;
     view.set({
       plan: null,
       status: {
