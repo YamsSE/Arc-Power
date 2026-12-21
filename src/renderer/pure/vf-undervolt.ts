@@ -27,6 +27,17 @@ export const VF_UNDERVOLT_SETTLE_SEC = 3;
  */
 export const VF_UNDERVOLT_WINDOW_SEC = 24;
 /**
+ * The VRAM stage's own evidence window (and the length of its coverage
+ * retest): exactly 12 s.
+ *
+ * A VRAM rung is a screen, not the proof: the kept tuple still has to hold the
+ * one 60 s final validation, which keeps the full probe-cycle requirement. A
+ * short rung keeps the ladder moving, and a probe shortfall in it is advisory
+ * (see the runner's coverage verdict) rather than a failure that demotes or
+ * steps the ladder back.
+ */
+export const VF_UNDERVOLT_VRAM_WINDOW_SEC = 12;
+/**
  * Extra polling after the window's own deadline, so a native terminal status
  * (completed/aborted) that lands just past the deadline is still observed and
  * preferred over a stale "running" sample.
@@ -112,7 +123,7 @@ export function buildVfUndervoltPlan(
   }
   for (const value of vramSteps) {
     rows.push({ id: 'vram-' + value, kind: 'vram', offset: null,
-      vramMhz: value, voltageDeltaMv: null, seconds: VF_UNDERVOLT_WINDOW_SEC,
+      vramMhz: value, voltageDeltaMv: null, seconds: VF_UNDERVOLT_VRAM_WINDOW_SEC,
       label: 'VRAM ' + Math.round(value) + ' MHz' });
   }
   rows.push({ id: 'validation', kind: 'validation', offset: null,
@@ -208,6 +219,9 @@ export function vfUndervoltSessionSeconds(
   // ever runs baseline 1 plus the noise retry.
   const baselineWindows = 2 * (VF_UNDERVOLT_WINDOW_SEC + 4);
   const appliedWindow = VF_UNDERVOLT_SETTLE_SEC + VF_UNDERVOLT_WINDOW_SEC + 4;
+  // A VRAM rung is the shorter screen window, so its apply margin is smaller
+  // than a curve candidate's.
+  const vramAppliedWindow = VF_UNDERVOLT_SETTLE_SEC + VF_UNDERVOLT_VRAM_WINDOW_SEC + 4;
   // The shared same-tuple retest allowance (candidate/VRAM/validation) plus the
   // step-back chain of up to three 60 s windows.
   const retests = VF_UNDERVOLT_MAX_RETESTS * VF_UNDERVOLT_VALIDATION_SEC;
@@ -215,7 +229,7 @@ export function vfUndervoltSessionSeconds(
   const validations = 3 * VF_UNDERVOLT_VALIDATION_SEC;
   const seconds = baselineWindows
     + count * appliedWindow
-    + vram * appliedWindow
+    + vram * vramAppliedWindow
     + retests
     + stepBackChain
     + validations

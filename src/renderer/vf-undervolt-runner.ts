@@ -3,7 +3,8 @@
 // Walks k*, k*−1, ... downward, applies each curve, settles 3 s, runs a 24 s
 // evidence window, and keeps the lowest-voltage candidate that holds the stock
 // clock inside the baseline noise band and loaded
-// the GPU. Then one 60 s validation and a saved/activated curve-only profile.
+// the GPU. The VRAM stage runs 12 s screen windows (probe shortfall advisory).
+// Then one 60 s validation and a saved/activated curve-only profile.
 // No scalar voltage offset exists in this flow; the voltage effect is measured
 // (gpuVoltageV) or derived from the stock curve mapping.
 
@@ -12,6 +13,7 @@ import type { StabilityLoadProfile, VfCurveRange } from './types.ts';
 import { VF_SEARCH_ADOPTION_MHZ, vfCurveLiftCopy, vfCurveShapeMatches, vfCurveWithinAdoption, vfIsVoltageOnlyWrite, vfRestoreMatches } from './pure/vf-scan.ts';
 import {
   VF_UNDERVOLT_MAX_CANDIDATES, VF_UNDERVOLT_SETTLE_SEC, VF_UNDERVOLT_WINDOW_SEC,
+  VF_UNDERVOLT_VRAM_WINDOW_SEC,
   VF_UNDERVOLT_TERMINAL_GRACE_MS, VF_UNDERVOLT_VALIDATION_SEC, VF_UNDERVOLT_TARGET_MV,
   VF_UNDERVOLT_MAX_RETESTS, VF_UNDERVOLT_PROBE_INTERVAL, VF_UNDERVOLT_REACH_TOLERANCE_MHZ,
   buildVfUndervoltPlan, vfUndervoltCandidatesFor, vfUndervoltReachMhz, vfUndervoltReachTargetMhz,
@@ -706,6 +708,11 @@ export async function runVfUndervolt(
     /** VRAM/validation rows require one full (target, band) probe cycle: a
      *  window with a handful of checks is not evidence about 7.6 GiB. */
     requireProbeCycle?: boolean;
+    /** The probe-cycle shortfall is advisory for this row: it stays in
+     *  `probeEvidence`, but it never blocks, is never surfaced as an error, and
+     *  never demotes or steps a rung back. A short VRAM screen window sets it;
+     *  the 60 s final validation keeps the strict cycle gate. */
+    probeAdvisory?: boolean;
   }): { ok: boolean; blocking: string | null; causes: RowCause[] } => {
     const blocking: string[] = [];
     const causes: RowCause[] = [];
@@ -719,7 +726,7 @@ export async function runVfUndervolt(
       causes.push({ kind: 'other', text: 'no artifact check' });
     }
     const probeEvidence = input.probe;
-    if (input.requireProbeCycle && !probeEvidence?.covered) {
+    if (input.requireProbeCycle && !probeEvidence?.covered && !input.probeAdvisory) {
       blocking.push('Coverage unverified: ' + (probeEvidence?.coverageReason
         ?? 'no probe evidence for one full (target, band) cycle.'));
       causes.push({ kind: 'other', text: 'low probe coverage' });
@@ -1849,8 +1856,8 @@ export async function runVfUndervolt(
     // ladder cannot share a single 900 s session with the curve walk.
     if (vramSteps.length > 0) await restartSession();
 
-    // VRAM stage: the same 25 MHz steps as the other modes, on this flow's
-    // own 24 s evidence window (the shared VF_UNDERVOLT_WINDOW_SEC).
+    // VRAM stage: the same 25 MHz steps as the other modes, on the short
+    // 12 s VRAM screen window (the 60 s final validation is the proof).
     const vramRowStart = baselineRows + VF_UNDERVOLT_MAX_CANDIDATES;
     const vramStock = Number(vramPlan.current ?? capture.vramMhz ?? 0);
     const vramStep = Math.max(1, Number(vramPlan.stepSize ?? AUTO_OC_VRAM_STEP_MHZ));
@@ -1869,7 +1876,7 @@ export async function runVfUndervolt(
      */
     const vramTracked = !vramExcluded && (vramSteps.length > 0 || capturedVram !== null)
       && typeof api.applyVram === 'function' && typeof api.readVram === 'function';
-    /** The last value a 24 s window PROVED. Only a verified write moves it. */
+    /** The last value a VRAM window PROVED. Only a verified write moves it. */
     let lastGoodVram = vramStart;
     const verifiedVram: number[] = [];
     /** Rungs whose own window passed but which were DEMOTED after the next
@@ -1950,7 +1957,7 @@ export async function runVfUndervolt(
     ): Promise<boolean> => {
       if (vramOperationUncertain) return false;
       // Step-back epistemics: an artifact at rung N discredits rung N-1's
-      // 24 s pass too. Demote it (and drop it from the fallback list) so it
+      // short VRAM pass too. Demote it (and drop it from the fallback list) so it
       // can only be saved after a FRESH window or the final validation.
       if (artifact && priorGood !== vramStart) {
         const failedRung = verifiedVram.lastIndexOf(priorGood);
@@ -2104,7 +2111,7 @@ export async function runVfUndervolt(
             break;
           }
           await options.sleep(VF_UNDERVOLT_SETTLE_SEC * 1000);
-          let window = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'VRAM ' + step, true, false, true, beforeWrite);
+          let window = await runWindow(VF_UNDERVOLT_VRAM_WINDOW_SEC, 'VRAM ' + step, true, false, true, beforeWrite);
           probeByRow.set(index, window.probe);
           if (window.cancelled) { cancelled = true; break; }
           // A WebView2 process failure is a hardware/UI event for THIS rung,
@@ -2208,7 +2215,7 @@ export async function runVfUndervolt(
             samples: window.samples, checks: window.artifactChecks,
             maxClockMhz: window.maxClockMhz, stress: window.stress,
             requestedRungMhz: reachRungOf(best.requested),
-            probe: window.probe, requireProbeCycle: true,
+            probe: window.probe, requireProbeCycle: true, probeAdvisory: true,
           });
           const classifiedFailure = window.allocationFailed
             ? sharedFailure('allocation') : sharedFailure(window.sharedCause);
@@ -2235,13 +2242,13 @@ export async function runVfUndervolt(
             const retestRow = status.rows.length;
             status.rows.push({
               id: 'vram-retest-' + retestRow, kind: 'validation', offset: null, vramMhz: step,
-              label: 'Retest 60 s · coverage · VRAM ' + step + ' MHz', state: 'running', detail: '',
+              label: 'Retest ' + VF_UNDERVOLT_VRAM_WINDOW_SEC + ' s · coverage · VRAM ' + step + ' MHz', state: 'running', detail: '',
               meanClockMhz: null, maxClockMhz: null, spreadMhz: null, measuredVoltageV: null,
               voltageDeltaMv: null, tempC: null, vramTempC: null, observedVramMhz: null, vramDeltaMhz: null, samples: 0,
               artifactChecks: 0, unverified: false, curve: null,
             });
             emit();
-            const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'VRAM coverage retest', true, false, true);
+            const retest = await runWindow(VF_UNDERVOLT_VRAM_WINDOW_SEC, 'VRAM coverage retest', true, false, true);
             if (retest.renderFault) {
               // Same rule as the rung window: a WebView2 process failure in the
               // retest is a hardware/UI event, never a passing retest.
@@ -2264,7 +2271,7 @@ export async function runVfUndervolt(
               samples: retest.samples, checks: retest.artifactChecks,
               maxClockMhz: retest.maxClockMhz, stress: retest.stress,
               requestedRungMhz: reachRungOf(best.requested),
-              probe: retest.probe, requireProbeCycle: true,
+              probe: retest.probe, requireProbeCycle: true, probeAdvisory: true,
             });
             const retestFailure = retest.allocationFailed
               ? sharedFailure('allocation') : sharedFailure(retest.sharedCause);
@@ -2280,7 +2287,7 @@ export async function runVfUndervolt(
                 : retestCoverage.ok
                   ? 'The coverage retest proved VRAM ' + step + ' MHz ('
                     + evidenceCopy(retest.artifactChecks, retest.stress) + ').'
-                  : 'The 60 s retest still lacks evidence: ' + retestCoverage.blocking,
+                  : 'The ' + VF_UNDERVOLT_VRAM_WINDOW_SEC + ' s retest still lacks evidence: ' + retestCoverage.blocking,
             };
             emit();
             if (retest.cancelled) { cancelled = true; break; }
@@ -2333,7 +2340,7 @@ export async function runVfUndervolt(
           verifiedVram.push(step);
           closedVram = lastWindow ? { index, step, prior: priorGood, snapshot: lastWindow } : null;
           rowState(index, { ...window, state: 'passed', vramMhz: step, probeEvidence: window.probe,
-            detail: 'VRAM ' + step + ' MHz held the ' + VF_UNDERVOLT_WINDOW_SEC + ' s window ('
+            detail: 'VRAM ' + step + ' MHz held the ' + VF_UNDERVOLT_VRAM_WINDOW_SEC + ' s window ('
               + evidenceCopy(window.artifactChecks, window.stress) + ').' });
         }
         if (!vramStopped && await checkClosedVram()) vramStopped = true;

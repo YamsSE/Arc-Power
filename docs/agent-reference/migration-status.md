@@ -577,7 +577,8 @@
   is generic.
 
   Undervolt evidence contract (renderer, 2026-12-09): a shared Stability session
-  hosts the walk, every candidate window is **24 s** (3 s settle kept), and
+  hosts the walk, every candidate window is **24 s** (3 s settle kept), each
+  VRAM rung is a **12 s** screen window (its coverage retest is 12 s too), and
   sessions ask for `probeInterval: 1` to record checks. The shared walk is not
   validation; each 60 s validation runs in its own `validation:true` session,
   enabling the TDR-policy and host load gates and LKG promotion.
@@ -585,7 +586,7 @@
   real control flow (two baseline windows, three candidates
   (`AUTO_UV_TARGETS_MV` = [20, 40, 60]) and five VRAM steps, the
   `VF_UNDERVOLT_MAX_RETESTS` = 2 same-tuple allowance, the three-window
-  step-back chain and three 60 s validation tuples = 814 s) and **asserted**
+  step-back chain and three 60 s validation tuples = 754 s) and **asserted**
   under the host's 900 s cap instead of being truncated. A soft candidate
   failure (early session end, workload-error/stalled, artifact-error,
   not-stressing, coverage/load/reach) does NOT abort: the failed row keeps the
@@ -599,9 +600,11 @@
   reached the ACHIEVABLE reference `min(requestedRungMhz, baselinePeakMhz)`
   within 50 MHz (a requested curve point above the card's boost ceiling is not
   the bar; a window that cannot hold the clock the card reaches at stock is not
-  credited; no usable baseline peak = unverified) - and a coverage-only failure
-  spends one 60 s same-tuple retest (candidates, VRAM steps and validation
-  tuples alike). A VRAM window that ends the session early is THAT STEP failing:
+  credited; no usable baseline peak = unverified) - and a candidate or
+  final-validation coverage-only failure spends one 60 s same-tuple retest,
+  while a VRAM rung's probe shortfall alone is advisory (no error surfaced, no
+  demotion, no step-back; its coverage retest is 12 s). A VRAM window that ends
+  the session early is THAT STEP failing:
   the ladder reverts to the last passing VRAM value, proves it by read-back, and
   the 60 s combined validation runs on a fresh session. A
   terminal published before a window's own duration is not evidence, a VRAM step

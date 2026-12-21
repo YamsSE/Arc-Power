@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runVfUndervolt } from './vf-undervolt-runner.ts';
+import { buildVfUndervoltPlan, VF_UNDERVOLT_VALIDATION_SEC, VF_UNDERVOLT_VRAM_WINDOW_SEC, VF_UNDERVOLT_WINDOW_SEC } from './pure/vf-undervolt.ts';
 
 const stock = Array.from({ length: 12 }, (_, i) => ({ voltageV: 0.7 + i * 0.02, freqMhz: 500 + i * 200 }));
 const copy = (curve) => curve.map((point) => ({ ...point }));
 
-function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, renderFaultInValidationRetest = false, noopAfterVram = null, tdrRecovery = null, driverFaultAt = null } = {}) {
+function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450, min = 2000, start = 2375, step = 5, stuckAt = null, fatalValidation = false, lateFatal = null, failFirstValidation = false, fatalCandidate = false, cancelFails = false, hangFallback = null, fatalBaseline = false, fatalValidationAt = null, lowChecksAt = null, noChecksAt = null, lowSubmitsAt = null, submitsUnknownAt = null, checksPerPoll = 10, lowChecksInValidation = false, renderFaultAt = null, renderFaultAfterPolls = 2, renderFaultInValidationRetest = false, noopAfterVram = null, tdrRecovery = null, driverFaultAt = null } = {}) {
   let time = 0, vram = start, live = copy(stock), next = 0, event = 0, eventAt = null, validations = 0, curveApplied = false, candidatePolls = 0, curveAtFailure = null, curveWritesAtFailure = null;
   let noopServed = false;
   const runs = new Map(), writes = [], saves = [], cancellations = [], cleared = [], curveWrites = [], restores = [];
@@ -58,8 +59,12 @@ function rig({ failAt = null, fatal = null, mismatchFallback = false, max = 2450
         sampleCount: run.polls,
         // A low window is deliberately NONZERO and above the old 47-check
         // criterion (50): it discriminates the overlap-aware requirement.
-        artifactChecks: (lowChecksAt !== null && vram === lowChecksAt) || (lowChecksInValidation && run.validation)
-          ? run.polls * 2 : run.polls * 10,
+        artifactChecks: noChecksAt !== null && vram === noChecksAt
+          ? 0
+          : lowChecksInValidation && run.validation
+            ? run.polls * 2
+            : lowChecksAt !== null && vram === lowChecksAt
+              ? run.polls * 8 : run.polls * checksPerPoll,
         tdrCount: fatalNow || (failed && fatal === 'tdr') ? 1 : 0,
         artifactErrorCount: candidateArtifact || softNow || (failed && !fatal) ? 1 : 0, wheaErrorCount: failed && fatal === 'whea' ? 1 : 0,
         thresholdBreaches: 0, driverFaultCount: driverFaultAt !== null && vram === driverFaultAt && inWindow ? 1 : 0, gpuClockMhz: 1800, gpuVoltageV: null,
@@ -359,27 +364,31 @@ test('VF fallback write timeout retains recovery evidence without racing restore
   assert.deepEqual(restores, []);
 });
 
-test('VF low-coverage VRAM rung is unverified, never passed', async () => {
+test('VF low-coverage VRAM rung is a screen pass with advisory probe evidence', async () => {
   const { api } = rig({ lowChecksAt: 2425 });
   const result = await runVfUndervolt(api, options);
   assert.equal(result.phase, 'completed', result.fatal ?? result.message);
   const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
-  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  // The 12 s VRAM rung is a screen: a probe shortfall is advisory and never
+  // surfaced as an error, demotion or step-back. The 60 s validation is proof.
+  assert.equal(row?.state, 'passed', JSON.stringify(row));
+  assert.deepEqual(row?.causes ?? [], []);
+  assert.doesNotMatch(row?.detail ?? '', /low coverage|not verified|Coverage unverified/i);
   // Discriminating: the window did record a nonzero check delta, and it is
   // above the old (wrong) 47-check unit, yet below the overlap-aware 185.
   assert.ok(row?.probeEvidence, JSON.stringify(row));
+  assert.equal(row.probeEvidence.covered, false);
   assert.ok(row.probeEvidence.checks >= 47 && row.probeEvidence.checks < 185,
     JSON.stringify(row.probeEvidence));
-  assert.match(row?.detail ?? '', /low coverage|not verified/i);
-  assert.equal(result.winnerVramMhz, 2400);
+  assert.equal(result.winnerVramMhz, 2450);
 });
 
-test('VF VRAM rung with enough checks but too few submissions is unverified', async () => {
-  const { api } = rig({ lowSubmitsAt: 2425 });
+test('VF VRAM rung with enough checks but too few submissions is a screen pass', async () => {
+  const { api } = rig({ lowSubmitsAt: 2425, checksPerPoll: 20 });
   const result = await runVfUndervolt(api, options);
   assert.equal(result.phase, 'completed', result.fatal ?? result.message);
   const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
-  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  assert.equal(row?.state, 'passed', JSON.stringify(row));
   assert.ok(row.probeEvidence.checks >= 185, JSON.stringify(row.probeEvidence));
   assert.ok(row.probeEvidence.submits < 188, JSON.stringify(row.probeEvidence));
   assert.match(row.probeEvidence.coverageReason ?? '', /submissions/i);
@@ -395,11 +404,12 @@ test('VF VRAM rung with unknown submissions is covered by checks alone (and says
   assert.equal(row.probeEvidence.submits, null);
 });
 
-test('VF unknown submissions never rescues a low check count', async () => {
+test('VF unknown submissions with a low check count stays a screen pass', async () => {
   const { api } = rig({ lowChecksAt: 2425, submitsUnknownAt: 2425 });
   const result = await runVfUndervolt(api, options);
   const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
-  assert.equal(row?.state, 'unverified', JSON.stringify(row));
+  assert.equal(row?.state, 'passed', JSON.stringify(row));
+  assert.equal(row.probeEvidence.covered, false);
   assert.equal(row.probeEvidence.submissionsKnown, false);
 });
 
@@ -447,7 +457,9 @@ test('VF WebView2 GPU-process exit marks the rung unverified and stops the ladde
 });
 
 test('VF WebView2 GPU-process exit during the VRAM coverage retest is never adopted as a pass', async () => {
-  const { api } = rig({ lowChecksAt: 2425, renderFaultAt: 2425, renderFaultAfterPolls: 40 });
+  // A zero-check VRAM window is retested (a probe shortfall alone is advisory).
+  // The fault lands inside that 12 s retest, never in the first window.
+  const { api } = rig({ noChecksAt: 2425, renderFaultAt: 2425, renderFaultAfterPolls: 20 });
   const result = await runVfUndervolt(api, options);
   const row = result.rows.find((entry) => entry.kind === 'vram' && entry.vramMhz === 2425);
   assert.equal(row?.state, 'unverified', JSON.stringify(row));
@@ -486,6 +498,24 @@ test('VF driver no-op with a divergent curve never consumes the VRAM ladder', as
   assert.equal(validation?.state, 'unverified', JSON.stringify(validation));
   assert.match(validation?.detail ?? '', /VF-apply state/);
   assert.ok(writes.every((value) => value >= 2400), JSON.stringify(writes));
+});
+
+test('VF plan runs 12 s VRAM rungs and keeps the 60 s final validation', () => {
+  const rows = buildVfUndervoltPlan(3, [2400, 2425]);
+  assert.equal(VF_UNDERVOLT_VRAM_WINDOW_SEC, 12);
+  assert.equal(VF_UNDERVOLT_VALIDATION_SEC, 60);
+  assert.equal(VF_UNDERVOLT_WINDOW_SEC, 24);
+  for (const row of rows.filter((entry) => entry.kind === 'vram')) assert.equal(row.seconds, 12, row.id);
+  assert.equal(rows.find((entry) => entry.kind === 'candidate')?.seconds, 24);
+  assert.equal(rows.find((entry) => entry.kind === 'validation')?.seconds, 60);
+});
+
+test('VF VRAM rung reports the 12 s screen window', async () => {
+  const { api } = rig({ max: 2400 });
+  const result = await runVfUndervolt(api, options);
+  assert.equal(result.phase, 'completed', result.fatal ?? result.message);
+  const row = result.rows.find((entry) => entry.kind === 'vram' && entry.state === 'passed');
+  assert.match(row?.detail ?? '', /held the 12 s window/);
 });
 
 test('VF requests cancellation within one second of a fresh artifact', async () => {
