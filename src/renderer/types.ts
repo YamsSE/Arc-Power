@@ -655,6 +655,75 @@ export interface VideoControllerInfo {
   rebarSource?: string | null;
   rebarBarBytes?: number | null;
   rebarDriver?: string | null;
+  /** Negotiated PCIe link from OS devnode properties: current speed/width
+   *  are the live link; max is a separate verified capability (absent when
+   *  unknown). Never a ReBAR or threshold verdict. */
+  pcie?: {
+    currentSpeed?: number | null;
+    currentWidth?: number | null;
+    maxSpeed?: number | null;
+    maxWidth?: number | null;
+    /** 'endpoint' (the GPU itself) or 'parent' (a labelled ancestor fallback). */
+    source?: string | null;
+    /** True only when the GPU endpoint reported the link. */
+    endpoint?: boolean | null;
+    /** Neutral backend category when no usable link was selected. */
+    reason?: string | null;
+  } | null;
+  /** @deprecated Legacy top-level reason shape tolerated for version skew.
+   *  The canonical payload is `pcie.reason`; the backend never emits this. */
+  pcieReason?: string | null;
+}
+
+/** One-shot Intel-driver PCIe link check (explicit click only, read-only). */
+export interface PcieCheckSpeed {
+  gen: number;
+  width: number;
+}
+
+export interface PcieCheckBdf {
+  domain: number | null;
+  bus: number;
+  device: number;
+  function: number;
+}
+
+export interface PcieCheckRequest {
+  v: 1;
+  deviceKey: string;
+  pnpDeviceId: string;
+  bdf: PcieCheckBdf;
+  vendorId: number;
+  deviceId: number;
+  driverVersion: string | null;
+  generation: number;
+}
+
+export interface PcieCheckTarget {
+  deviceKey: string;
+  bdf: PcieCheckBdf | null;
+  driverVersion: string | null;
+  generation: number;
+}
+
+export type PcieCheckKind = 'ok' | 'max-only' | 'status' | 'unknown' | 'unsupported' | 'error';
+export type PcieCheckStatus = 'good' | 'unknown' | 'quality-issues' | 'stability-issues' | 'link-error';
+
+export interface PcieCheckReply {
+  v: 1;
+  kind: PcieCheckKind;
+  target: PcieCheckTarget;
+  current?: PcieCheckSpeed | null;
+  max?: PcieCheckSpeed | null;
+  status?: PcieCheckStatus | null;
+  reason?: string | null;
+  source: 'sysman' | 'mock';
+  snapshot: true;
+  /** UTC epoch milliseconds when this one-shot reply was captured. */
+  capturedAt: number;
+  /** Only true for timeout/busy while a worker may still be running. */
+  stillRunning?: boolean;
+  code?: number | null;
 }
 
 /**

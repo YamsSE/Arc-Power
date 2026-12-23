@@ -119,6 +119,8 @@ contextBridge.exposeInMainWorld('arcPower', {
   rtssStartupGet: () => ipcRenderer.invoke('rtssStartupGet'),
   rtssStartupSet: (enabled) => ipcRenderer.invoke('rtssStartupSet', enabled),
   sysinfo: () => ipcRenderer.invoke('sysinfo:get'),
+  // Explicit one-shot read-only Intel-driver PCIe state query. Never polled.
+  pcieCheckLink: (request) => ipcRenderer.invoke('pcie:check-link', request),
   // M17d: the vendor-lane static info ({ vramBytes, computeCores } - the
   // no-Intel dashboard VRAM/Compute rows' source; honest nulls when no
   // vendor adapter resolves). No payload.

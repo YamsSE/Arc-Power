@@ -791,12 +791,15 @@ fn video_controllers(wmi: Option<&Value>, store: Option<&NativeStore>) -> Value 
         .ok()
         .map(|snapshot| snapshot.outputs.iter().map(|output| output.display_name.clone()).collect())
         .unwrap_or_default();
-    video_controllers_from_inventory(wmi, store, &rows, adapters, &active_names)
+    // Read-only, unelevated OS devnode properties; never a driver handle.
+    let pcie = os_gpu_inventory::pcie_links();
+    video_controllers_from_inventory(wmi, store, &rows, adapters, &active_names, &pcie)
 }
 
 fn video_controllers_from_inventory(
     wmi: Option<&Value>, store: Option<&NativeStore>, rows: &[Value],
     adapters: Vec<os_gpu_inventory::OsAdapter>, active_names: &[String],
+    pcie: &HashMap<String, os_gpu_inventory::PcieAdapterEvidence>,
 ) -> Value {
     // Duplicate PNP identities cannot be attributed to one physical adapter.
     let mut pnp_counts: HashMap<String, usize> = HashMap::new();
@@ -900,7 +903,12 @@ fn video_controllers_from_inventory(
         let driver_version = row.and_then(|value| value["driverVersion"].as_str()).map(str::to_owned);
         let vram = adapter.vram_bytes
             .or_else(|| row.and_then(|value| value["vramBytes"].as_u64()));
-        json!({
+        // One PCIe evidence row per unique PNP identity; a duplicated
+        // identity is ambiguous and gets none.
+        let pcie_evidence = (!duplicate_pnp)
+            .then(|| pcie.get(&adapter.pnp.to_ascii_uppercase()))
+            .flatten();
+        let mut controller = json!({
             "name": adapter.name,
             "vramBytes": vram,
             "pnpDeviceId": adapter.pnp,
@@ -923,7 +931,21 @@ fn video_controllers_from_inventory(
             // ctlPciGetProperties answer, for a one-line field report.
             "rebarBarBytes": max_bar_bytes,
             "rebarDriver": driver.detail,
-        })
+        });
+        if let Some(evidence) = pcie_evidence {
+            match &evidence.selection {
+                // Only a confirmed selection carries link values. A fallback
+                // selection with its own diagnostic reason (the uncorroborated
+                // Gen1 x1 endpoint) is not a confirmed link: emit the neutral
+                // reason alone, never its speed/width as the current link.
+                Some(selection) if selection.reason.is_none() => controller["pcie"] = selection.json(),
+                // Neutral category only: no PNP id, LUID, serial or inventory.
+                // Canonical nested shape; the legacy top-level `pcieReason` is
+                // never emitted by the backend.
+                _ => controller["pcie"] = json!({"reason": evidence.reason}),
+            }
+        }
+        controller
     }).collect();
     json!(controllers)
 }
@@ -1012,12 +1034,106 @@ mod tests {
     fn controller_device_key_requires_one_matching_row() {
         let adapter = fixture_adapter(None);
         let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
-        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![adapter.clone()], &[]);
+        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![adapter.clone()], &[], &HashMap::new());
         assert_eq!(one[0]["deviceKey"], "igcl:0");
-        let ambiguous = video_controllers_from_inventory(None, None, &[row.clone(), row], vec![adapter], &[]);
+        let ambiguous = video_controllers_from_inventory(None, None, &[row.clone(), row], vec![adapter], &[], &HashMap::new());
         assert_eq!(ambiguous[0]["deviceKey"], Value::Null);
     }
 
+
+    #[test]
+    fn pcie_link_is_attached_only_by_unique_pnp_identity() {
+        let adapter = fixture_adapter(None);
+        let link = os_gpu_inventory::PcieLink { current_speed: 4, current_width: 8,
+            max_speed: Some(4), max_width: Some(16) };
+        let mut links = HashMap::new();
+        links.insert(adapter.pnp.to_ascii_uppercase(), os_gpu_inventory::PcieAdapterEvidence {
+            selection: Some(os_gpu_inventory::PcieSelection {
+                link, source: os_gpu_inventory::PcieNodeKind::Endpoint, reason: None,
+            }),
+            reason: "complete",
+        });
+        let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
+        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![adapter.clone()], &[], &links);
+        assert_eq!(one[0]["pcie"], json!({"currentSpeed":4,"currentWidth":8,"maxSpeed":4,"maxWidth":16,"source":"endpoint","endpoint":true}));
+        // A duplicated PNP identity is ambiguous: neither row borrows the link.
+        let mut second = fixture_adapter(None);
+        second.pnp = adapter.pnp.clone();
+        let duplicate = video_controllers_from_inventory(None, None, &[row.clone(), row],
+            vec![adapter.clone(), second], &[], &links);
+        assert!(duplicate[0].get("pcie").is_none());
+        assert!(duplicate[1].get("pcie").is_none());
+        // A missing OS read leaves the field absent for other adapters too.
+        let no_link = video_controllers_from_inventory(None, None,
+            &[json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b"})],
+            vec![fixture_adapter(None)], &[], &HashMap::new());
+        assert!(no_link[0].get("pcie").is_none());
+    }
+
+    #[test]
+    fn pcie_payload_matches_the_shared_canonical_shape_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "fixtures/pcie-controller-shapes.json")).expect("PCIe controller shape fixture");
+        let cases = fixture["cases"].as_array().expect("fixture cases");
+        let legacy = cases.iter().find(|case| case["legacy"] == json!(true))
+            .expect("the fixture keeps the legacy top-level reader fallback case");
+        assert!(legacy["controller"].get("pcie").is_none(),
+            "the legacy fixture is the deprecated top-level shape, not a nested pcie");
+        assert!(legacy["controller"]["pcieReason"].is_string(),
+            "the legacy fixture keeps the top-level pcieReason reader fallback");
+        for case in cases {
+            if case["legacy"] == json!(true) { continue; }
+            let name = case["name"].as_str().unwrap_or("case");
+            let controller = &case["controller"];
+            let pnp = controller["pnpDeviceId"].as_str().expect("fixture PNP id");
+            let evidence = &case["evidence"];
+            let reason_text = evidence["reason"].as_str().expect("fixture reason");
+            let reason = match reason_text {
+                "uncorroborated-gen1x1" => "uncorroborated-gen1x1",
+                "invalid-type-or-size" => "invalid-type-or-size",
+                "max-only" => "max-only",
+                "no-pci-link" => "no-pci-link",
+                "complete" => "complete",
+                "traversal-limit" => "traversal-limit",
+                other => panic!("{name}: unexpected fixture reason {other}"),
+            };
+            let selection = evidence["selection"].as_object().map(|selection| {
+                let number = |key: &str| selection[key].as_u64().expect("fixture link number") as u8;
+                let endpoint = selection["endpoint"].as_bool().expect("fixture endpoint flag");
+                // A fallback selection carries its own diagnostic reason
+                // (uncorroborated Gen1 x1); it is never a confirmed link.
+                let selection_reason = match selection.get("reason").and_then(Value::as_str) {
+                    None => None,
+                    Some("uncorroborated-gen1x1") => Some("uncorroborated-gen1x1"),
+                    Some(other) => panic!("{name}: unexpected fixture selection reason {other}"),
+                };
+                os_gpu_inventory::PcieSelection {
+                    link: os_gpu_inventory::PcieLink {
+                        current_speed: number("currentSpeed"),
+                        current_width: number("currentWidth"),
+                        max_speed: Some(number("maxSpeed")),
+                        max_width: Some(number("maxWidth")),
+                    },
+                    source: if endpoint { os_gpu_inventory::PcieNodeKind::Endpoint }
+                        else { os_gpu_inventory::PcieNodeKind::Parent },
+                    reason: selection_reason,
+                }
+            });
+            let mut links = HashMap::new();
+            links.insert(pnp.to_ascii_uppercase(), os_gpu_inventory::PcieAdapterEvidence {
+                selection, reason,
+            });
+            let mut adapter = fixture_adapter(None);
+            adapter.pnp = pnp.to_owned();
+            let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
+            let rows = video_controllers_from_inventory(None, None, &[row],
+                vec![adapter], &[], &links);
+            assert_eq!(rows[0]["pcie"], controller["pcie"], "{name}: canonical nested payload");
+            assert!(rows[0].get("pcieReason").is_none(),
+                "{name}: legacy top-level pcieReason must never be emitted");
+            assert!(rows[0].get("pcie").is_some(), "{name}: pcie key is present");
+        }
+    }
 
     #[test]
     fn zeroed_igcl_bdf_requires_a_one_to_one_controller_mapping() {
@@ -1026,13 +1142,13 @@ mod tests {
         let first = fixture_adapter(Some((3, 0, 0)));
         let mut second = fixture_adapter(Some((4, 0, 0)));
         second.pnp.push_str("2");
-        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![first.clone()], &[]);
+        let one = video_controllers_from_inventory(None, None, &[row.clone()], vec![first.clone()], &[], &HashMap::new());
         assert_eq!(one[0]["deviceKey"], "igcl:0");
-        let two = video_controllers_from_inventory(None, None, &[row.clone()], vec![first, second], &[]);
+        let two = video_controllers_from_inventory(None, None, &[row.clone()], vec![first, second], &[], &HashMap::new());
         assert_eq!(two[0]["deviceKey"], Value::Null);
         assert_eq!(two[1]["deviceKey"], Value::Null);
         let one_to_two = video_controllers_from_inventory(None, None, &[row.clone(), row],
-            vec![fixture_adapter(Some((3, 0, 0)))], &[]);
+            vec![fixture_adapter(Some((3, 0, 0)))], &[], &HashMap::new());
         assert_eq!(one_to_two[0]["deviceKey"], Value::Null);
     }
 
@@ -1042,7 +1158,7 @@ mod tests {
         let mut second = fixture_adapter(None);
         second.pnp.push_str("2");
         let row = json!({"pciVendorId":"0x8086","pciDeviceId":"0xe20b","deviceKey":"igcl:0"});
-        let two = video_controllers_from_inventory(None, None, &[row], vec![first, second], &[]);
+        let two = video_controllers_from_inventory(None, None, &[row], vec![first, second], &[], &HashMap::new());
         assert_eq!(two[0]["deviceKey"], Value::Null);
         assert_eq!(two[1]["deviceKey"], Value::Null);
 
@@ -1053,7 +1169,7 @@ mod tests {
                 "bdf":{"bus":4,"device":0,"function":0}}),
         ];
         let two = video_controllers_from_inventory(None, None, &rows,
-            vec![fixture_adapter(Some((3,0,0))), fixture_adapter(Some((4,0,0)))], &[]);
+            vec![fixture_adapter(Some((3,0,0))), fixture_adapter(Some((4,0,0)))], &[], &HashMap::new());
         assert_eq!(two[0]["deviceKey"], Value::Null);
         assert_eq!(two[1]["deviceKey"], Value::Null);
     }

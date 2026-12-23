@@ -34,6 +34,8 @@ import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/teleme
 import { dashboardSharedStartIndex, dashboardSparklinePaths, dashboardTelemetryPointAt } from '../pure/dashboard-telemetry-graph.ts';
 import type { DashboardSparklineSummary } from '../pure/dashboard-telemetry-graph.ts';
 import { rgbIconVisibleFor } from '../pure/rgb-support.ts';
+import { formatPcieLink, pcieLinkLookupForIdentity, pcieLinkTooltip, pcieUnknownText, type PcieLookup } from '../pure/pcie-link.ts';
+import { PcieCheckState, formatPcieCheckReply, invalidPcieCheckView, pcieCheckEligible, type PcieCheckDeviceSource, type PcieCheckView } from '../pure/pcie-check.ts';
 
 /** M4-D2 (§6): the "Cores / clock" bundled row's LIVE half - the current
  *  CPU frequency from the telemetry tick, ALWAYS in GHz with 1 decimal
@@ -75,6 +77,188 @@ function clearIntelDriverNotices(): void {
   intelDriverNoticeNodes.clear();
 }
 const loadIntelDriverCheck = createIntelDriverCheckLoader(() => api.intelDriverUpdateCheck());
+
+const PCIE_CHECK_LABEL = 'Check PCIe link with the Intel driver (one-time read)';
+const PCIE_CHECK_LOADING = 'Checking PCIe link with the Intel driver…';
+const pcieCheckState = new PcieCheckState();
+let pcieCheckContainer: HTMLElement | null = null;
+let pcieCheckContext: PageContext | null = null;
+
+function pcieCheckKey(device: PcieCheckDeviceSource | null | undefined): string | null {
+  return typeof device?.deviceKey === 'string' && device.deviceKey ? device.deviceKey : null;
+}
+
+function pcieCheckCurrentDevice(ctx: PageContext, key: string): PcieCheckDeviceSource | null {
+  const state = ctx.store.get();
+  const device = state.devices.find((entry) => entry.deviceKey === key);
+  if (device) return device;
+  const osGpu = state.osGpu as PcieCheckDeviceSource | null;
+  return osGpu && osGpu.deviceKey === key ? osGpu : null;
+}
+
+function pcieCheckNodes(container: HTMLElement, key: string): {
+  launches: HTMLElement[]; rows: HTMLElement[]; results: HTMLElement[]; dismisses: HTMLElement[]; statuses: HTMLElement[];
+} {
+  const match = (selector: string, field: string): HTMLElement[] =>
+    [...container.querySelectorAll<HTMLElement>(selector)]
+      .filter((node) => (node.dataset as Record<string, string | undefined>)[field] === key);
+  return {
+    launches: match('[data-pcie-check-launch]', 'pcieCheckLaunch'),
+    rows: match('[data-pcie-check-row]', 'pcieCheckRow'),
+    results: match('[data-pcie-check-result]', 'pcieCheckResult'),
+    dismisses: match('[data-pcie-check-dismiss]', 'pcieCheckDismiss'),
+    statuses: match('[data-pcie-check-status]', 'pcieCheckStatus'),
+  };
+}
+
+function dismissPcieCheck(key: string): void {
+  pcieCheckState.dismiss(key);
+  refreshPcieCheckDom(key);
+  const container = pcieCheckContainer;
+  if (!container) return;
+  pcieCheckNodes(container, key).launches[0]?.focus();
+}
+
+function buildPcieCheckView(view: PcieCheckView): HTMLElement[] {
+  const primary = el('p', { class: 'pcie-check-primary' }, [
+    el('span', { text: view.primaryBefore }),
+    ...(view.linkText ? [el('span', { class: 'pcie-check-link', text: view.linkText })] : []),
+    ...(view.primaryAfter ? [el('span', { text: view.primaryAfter })] : []),
+  ]);
+  const detail = el('p', { class: 'pcie-check-detail', text: view.detail });
+  return [primary, detail];
+}
+
+function applyPcieCheckDom(container: HTMLElement, key: string): void {
+  const entry = pcieCheckState.get(key);
+  const nodes = pcieCheckNodes(container, key);
+  const loading = entry?.phase === 'loading';
+  for (const launch of nodes.launches) {
+    if (loading) launch.setAttribute('aria-disabled', 'true');
+    else launch.removeAttribute('aria-disabled');
+    launch.classList.toggle('is-loading', loading);
+  }
+  for (const status of nodes.statuses) {
+    status.textContent = '';
+    status.removeAttribute('aria-busy');
+  }
+  for (const result of nodes.results) result.replaceChildren();
+  for (const dismiss of nodes.dismisses) dismiss.hidden = true;
+  for (const row of nodes.rows) row.hidden = !entry;
+  if (!entry) return;
+  if (entry.phase === 'loading') {
+    for (const result of nodes.results) {
+      result.replaceChildren(
+        el('span', { class: 'pcie-check-spinner', 'aria-hidden': 'true' }),
+        el('span', { text: PCIE_CHECK_LOADING }),
+      );
+    }
+    for (const status of nodes.statuses) {
+      status.textContent = PCIE_CHECK_LOADING;
+      status.setAttribute('aria-busy', 'true');
+    }
+    return;
+  }
+  const view = entry.invalid || !entry.reply
+    ? invalidPcieCheckView(entry.reply?.source === 'mock' ? 'mock' : 'sysman')
+    : formatPcieCheckReply(entry.reply);
+  for (const result of nodes.results) result.replaceChildren(...buildPcieCheckView(view));
+  for (const dismiss of nodes.dismisses) dismiss.hidden = false;
+  for (const status of nodes.statuses) status.textContent = view.announcement;
+}
+
+function refreshPcieCheckDom(onlyKey?: string): void {
+  const container = pcieCheckContainer;
+  if (!container) return;
+  const keys = new Set<string>();
+  for (const node of container.querySelectorAll<HTMLElement>('[data-pcie-check-launch]')) {
+    const key = node.dataset.pcieCheckLaunch;
+    if (key) keys.add(key);
+  }
+  for (const key of keys) {
+    if (onlyKey && key !== onlyKey) continue;
+    applyPcieCheckDom(container, key);
+  }
+}
+
+async function runPcieCheck(device: PcieCheckDeviceSource): Promise<void> {
+  const key = pcieCheckKey(device);
+  if (!key) return;
+  // A second activation while loading is a handler no-op; the button stays
+  // focusable with aria-disabled and never uses the disabled attribute.
+  if (pcieCheckState.get(key)?.phase === 'loading') return;
+  const request = pcieCheckState.begin(device);
+  if (!request) return;
+  refreshPcieCheckDom(key);
+  try {
+    const reply = await api.pcieCheckLink(request);
+    const current = pcieCheckContext ? pcieCheckCurrentDevice(pcieCheckContext, key) : null;
+    const outcome = pcieCheckState.apply(reply, current);
+    if (outcome.outcome === 'applied' || outcome.outcome === 'invalid' || outcome.outcome === 'stale') {
+      refreshPcieCheckDom(key);
+    }
+  } catch {
+    if (pcieCheckState.fail(key, request.generation)) refreshPcieCheckDom(key);
+  }
+}
+
+function pcieCheckLaunch(device: PcieCheckDeviceSource | null | undefined): HTMLElement[] {
+  if (!pcieCheckEligible(device)) return [];
+  const eligible = device as PcieCheckDeviceSource;
+  const key = pcieCheckKey(eligible);
+  if (!key) return [];
+  const icon = svgEl('svg', {
+    viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor',
+    'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+    'aria-hidden': 'true', focusable: 'false',
+  });
+  icon.append(svgEl('path', { d: 'M9 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z' }));
+  icon.append(svgEl('path', { d: 'M9 8h6M9 12h6M9 16h3' }));
+  const button = el('button', {
+    class: 'pcie-check-launch', type: 'button', title: PCIE_CHECK_LABEL,
+    'aria-label': PCIE_CHECK_LABEL, dataset: { pcieCheckLaunch: key },
+    onClick: (event: Event) => { event.stopPropagation(); void runPcieCheck(eligible); },
+    onKeydown: (event: Event) => {
+      if ((event as KeyboardEvent).key !== 'Escape') return;
+      if (pcieCheckState.get(key)?.phase !== 'result') return;
+      event.preventDefault();
+      dismissPcieCheck(key);
+    },
+  }, [icon]);
+  return [button];
+}
+
+function pcieCheckStatusRegion(device: PcieCheckDeviceSource): HTMLElement {
+  const key = pcieCheckKey(device) ?? '';
+  return el('div', {
+    class: 'sr-only pcie-check-status', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true',
+    dataset: { pcieCheckStatus: key },
+  });
+}
+
+function pcieCheckResultRow(device: PcieCheckDeviceSource): HTMLElement {
+  const key = pcieCheckKey(device) ?? '';
+  const result = el('div', { class: 'pcie-check-result', dataset: { pcieCheckResult: key } });
+  const dismiss = el('button', {
+    class: 'pcie-check-dismiss', type: 'button', text: 'Dismiss',
+    'aria-label': 'Dismiss PCIe link result', hidden: true, dataset: { pcieCheckDismiss: key },
+    onClick: (event: Event) => { event.stopPropagation(); dismissPcieCheck(key); },
+  });
+  const row = el('div', { class: 'pcie-check-row', hidden: true, dataset: { pcieCheckRow: key } }, [result, dismiss]);
+  row.addEventListener('keydown', (event) => {
+    if ((event as KeyboardEvent).key !== 'Escape') return;
+    event.preventDefault();
+    dismissPcieCheck(key);
+  });
+  return row;
+}
+
+function pcieCheckSupplement(device: PcieCheckDeviceSource | null | undefined): HTMLElement[] {
+  if (!pcieCheckEligible(device)) return [];
+  const eligible = device as PcieCheckDeviceSource;
+  return [pcieCheckStatusRegion(eligible), pcieCheckResultRow(eligible)];
+}
+
 type IntelDownloadStatus = { downloaded: boolean; sizeBytes: number | null };
 type IntelDashboardApi = {
   intelDriverDownloadStatus(kind: IntelDriverKind, version: string): Promise<IntelDownloadStatus>;
@@ -878,7 +1062,17 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       ...(rgbIconVisibleFor(device) ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
     ]),
     el('div', { class: 'card-body kv-grid' }, [
-      el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: displayName })]),
+      // ONE direct value span: the supporting-grid rule places every direct
+      // span of a .kv row in the same grid cell, so the name and its PCIe
+      // suffix must share a single wrapper instead of overlapping.
+      el('div', { class: 'kv', 'data-label': 'GPU' }, [
+        el('span', { class: 'kv-gpu-identity' }, [
+          el('span', { class: 'kv-gpu-name', text: displayName }),
+          ...pcieNameSuffix(pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers), device.integrated === true),
+          ...pcieCheckLaunch(device),
+        ]),
+      ]),
+      ...pcieCheckSupplement(device),
       ...(driverRow ? [driverRow] : []),
       el('div', { class: 'kv', 'data-label': 'Board Partner' }, [el('span', {
         class: aib ? undefined : 'text-unknown',
@@ -906,6 +1100,21 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
         : []),
     ]),
   ]);
+}
+
+/** The inline PCIe suffix beside the GPU name, styled exactly like the CPU's
+ *  live-frequency span (mono, accent, 650). An unread link is '-' on a
+ *  discrete GPU and omitted on a proven integrated one; nothing is fabricated. */
+function pcieNameSuffix(lookup: PcieLookup, integrated: boolean): HTMLElement[] {
+  const text = formatPcieLink(lookup.link);
+  if (text) {
+    const description = pcieLinkTooltip(lookup.link) ?? text;
+    return [el('span', { class: 'kv-pcie-link', text, title: description, 'aria-label': description })];
+  }
+  // Neutral reason only: a join failure is never blamed on Windows, and no
+  // value is fabricated.
+  const unknown = pcieUnknownText(lookup.reason);
+  return integrated ? [] : [el('span', { class: 'kv-pcie-link', text: '@ PCIe -', title: unknown, 'aria-label': unknown })];
 }
 
 function sharedMemoryBytesOf(
@@ -1090,12 +1299,15 @@ export const dashboardPage: Page = {
 
   render(container: HTMLElement, ctx: PageContext) {
     lastSig = currentSig(ctx);
+    pcieCheckContainer = container;
+    pcieCheckContext = ctx;
     const s = ctx.store.get();
     // Dashboard is an inventory view in multi-GPU mode. Focus selection stays
     // on Tuning/Graphics; GPU cards, their numbers, the hero and the Live
     // Monitoring badge all come from ONE enumeration (pure/dashboard.ts).
     const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
     const dashboardDevices = gpuOrder.devices;
+    pcieCheckState.prune(dashboardDevices);
     const activeDashboardDevice = gpuOrder.selected;
     const activeDashboardKey = activeDashboardDevice ? dashboardDeviceKey(activeDashboardDevice) : null;
     const device = dashboardDevices[0] ?? null;
@@ -1232,7 +1444,14 @@ export const dashboardPage: Page = {
                 // M4-I (D3)/M17d: the no-Intel branch renders the real OS
                 // and vendor rows, with every unavailable field honest.
                 el('div', { class: 'card-body kv-grid' }, [
-                  el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: s.osGpu?.name ?? '-' })]),
+                  el('div', { class: 'kv', 'data-label': 'GPU' }, [
+                    el('span', { class: 'kv-gpu-identity' }, [
+                      el('span', { class: 'kv-gpu-name', text: s.osGpu?.name ?? '-' }),
+                      ...pcieNameSuffix(pcieLinkLookupForIdentity(s.osGpu, s.sysinfo?.videoControllers), device?.integrated === true),
+                      ...pcieCheckLaunch(device),
+                    ]),
+                  ]),
+                  ...pcieCheckSupplement(device),
                   el('div', { class: 'kv', 'data-label': 'Board Partner' }, [
                     el('span', {
                       class: osAib ? undefined : 'text-unknown',
@@ -1277,11 +1496,15 @@ export const dashboardPage: Page = {
         renderDashboardLastSessionCard(),
       ]),
     );
+    refreshPcieCheckDom();
   },
 
   leave() {
     clearIntelDriverNotices();
     clearLastSessionTimer();
+    pcieCheckState.clear();
+    pcieCheckContainer = null;
+    pcieCheckContext = null;
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

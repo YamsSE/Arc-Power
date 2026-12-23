@@ -70,6 +70,22 @@ fn native_mock_smoke() {
     assert_eq!(health["backend"], json!("mock"));
     assert_eq!(health["igclLoaded"], json!(true));
 
+    // 6a. one-shot PCIe driver check - honest unsupported, no driver load.
+    let pcie = call(&store, "pcie:check-link", json!([{
+        "v": 1,
+        "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "bdf": {"domain": null, "bus": 3, "device": 0, "function": 0},
+        "vendorId": 32902, "deviceId": 57867,
+        "driverVersion": "32.0.101.9263", "generation": 1
+    }]));
+    assert_eq!(pcie["v"], json!(1));
+    assert_eq!(pcie["kind"], json!("unsupported"));
+    assert_eq!(pcie["reason"], json!("missing-symbol"));
+    assert_eq!(pcie["source"], json!("mock"));
+    assert_eq!(pcie["target"]["generation"], json!(1));
+    assert!(pcie.get("current").is_none());
+
     // 7. close - dropping the store releases its locks and files.
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();

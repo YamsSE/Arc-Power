@@ -1024,6 +1024,23 @@ fn settle_stock(
     Ok(StockVerdict::Stock)
 }
 
+/// The one approved A770 fan recovery exception: after a successful driver
+/// reset, a fan mode left on curve/fixed can be the ONLY remaining mismatch.
+/// This requires A770 PCI 0x56a0, a controllable fan, a readable non-auto fan
+/// mode, and a full stock proof of every other supported control (VF
+/// included) once fan is assumed auto. It decides nothing about writes.
+fn sole_fan_curve_mismatch(t: &RecoveryTarget, witness: &RecoveryWitness, state: &Value) -> bool {
+    if t.fingerprint().pci_device_id != 0x56a0 { return false; }
+    if witness.fan != FanSupport::Supported
+        || !matches!(witness.control("fan"), Some(ControlRead::Supported { .. })) {
+        return false;
+    }
+    if !matches!(state.get("fanMode").and_then(Value::as_str), Some("curve" | "fixed")) { return false; }
+    let mut fan_auto = state.clone();
+    if let Some(map) = fan_auto.as_object_mut() { map.insert("fanMode".into(), json!("auto")); }
+    witness.prove(&fan_auto, t.device_key()) == StockVerdict::Stock
+}
+
 /// Drive the target back to stock and prove it from the read-back.
 ///
 /// Order is fixed: evidence, prove, and only when the state is not stock
@@ -1079,7 +1096,40 @@ pub fn restore_stock(
                         }
                     }
                     StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
-                    StockVerdict::NotStock(reason) => last = reason,
+                    StockVerdict::NotStock(reason) => {
+                        // Every path below returns, so this guarded patch can
+                        // run at most once per restore.
+                        if sole_fan_curve_mismatch(t, &witness, &state) {
+                            // Revalidate immediately before the one patch: the
+                            // exception writes only to the target it proved.
+                            revalidate_with(hw, t)?;
+                            match hw.patch_reset(t, &json!({"fanMode": "auto"})) {
+                                Ok(_) => {}
+                                Err(error) => return Err(format!(
+                                    "recovery: the driver reset succeeded, but the guarded fan Auto patch failed: {error}; the GPU may be partly reset and the fan state is unverified"
+                                )),
+                            }
+                            // The setter's own reply is not proof. One fresh
+                            // same-target read must prove the complete stock
+                            // state before the normal confirmation settle.
+                            revalidate_with(hw, t)?;
+                            let after = hw.read_state(t)?;
+                            match witness.prove(&after, t.device_key()) {
+                                StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness)? {
+                                    StockVerdict::Stock => return settle_stock(hw, t, &witness),
+                                    StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
+                                    StockVerdict::NotStock(reason) => return Err(format!(
+                                        "recovery: the confirmation read after the fan Auto patch did not prove stock ({reason}); the GPU may be partly reset"
+                                    )),
+                                },
+                                StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
+                                StockVerdict::NotStock(reason) => return Err(format!(
+                                    "recovery: the fan Auto patch did not prove full stock ({reason}); the GPU may be partly reset"
+                                )),
+                            }
+                        }
+                        last = reason;
+                    }
                 }
             }
             Err(format!(
@@ -1554,14 +1604,18 @@ mod tests {
     const LUID_B: &str = "0x00000002:0x00000002";
 
     fn recovery_row(id: u64, bus: u32, luid: &str) -> Value {
+        recovery_row_for_device(id, bus, luid, 0xe20b, "Intel Arc B580")
+    }
+
+    fn recovery_row_for_device(id: u64, bus: u32, luid: &str, pci_device: u32, name: &str) -> Value {
         json!({
             "id": id,
-            "name": "Intel Arc B580",
+            "name": name,
             "pciVendorId": "0x00008086",
-            "pciDeviceId": "0x0000e20b",
+            "pciDeviceId": format!("0x{pci_device:08x}"),
             "bdf": {"bus": bus, "device": 0, "function": 0},
             "luid": luid,
-            "deviceKey": format!("pci:0x00008086:0x0000e20b@{bus}:0.0"),
+            "deviceKey": format!("pci:0x00008086:0x{pci_device:08x}@{bus}:0.0"),
             "backendKind": "igcl",
         })
     }
@@ -1576,9 +1630,12 @@ mod tests {
         reset_state: Value,
         reset: DriverReset,
         swap_after_evidence: Option<Vec<Value>>,
+        swap_after_reset: Option<Vec<Value>>,
         read_states: Mutex<Vec<Value>>,
         /// What a patch write leaves behind; `None` leaves `reset_state`.
         patch_state: Mutex<Option<Value>>,
+        /// A patch that fails before changing anything.
+        patch_error: Option<String>,
         patch_applied: AtomicBool,
         stock_proven_calls: AtomicUsize,
     }
@@ -1600,8 +1657,10 @@ mod tests {
                 reset_state: stock,
                 reset: DriverReset::Reset,
                 swap_after_evidence: None,
+                swap_after_reset: None,
                 read_states: Mutex::new(Vec::new()),
                 patch_state: Mutex::new(None),
+                patch_error: None,
                 patch_applied: AtomicBool::new(false),
                 stock_proven_calls: AtomicUsize::new(0),
             }
@@ -1662,6 +1721,9 @@ mod tests {
             match self.reset {
                 DriverReset::Reset => {
                     self.writes.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rows) = &self.swap_after_reset {
+                        *self.rows.lock().expect("fake rows") = rows.clone();
+                    }
                     Ok(DriverReset::Reset)
                 }
                 DriverReset::Unavailable => Ok(DriverReset::Unavailable),
@@ -1676,6 +1738,7 @@ mod tests {
             }));
             self.writes.fetch_add(1, Ordering::SeqCst);
             self.patch_applied.store(true, Ordering::SeqCst);
+            if let Some(error) = &self.patch_error { return Err(error.clone()); }
             if let Some(state) = self.patch_state.lock().expect("fake patch state").clone() {
                 return Ok(state);
             }
@@ -1798,6 +1861,153 @@ mod tests {
                 .all(|entry| entry["step"] != json!("driver_reset")),
             "a stock target must not reset"
         );
+    }
+
+    #[test]
+    fn a770_successful_driver_reset_patches_only_the_sole_fan_curve_mismatch_then_reproves_stock() {
+        let row = recovery_row_for_device(1, 3, LUID_A, 0x56a0, "Intel Arc A770 Graphics");
+        let key = row["deviceKey"].as_str().unwrap();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], key).unwrap();
+        let expected = target.expected_target();
+        let mut hardware = FakeHardware::new(&row);
+        hardware.evidence.witness.fan = FanSupport::Supported;
+        hardware.evidence.witness.controls.insert("fan", ControlRead::Supported { default: Some(0.0) });
+        hardware.evidence.state["fanMode"] = json!("curve");
+        hardware.reset_state["fanMode"] = json!("curve");
+        let mut patched = hardware.reset_state.clone();
+        patched["fanMode"] = json!("auto");
+        *hardware.patch_state.lock().unwrap() = Some(patched);
+
+        let proof = restore_stock(&hardware, &target).unwrap();
+        assert_eq!(proof, StockVerdict::Stock);
+        assert_eq!(hardware.writes(), 2, "one driver reset and at most one fan patch");
+        let patch = hardware.entry_for("patch_reset");
+        assert_eq!(patch["settings"], json!({"fanMode":"auto"}),
+            "the exception writes only fan Auto, never a second full reset patch");
+        assert_eq!(patch["target"], expected, "the patch remains bound to the resolved A770 identity");
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 1,
+            "only the independent full-stock proof releases the stock latch");
+    }
+
+    fn a770_fan_setup(state: &str) -> (FakeHardware, RecoveryTarget) {
+        let row = recovery_row_for_device(1, 3, LUID_A, 0x56a0, "Intel Arc A770 Graphics");
+        let target = RecoveryTarget::resolve_in(&[row.clone()], row["deviceKey"].as_str().unwrap()).unwrap();
+        let mut hardware = FakeHardware::new(&row);
+        hardware.evidence.witness.fan = FanSupport::Supported;
+        hardware.evidence.witness.controls.insert("fan", ControlRead::Supported { default: Some(0.0) });
+        hardware.evidence.state["fanMode"] = json!(state);
+        hardware.reset_state["fanMode"] = json!(state);
+        (hardware, target)
+    }
+
+    #[test]
+    fn a770_fan_patch_error_is_truthful_and_never_retried_or_rolled_back() {
+        let (mut hardware, target) = a770_fan_setup("curve");
+        hardware.patch_error = Some("the driver refused the fan write".into());
+        let error = restore_stock(&hardware, &target).unwrap_err();
+        assert!(error.contains("guarded fan Auto patch failed"), "{error}");
+        assert!(error.contains("partly reset"), "{error}");
+        assert_eq!(hardware.writes(), 2, "one driver reset, one fan patch attempt");
+        let seen = hardware.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|entry| entry["step"] == "patch_reset").count(), 1,
+            "at most one fan patch");
+        assert_eq!(seen.iter().filter(|entry| entry["step"] == "driver_reset").count(), 1,
+            "no rollback or retry reset");
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 0,
+            "an unproven patch never releases the stock latch");
+    }
+
+    #[test]
+    fn a770_fan_patch_readback_is_independent_and_not_retried() {
+        for (fan_after_patch, reason) in [(Some("curve"), "fan mode is curve"), (None, "unreadable")] {
+            let (hardware, target) = a770_fan_setup("curve");
+            let mut patched = hardware.reset_state.clone();
+            match fan_after_patch {
+                Some(mode) => patched["fanMode"] = json!(mode),
+                None => { patched.as_object_mut().unwrap().remove("fanMode"); }
+            }
+            *hardware.patch_state.lock().unwrap() = Some(patched);
+            let error = restore_stock(&hardware, &target).unwrap_err();
+            assert!(error.contains("did not prove full stock"), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("partly reset"), "{error}");
+            assert_eq!(hardware.writes(), 2);
+            assert_eq!(hardware.seen.lock().unwrap().iter()
+                .filter(|entry| entry["step"] == "patch_reset").count(), 1);
+            assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a770_fan_patch_failed_confirmation_is_not_reported_as_success() {
+        let (hardware, target) = a770_fan_setup("curve");
+        let curve = hardware.reset_state.clone();
+        let mut auto = curve.clone();
+        auto["fanMode"] = json!("auto");
+        *hardware.patch_state.lock().unwrap() = Some(auto.clone());
+        hardware.read_states.lock().unwrap().extend([curve.clone(), auto, curve]);
+        let error = restore_stock(&hardware, &target).unwrap_err();
+        assert!(error.contains("confirmation"), "{error}");
+        assert!(error.contains("partly reset"), "{error}");
+        assert_eq!(hardware.writes(), 2);
+        assert_eq!(hardware.seen.lock().unwrap().iter()
+            .filter(|entry| entry["step"] == "patch_reset").count(), 1);
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 0,
+            "a failed confirmation read must not release the latch");
+    }
+
+    #[test]
+    fn fan_curve_patch_is_not_attempted_for_other_stock_mismatches_or_other_gpus() {
+        let a770 = recovery_row_for_device(1, 3, LUID_A, 0x56a0, "Intel Arc A770 Graphics");
+        let mut other_mismatch = FakeHardware::new(&a770);
+        other_mismatch.evidence.witness.fan = FanSupport::Supported;
+        other_mismatch.evidence.witness.controls.insert("fan", ControlRead::Supported { default: Some(0.0) });
+        other_mismatch.reset_state["fanMode"] = json!("curve");
+        other_mismatch.reset_state["powerLimitW"] = json!(99.0);
+        let target = RecoveryTarget::resolve_in(&[a770.clone()], a770["deviceKey"].as_str().unwrap()).unwrap();
+        assert!(restore_stock(&other_mismatch, &target).is_err());
+        assert_eq!(other_mismatch.writes(), 1, "a non-fan mismatch blocks the special patch");
+        assert!(other_mismatch.seen.lock().unwrap().iter().all(|entry| entry["step"] != "patch_reset"));
+
+        let b580 = recovery_row(1, 3, LUID_A);
+        let mut wrong_gpu = FakeHardware::new(&b580);
+        wrong_gpu.evidence.witness.fan = FanSupport::Supported;
+        wrong_gpu.evidence.witness.controls.insert("fan", ControlRead::Supported { default: Some(0.0) });
+        wrong_gpu.reset_state["fanMode"] = json!("curve");
+        let target = RecoveryTarget::resolve_in(&[b580.clone()], KEY_A).unwrap();
+        assert!(restore_stock(&wrong_gpu, &target).is_err());
+        assert_eq!(wrong_gpu.writes(), 1, "the A770 exception does not widen to B580");
+        assert!(wrong_gpu.seen.lock().unwrap().iter().all(|entry| entry["step"] != "patch_reset"));
+    }
+
+    #[test]
+    fn unsupported_a770_fan_keeps_the_existing_no_fan_write_proof() {
+        let row = recovery_row_for_device(1, 3, LUID_A, 0x56a0, "Intel Arc A770 Graphics");
+        let target = RecoveryTarget::resolve_in(&[row.clone()], row["deviceKey"].as_str().unwrap()).unwrap();
+        let mut hardware = FakeHardware::new(&row);
+        hardware.evidence.witness.fan = FanSupport::Unsupported;
+        hardware.evidence.witness.controls.insert("fan", ControlRead::Unsupported);
+        hardware.reset_state["fanMode"] = json!("curve");
+        assert_eq!(restore_stock(&hardware, &target).unwrap(), StockVerdict::Stock,
+            "unsupported fan state does not create a new write requirement");
+        assert_eq!(hardware.writes(), 1, "driver reset only; no unsupported fan patch");
+        assert!(hardware.seen.lock().unwrap().iter().all(|entry| entry["step"] != "patch_reset"));
+    }
+
+    #[test]
+    fn a_target_change_after_driver_reset_blocks_the_fan_patch() {
+        let row = recovery_row_for_device(1, 3, LUID_A, 0x56a0, "Intel Arc A770 Graphics");
+        let other = recovery_row_for_device(0, 3, LUID_B, 0x56a0, "Intel Arc A770 Graphics");
+        let target = RecoveryTarget::resolve_in(&[row.clone()], row["deviceKey"].as_str().unwrap()).unwrap();
+        let mut hardware = FakeHardware::new(&row);
+        hardware.evidence.witness.fan = FanSupport::Supported;
+        hardware.evidence.witness.controls.insert("fan", ControlRead::Supported { default: Some(0.0) });
+        hardware.reset_state["fanMode"] = json!("curve");
+        hardware.swap_after_reset = Some(vec![other]);
+        let error = restore_stock(&hardware, &target).unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        assert_eq!(hardware.writes(), 1, "only the already-successful whole-device reset ran");
+        assert!(hardware.seen.lock().unwrap().iter().all(|entry| entry["step"] != "patch_reset"));
     }
 
     #[test]

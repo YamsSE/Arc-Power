@@ -1,0 +1,291 @@
+{
+  "cases": [
+    {
+      "name": "uncorroborated-gen1x1",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "uncorroborated-gen1x1"
+        }
+      },
+      "evidence": {
+        "selection": {
+          "currentSpeed": 1,
+          "currentWidth": 1,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "endpoint",
+          "endpoint": true,
+          "reason": "uncorroborated-gen1x1"
+        },
+        "reason": "uncorroborated-gen1x1"
+      },
+      "expected": {
+        "reason": "unconfirmed-gen1x1",
+        "link": null,
+        "format": null,
+        "unknownFragment": "unconfirmed Gen1 x1"
+      }
+    },
+    {
+      "name": "invalid-type-or-size",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "invalid-type-or-size"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "invalid-type-or-size"
+      },
+      "expected": {
+        "reason": "invalid",
+        "link": null,
+        "format": null,
+        "unknownFragment": "invalid"
+      }
+    },
+    {
+      "name": "max-only",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "max-only"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "max-only"
+      },
+      "expected": {
+        "reason": "max-only",
+        "link": null,
+        "format": null,
+        "unknownFragment": "Only the maximum"
+      }
+    },
+    {
+      "name": "no-pci-link",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "no-pci-link"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "no-pci-link"
+      },
+      "expected": {
+        "reason": "no-link",
+        "link": null,
+        "format": null,
+        "unknownFragment": "did not report a usable"
+      }
+    },
+    {
+      "name": "complete",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "complete"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "complete"
+      },
+      "expected": {
+        "reason": "no-link",
+        "link": null,
+        "format": null,
+        "unknownFragment": "did not report a usable"
+      }
+    },
+    {
+      "name": "traversal-limit",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "traversal-limit"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "traversal-limit"
+      },
+      "expected": {
+        "reason": "no-link",
+        "link": null,
+        "format": null,
+        "unknownFragment": "did not report a usable"
+      }
+    },
+    {
+      "name": "valid-link",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "endpoint",
+          "endpoint": true
+        }
+      },
+      "evidence": {
+        "selection": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "endpoint",
+          "endpoint": true
+        },
+        "reason": "complete"
+      },
+      "expected": {
+        "reason": "matched",
+        "link": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "endpoint",
+          "endpoint": true
+        },
+        "format": "@ PCIe 4.0 x8",
+        "tooltip": "Current: PCIe 4.0 x8; max: PCIe 4.0 x16. Last system-info snapshot; the link may downtrain at idle and is not polled live.",
+        "unknownFragment": null
+      }
+    },
+    {
+      "name": "ancestor-link",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "parent",
+          "endpoint": false
+        }
+      },
+      "evidence": {
+        "selection": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "parent",
+          "endpoint": false
+        },
+        "reason": "complete"
+      },
+      "expected": {
+        "reason": "matched",
+        "link": {
+          "currentSpeed": 4,
+          "currentWidth": 8,
+          "maxSpeed": 4,
+          "maxWidth": 16,
+          "source": "parent",
+          "endpoint": false
+        },
+        "format": "@ PCIe 4.0 x8",
+        "tooltipFragment": "reported by parent (ancestor link may differ from the GPU endpoint)",
+        "unknownFragment": null
+      }
+    },
+    {
+      "name": "legacy-pcieReason",
+      "legacy": true,
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcieReason": "uncorroborated-gen1x1"
+      },
+      "evidence": null,
+      "expected": {
+        "reason": "unconfirmed-gen1x1",
+        "link": null,
+        "format": null,
+        "unknownFragment": "unconfirmed Gen1 x1"
+      }
+    }
+  ]
+}

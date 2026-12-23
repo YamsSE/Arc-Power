@@ -652,6 +652,111 @@ The interactive `reset-to-defaults` is exactly that call, so it carries no
 policy, no identity resolution and no stock comparison of its own, and it fails
 closed when the admission is refused or the proof is `Unprovable`.
 
+#### A380 guarded V1 power exception
+
+The A380 (Intel DG2 PCI device 0x56a5) is the only device allowed above its raw
+V2 power maximum, and only through the bundled 2023 V1 runtime:
+
+- The raw DriverStore V2 range (same device, W units) is the witness. A request
+  at or below its maximum stays on the ordinary V2 path.
+- Above that maximum, the request must be in Advanced OC mode with an accepted
+  waiver, on the raw min/step grid, and at most the anchored policy ceiling
+  min + floor((75 - min) / step) * step. The raw maximum selects V1; it does
+  not cap the ceiling. Stock A380 rows keep their 66 W / 90 C limits.
+- Physical identity is proved in two places. ApplyIdentity (vendor/device/BDF/
+  LUID, no domain) stays the selected-target proof, and ctlPciGetProperties on
+  the SAME V2 adapter handle supplies the complete domain/bus/device/function.
+  The V1 session is then re-enumerated completely, every V1 row must answer
+  ctlPciGetProperties, and exactly one row must match vendor/device and the
+  full address. A BDF duplicated across domains, a missing export, a failed or
+  malformed query, an incomplete enumeration, a PCI-only fallback or a moved
+  handle is a refusal with no setter. LUID only corroborates; it never selects.
+- This full proof runs at PREFLIGHT, before the legacy waiver and before any
+  legacy write, for every A380 V1 exception - not only when the historical
+  selector reports a PCI-only fallback. The index it proves is the one the
+  early waiver and the initial dispatch use; a zeroed v0 adapter BDF is never
+  treated as evidence. The real 2023 runtime's ctlPciGetProperties behavior on
+  A380 hardware remains unverified: when the export is missing or its answer
+  is unusable the apply is refused with no write, and no fallback is taken.
+- After re-enumeration the bound V1 index is rebound for every later legacy
+  operation in the same apply, and the waiver is re-established when the index
+  moved. A failed rebind refuses the remaining legacy writes.
+- The write is one exact V1 setter after a before-image read, followed by one
+  independent same-target read-back. There is no retry, rollback, PL2 claim or
+  broker fallback; setter and read-back failures report that driver state may
+  have changed.
+
+#### A770 fan Auto recovery after a proven reset
+
+On the A770 (PCI 0x56a0) a successful whole-device driver reset can leave the
+fan on curve. Only then, and only when the fan is the sole remaining mismatch
+(every other supported control, VF included, proves stock with fan assumed
+auto) and the fan is controllable, the transaction sends ONE target-bound
+fanMode auto patch through the existing guarded recovery apply. The patch reply
+is not proof: an independent same-target read plus the normal confirmation must
+prove the complete stock state before the profile step. A failed or unproven
+patch fails closed with a "may be partly reset" report and never retries, rolls
+back or applies a profile. When the driver exports no whole-device reset, the
+existing per-control patch path is unchanged.
+
+#### One-shot read-only PCIe driver check
+
+The Dashboard's explicit "Check PCIe link with the Intel driver (one-time read)"
+control is read-only and unadmitted. The explicit click is the user's consent
+for this one read-only query; no automated path (boot, timer, polling, refresh,
+focus/hover, device switch or test) invokes it. It never acquires
+`process_tuning_admissions` or a tuning write guard, never enters
+recovery/apply queues, and never polls. Each activation resolves one unique
+physical adapter (unique OS PNP identity, matching vendor/device, then a unique
+Sysman PCI device at the full domain/bus/device/function: an explicitly
+supplied domain must match the full address, otherwise exactly one device
+across all domains must match; nonzero BDF; duplicates, zero and unreadable BDF
+fail closed) and spawns one fresh
+named OS thread that owns its own PCI-only Sysman session and performs at most
+one `zesDevicePciGetState`. The IPC handler waits off the async runtime
+thread with a fixed 3 s bound. On timeout the reply says still running and was
+not cancelled; the worker is detached without joining, freeing or unloading,
+and a later explicit request may start a fresh worker. The UI keeps that
+still-running wording (it offers no Try again), and a busy reply states that no
+second driver read was started. There is no static or global query worker and
+no query worker in orderly shutdown.
+
+The binding uses the official Level Zero `zes_pci_state_t` ABI: 48 bytes,
+align 8, stype 0x17, status at 16, qualityIssues at 20, stabilityIssues at 24,
+speed`{gen@32,width@36,maxBandwidth@40}`, with null pNext and the exported
+`zesDevicePciGetState` symbol validated as optional. The echoed stype, known
+status values, flag masks/consistency and speed values (`-1` unknown; other
+negatives invalid) are validated; `maxBandwidth` is never used. A successful
+`LINK_ERROR` is a status observation, not a call failure. The maximum from
+`zesDevicePciGetProperties` stays separate from the current link and is never
+promoted to current; uncorroborated Gen1 x1 is not shown as a link. Missing
+export or unsupported results are reported honestly unavailable, never as a
+link; the existing SetupAPI/OS metadata path is unchanged and the B580's
+1x1/1x1 default remains honest unavailable.
+
+Accepted residual risk: a never-returning `zesDevicePciGetState` call may
+overlap a concurrent whole-device reset or write (including an interactive
+IGCL reset). Published Level Zero documentation guarantees simultaneous threads
+only for the same function, not same-handle cross-API concurrency; admission
+does not solve that because write/reset paths ignore admission and admission is
+a non-exclusive refcount. A zero-concurrency requirement would need a separate
+killable helper process; this design does not claim that and must not be
+weakened into claiming cancellation or clean bounded process exit.
+
+The renderer keeps one-shot snapshot wording and capture time, never labels the
+result live or real-time, and clears/replaces prior values on failure or a
+malformed/stale reply. Dismiss/Escape clear the per-device result and return
+focus to the trigger; a device or driver-identity change and Dashboard
+teardown clear it too, so no result crosses cards. The inline value beside the
+GPU name stays the OS snapshot current link - the driver maximum is never
+promoted to current. It never polls and has no refresh interval. The backend
+emits canonical nested `pcie.reason` (never top-level `pcieReason`); the
+renderer reads the canonical shape first and tolerates the deprecated
+top-level form only for version skew. All validation is fake/injected only;
+no test loads `ze_loader.dll`, creates a real Sysman session, starts a device
+provider, touches hardware or launches the app. The B580 driver's support for the PCI-state call remains
+unverified.
+
 ### Write fence and deadline
 
 The dedicated revert thread holds the process-wide write fence until the actual

@@ -210,11 +210,11 @@ async function resultRig(options = {}) {
     units: { core: unit, voltage: unit, pl: unit, vram: unit }, vfCurveDefault: baselineCurve };
   const selected = { coreOffsetMhz: null, voltOffsetMv: 20, powerLimitW: 150, vramMhz: null, vfCurve: requested };
   const status = { winner: null, baselineMeanMhz: 1500, voltageMeasured: true, profileSaved: false, profileActivated: false };
-  const state = { live: structuredClone(baseline), profiles: [], active: null, writes: [], journal: true,
-    reject: false, unreadableProfiles: false, failSave: false, failActivation: false, failJournal: false,
-    corruptRestore: false, activationCalls: 0, journalCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false,
+  const state = { live: structuredClone(baseline), profiles: [], active: null, deviceKey: 'gpu', writes: [], journal: true,
+    reject: false, rejectProfileValues: false, unreadableProfiles: false, failSave: false, failActivation: false, failJournal: false,
+    corruptRestore: false, activationCalls: 0, journalCalls: 0, recoveryCalls: 0, mode: 'stock', latched: false, selectedId: 1, flipAfterRead: false,
     refuseCaptureOnce: false, unstableAfterWrite: false };
-  const envelope = () => ({ profiles: structuredClone(state.profiles), settings: { activeProfileId: null, activeProfileIds: state.active ? { gpu: state.active } : {} } });
+  const envelope = () => ({ profiles: structuredClone(state.profiles), settings: { activeProfileId: null, activeProfileIds: state.active ? { [state.deviceKey ?? 'gpu']: state.active } : {} } });
   const api = {
     getCapabilities: async () => ({ ...caps, deviceKey: 'gpu', controls: { vfCurve: true } }),
     getCurrentSettings: async () => { const live = structuredClone(state.live); if (state.flipAfterRead) state.selectedId = 2; return live; },
@@ -224,6 +224,14 @@ async function resultRig(options = {}) {
     profilesActivateSnapshot: async p => { state.activationCalls++; if (!state.failActivation) state.active = p.id; return { message: 'not activated' }; },
     autoOcJournalClear: async () => { state.journalCalls++; if (state.failJournal) throw Error('journal failure'); state.journal = false; },
   };
+  if (options.withRecovery) {
+    api.recoveryTransaction = async () => {
+      state.recoveryCalls++;
+      state.live = { ...state.live, powerLimitW: 66, gpuVoltOffsetV: 0, gpuFreqOffsetMhz: 0 };
+      return { status: 'stock-proven', readBackProven: true, journal: 'none',
+        activeProfile: 'none', state: structuredClone(state.live) };
+    };
+  }
   const apply = async (patch) => {
     state.writes.push(structuredClone(patch));
     if (state.activateOnWrite) { state.profiles = [{ id: 'existing', name: 'Existing', deviceKey: 'gpu' }]; state.active = 'existing'; }
@@ -248,6 +256,13 @@ async function resultRig(options = {}) {
       } } } };
     }
     if (state.reject && patch.vfCurveSearchAdmission) { state.reject = false; return { result: { ok: true, perControl: { vfCurve: { ok: false, message: 'refused' } } } }; }
+    if (state.rejectProfileValues && (patch.powerLimitW !== undefined || patch.gpuVoltOffsetV !== undefined)) {
+      const perControl = Object.fromEntries(Object.keys(patch).map(k => [k, { ok: true, readBackEqual: true }]));
+      const refused = patch.powerLimitW !== undefined ? 'powerLimitW' : 'gpuVoltOffsetV';
+      perControl[refused] = { ok: false, errorCode: 'readback-unverified', stateMayHaveChanged: true,
+        message: 'The reset profile control may have changed but its read-back was not verified.' };
+      return { result: { ok: true, perControl } };
+    }
     if (state.rejectCore && patch.gpuFreqOffsetMhz === 100) return { result: { ok: true, perControl: { gpuFreqOffsetMhz: { ok: false } } } };
     if (state.rejectVram && patch.vramFreqOffsetGts === 10) return { result: { ok: true, perControl: { vramFreqOffsetGts: { ok: false } } } };
     if (state.restoreCleanupFailure && patch.vfCurve && !patch.vfCurveSearchAdmission && !patch.vfCurveResetToDefault) {
@@ -293,6 +308,56 @@ test('real deferred operations persist adopted readback and accurate status', as
   assert.match(r.status.winnerNote, /driver adjusted/);
   assert.equal(r.state.active, r.state.profiles[0].id);
   assert.deepEqual(r.state.writes[0].vfCurveBaseline, r.baselineCurve);
+});
+
+test('a proved A770 reset applies and verifies distinct saved power and voltage before profile activation', async () => {
+  const r = await resultRig({ withRecovery: true });
+  const key = 'pci:0x00008086:0x000056a0@3:0.0';
+  r.snapshot.deviceKey = key;
+  r.state.deviceKey = key;
+  r.snapshot.expectedTarget.deviceKey = key;
+  r.snapshot.expectedTarget.physicalTarget.pciDeviceId = '0x000056a0';
+  r.snapshot.caps.deviceName = 'Intel Arc A770 Graphics';
+  r.snapshot.caps.controls = { powerLimit: true, gpuVoltOffset: true, gpuFreqOffset: true };
+  r.snapshot.caps.ranges = { powerLimitW: { units: 'W', step: 1 }, gpuVoltOffsetV: { units: 'V', step: 0.001 } };
+  const reset = await r.ops.recoverStock({ deviceId: 1, deviceKey: key,
+    expectedTarget: r.snapshot.expectedTarget, journal: { phase: 'applying' } });
+  assert.equal(reset.ok, true, reset.message);
+  assert.equal(r.state.recoveryCalls, 1);
+  assert.deepEqual({ powerLimitW: r.state.live.powerLimitW, gpuVoltOffsetV: r.state.live.gpuVoltOffsetV },
+    { powerLimitW: 66, gpuVoltOffsetV: 0 }, 'the fake reset independently proves stock before profile apply');
+
+  const target = { coreOffsetMhz: 0, powerLimitW: 181, voltOffsetMv: -75, vramMhz: null, vfCurve: null };
+  const result = await r.ops.applyResult(r.snapshot, 'core', target, target, 'exact', null, () => {});
+  assert.equal(result.transaction.kind, 'success', result.transaction.message);
+  assert.deepEqual(r.state.writes[0], { gpuVoltOffsetV: -0.075, powerLimitW: 181 });
+  assert.deepEqual({ powerLimitW: r.state.live.powerLimitW, gpuVoltOffsetV: r.state.live.gpuVoltOffsetV },
+    { powerLimitW: 181, gpuVoltOffsetV: -0.075 }, 'per-control read-back verified both distinct saved values');
+  assert.deepEqual({ powerLimitW: r.state.profiles[0].settings.powerLimitW, gpuVoltOffsetV: r.state.profiles[0].settings.gpuVoltOffsetV },
+    { powerLimitW: 181, gpuVoltOffsetV: -0.075 });
+  assert.equal(r.state.active, r.state.profiles[0].id);
+});
+
+test('an uncertain A770 profile control after reset is not saved or reported as applied', async () => {
+  const r = await resultRig({ withRecovery: true });
+  const key = 'pci:0x00008086:0x000056a0@3:0.0';
+  r.snapshot.deviceKey = key;
+  r.state.deviceKey = key;
+  r.snapshot.expectedTarget.deviceKey = key;
+  r.snapshot.expectedTarget.physicalTarget.pciDeviceId = '0x000056a0';
+  r.snapshot.caps.controls = { powerLimit: true, gpuVoltOffset: true, gpuFreqOffset: true };
+  r.snapshot.caps.ranges = { powerLimitW: { units: 'W', step: 1 }, gpuVoltOffsetV: { units: 'V', step: 0.001 } };
+  const reset = await r.ops.recoverStock({ deviceId: 1, deviceKey: key,
+    expectedTarget: r.snapshot.expectedTarget, journal: { phase: 'applying' } });
+  assert.equal(reset.ok, true);
+  r.state.rejectProfileValues = true;
+  const target = { coreOffsetMhz: 0, powerLimitW: 181, voltOffsetMv: -75, vramMhz: null, vfCurve: null };
+  const result = await r.ops.applyResult(r.snapshot, 'core', target, target, 'exact', null, () => {});
+  assert.equal(result.transaction.kind, 'write-error');
+  assert.match(result.transaction.message, /powerLimitW/);
+  assert.equal(r.state.profiles.length, 0, 'uncertain settings never become an active saved profile');
+  assert.equal(r.state.active, null);
+  assert.equal(r.state.journal, true, 'the recovery record remains when apply is uncertain');
 });
 
 test('a pre-write capture refusal is re-captured and retried once', async () => {

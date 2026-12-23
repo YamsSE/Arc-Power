@@ -38,9 +38,9 @@ import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } 
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { controlDisplay, controlDisplayRange, controlValueToDisplay, formatValue, snapToRange } from '../pure/slider.ts';
-import { normalizeBattlemageProfileSettings } from '../pure/profile-compat.ts';
+import { applyProfileOnce, verifiedStockResetForProfile } from '../pure/profile-load.ts';
+export { profileSettingsForCapabilities } from '../pure/profile-load.ts';
 import { isValidNativeVfCurve } from '../pure/vf-curve.ts';
-import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
@@ -578,22 +578,6 @@ export function settingsSummary(settings: Settings, caps: Capabilities | null, p
 /** Keep a saved profile's fan payload compatible with the focused physical
  * adapter. Scalar tuning values remain loadable when only the fan surface is
  * unsupported or exposes a different set of modes. */
-export function profileSettingsForCapabilities(settings: Settings, caps: Capabilities | null, currentState: DeviceState | null = null): Settings {
-  const out = normalizeBattlemageProfileSettings(settings, caps, currentState);
-  const fanKeys = ['fanMode', 'fanCurve', 'fixedFanPct'] as const;
-  if (caps?.fan?.canControl !== true) {
-    for (const key of fanKeys) delete out[key];
-    return out;
-  }
-  const requestedMode = settings.fanMode ?? (settings.fanCurve ? 'curve' : null);
-  if (requestedMode && !caps.fan.modes.includes(requestedMode)) {
-    for (const key of fanKeys) delete out[key];
-    return out;
-  }
-  if (settings.fanCurve && !caps.fan.modes.includes('curve')) delete out.fanCurve;
-  if (settings.fixedFanPct !== undefined && !caps.fan.modes.includes('fixed')) delete out.fixedFanPct;
-  return out;
-}
 
 function artworkTile(artwork: string | undefined, label: string, className = ''): HTMLElement {
   const isDataArtwork = isDataImage(artwork, MAX_GAME_ARTWORK_DATA_LENGTH);
@@ -2327,10 +2311,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // saved VF curve, and the apply is a clean two-step transaction.
       if (!tuningStateIsStock(targetState, targetCaps)) {
         toast('info', 'Resetting to stock before applying…', p.name);
-        let reset: Awaited<ReturnType<typeof api.resetToDefaults>> | null = null;
-        try { reset = await api.resetToDefaults(targetDeviceId); } catch { reset = null; }
-        const resetState = reset?.state ?? null;
-        if (!resetState || !tuningStateIsStock(resetState, targetCaps)) {
+        const resetState = await verifiedStockResetForProfile({
+          deviceId: targetDeviceId, caps: targetCaps, state: targetState,
+          isStock: tuningStateIsStock, resetToDefaults: api.resetToDefaults,
+        });
+        if (!resetState) {
           toast('error', 'Profile not applied',
             'The reset to stock could not be verified; no profile settings were written.');
           return;
@@ -2339,24 +2324,18 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         before = resetState;
       }
       for (;;) {
-        const current = await api.profilesList();
-        if (!profileLoadIsCurrent(p, current.profiles)) {
-          toast('warn', 'Profile changed or has duplicate IDs', 'Refresh the profile list and resolve duplicate IDs before loading.');
-          return;
-        }
         // M4O: { profileApply: true } keeps saved profiles independent of the
         // interactive OC-mode gate; runtime capability refusals still surface
         // as per-control error toasts.
-        const settingsToApply = profileSettingsForCapabilities(p.settings, targetCaps, targetState);
-        // Old Auto Tuning VF profiles did not carry the marker; infer it from
-        // the name so the apply/activation allowance matches the stored curve.
-        if (Array.isArray(settingsToApply.vfCurve)
-          && (p.name === 'Auto Tuning' || p.name.startsWith('Auto OC VFCurve')
-            || p.name === 'Auto UV' || p.name.startsWith('Auto UV VFCurve')
-            || p.name.startsWith('Auto Tuning (VF '))) {
-          settingsToApply.vfCurveAutoTuned = true;
+        const attempt = await applyProfileOnce(
+          { profile: p, deviceId: targetDeviceId, caps: targetCaps, state: targetState, targetDevice },
+          { listProfiles: api.profilesList, applySettings: api.applySettings, isCurrent: profileLoadIsCurrent },
+        );
+        if (attempt.kind === 'stale') {
+          toast('warn', 'Profile changed or has duplicate IDs', 'Refresh the profile list and resolve duplicate IDs before loading.');
+          return;
         }
-        appliedResponse = await api.applySettings(targetDeviceId, settingsToApply, { profileApply: true, ...gpuApplyTargetOptions(targetDevice) });
+        appliedResponse = attempt.response;
         const { result, state: fresh } = appliedResponse;
         if (fresh) {
           targetState = fresh;

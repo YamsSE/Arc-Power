@@ -57,6 +57,60 @@ pub fn apply_extended_power(
     }
 }
 
+/// One-shot A380 exception writer. The caller has already proved the exact
+/// PCI target, persisted Advanced/waiver policy, and raw min/max/step witness,
+/// then revalidated those proofs under the apply gate. This function captures
+/// the before-image, sends one exact V1 setter value, and performs one fresh
+/// same-index getter; it never clamps, sleeps, retries or rolls back.
+pub(crate) fn apply_a380_exception_power(
+    backend: &mut dyn LegacyBackend,
+    index: usize,
+    watts: f64,
+) -> Value {
+    const POLICY_MAX_W: f64 = 75.0;
+    if !watts.is_finite() || !(0.0..=POLICY_MAX_W).contains(&watts) {
+        return json!({
+            "ok": false, "errorCode": "out-of-range", "stage": "preflight",
+            "readBackEqual": false,
+            "message": format!("A380 V1 power request must be finite and at most {POLICY_MAX_W} W; no settings were written."),
+        });
+    }
+    let before_image = match backend.get_power_limit_w(index) {
+        Ok(value) if value.is_finite() => value,
+        Ok(_) => return json!({
+            "ok": false, "errorCode": "readback-unverified", "stage": "before-image",
+            "readBackEqual": false, "message": "The A380 power before-image was not finite; no settings were written.",
+        }),
+        Err(result) => return json!({
+            "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
+            "stage": "before-image", "readBackEqual": false,
+            "message": format!("The A380 power before-image could not be read (IGCL result 0x{result:08x}); no settings were written."),
+        }),
+    };
+    if let Err(result) = backend.set_power_limit_mw(index, watts * 1000.0) {
+        return json!({
+            "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
+            "stage": "write", "readBackEqual": false, "stateMayHaveChanged": true,
+            "message": format!("The A380 V1 power setter failed after a {before_image} W before-image (IGCL result 0x{result:08x}); driver state may have changed. Refresh before another apply."),
+        });
+    }
+    match backend.get_power_limit_w(index) {
+        Ok(read_back) if read_back.is_finite() && nearly_equal(read_back, watts, 1e-9) => json!({
+            "ok": true, "readBackEqual": true, "readBackValue": read_back,
+        }),
+        Ok(read_back) => json!({
+            "ok": false, "errorCode": "readback-unverified", "stage": "readback",
+            "readBackEqual": false, "readBackValue": read_back, "stateMayHaveChanged": true,
+            "message": format!("The A380 V1 power setter accepted {watts} W, but the same-target read-back returned {read_back} W; driver state may have changed. Refresh before another apply."),
+        }),
+        Err(result) => json!({
+            "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
+            "stage": "readback", "readBackEqual": false, "stateMayHaveChanged": true,
+            "message": format!("The A380 V1 power setter accepted {watts} W, but same-target read-back failed (IGCL result 0x{result:08x}); driver state may have changed. Refresh before another apply."),
+        }),
+    }
+}
+
 pub fn apply_extended_temp(
     backend: &mut dyn LegacyBackend,
     index: usize,
@@ -144,11 +198,101 @@ impl LegacyIgcl {
                 u32::from(adapter.bdf.device), u32::from(adapter.bdf.function)) }).collect::<Vec<_>>();
         select_legacy_identity(&rows, identity.vendor, identity.device, identity.bus, identity.slot, identity.function)
     }
+    /// Refresh the complete V1 enumeration and bind the selected setter handle
+    /// to the full PCI address observed from the selected V2 handle. Every V1
+    /// row must answer ctlPciGetProperties; PCI-only or ordinal fallbacks are
+    /// deliberately not representable here.
+    pub(crate) fn refresh_unique_full_identity(
+        &mut self,
+        identity: &super::gpu_apply_identity::ApplyIdentity,
+        expected_full: super::igcl_read_only::FullPciAddress,
+    ) -> Result<usize, String> {
+        let observations = self.complete_observations()?;
+        select_legacy_full_identity(&observations, true, identity, expected_full)
+    }
+
+    /// Complete legacy enumeration plus one ctlPciGetProperties query per
+    /// enumerated handle. Any incomplete enumeration or failed query is an
+    /// error; a row is never synthesized from a zeroed v0 BDF.
+    pub(crate) fn complete_observations(&mut self) -> Result<Vec<LegacyPciObservation>, String> {
+        let adapters = self.session.enumerate_adapters_complete().map_err(|error| error.to_string())?;
+        self.adapters = adapters;
+        self.adapters.iter().map(|adapter| {
+            let address = self.session.pci_address(adapter.index).map_err(|error| error.to_string())?;
+            Ok(LegacyPciObservation {
+                pci_vendor_id: adapter.pci_vendor_id,
+                pci_device_id: adapter.pci_device_id,
+                address: Some(address),
+                luid: adapter.luid.clone(),
+            })
+        }).collect()
+    }
     pub fn supports_power(&self) -> bool { self.session.legacy_supports_power() }
     pub fn supports_temp(&self) -> bool { self.session.legacy_supports_temp() }
     pub fn apply_waiver(&self, index: usize) -> Result<(), String> {
         self.session.apply_waiver(index).map_err(|error| error.to_string())
     }
+}
+
+/// One row from a complete legacy enumeration plus its same-handle full PCI query.
+/// None represents an absent export, malformed layout, or failed query; none
+/// of those states is eligible for the A380 exception.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyPciObservation {
+    pub(crate) pci_vendor_id: u32,
+    pub(crate) pci_device_id: u32,
+    pub(crate) address: Option<super::igcl_read_only::FullPciAddress>,
+    pub(crate) luid: Option<String>,
+}
+
+/// Resolve one setter index only from a complete, fully queried enumeration
+/// and an exact unique vendor/device/domain/bus/device/function match. LUID is
+/// checked only after that BDF match and can never select among duplicates.
+pub(crate) fn select_legacy_full_identity(
+    rows: &[LegacyPciObservation],
+    enumeration_complete: bool,
+    expected: &super::gpu_apply_identity::ApplyIdentity,
+    expected_full: super::igcl_read_only::FullPciAddress,
+) -> Result<usize, String> {
+    if !enumeration_complete || rows.is_empty() {
+        return Err("legacy IGCL adapter enumeration is incomplete".into());
+    }
+    if !expected_full.matches_apply_identity(expected) {
+        return Err("expected full PCI address does not match the selected ApplyIdentity".into());
+    }
+    if rows.iter().any(|row| row.address.is_none()) {
+        return Err("ctlPciGetProperties was unavailable or failed for a legacy adapter".into());
+    }
+    // The selected ApplyIdentity carries no PCI domain, so a vendor/device/BDF
+    // tuple that appears in more than one domain is ambiguous even when the
+    // driver's full-address query would name one of them.
+    let same_bdf = rows.iter().filter(|row| {
+        row.pci_vendor_id == expected.vendor
+            && row.pci_device_id == expected.device
+            && row.address.is_some_and(|address| address.matches_apply_identity(expected))
+    }).count();
+    if same_bdf > 1 {
+        return Err("legacy IGCL PCI identity is ambiguous across domains".into());
+    }
+    let matching: Vec<_> = rows.iter().enumerate().filter(|(_, row)| {
+        row.pci_vendor_id == expected.vendor
+            && row.pci_device_id == expected.device
+            && row.address == Some(expected_full)
+    }).collect();
+    if matching.len() != 1 {
+        return Err(if matching.is_empty() {
+            "legacy IGCL has no exact full PCI identity match".into()
+        } else {
+            "legacy IGCL full PCI identity is ambiguous".into()
+        });
+    }
+    let (index, row) = matching[0];
+    if expected.luid.as_ref().is_some_and(|expected_luid| {
+        row.luid.as_ref().is_some_and(|current_luid| current_luid != expected_luid)
+    }) {
+        return Err("legacy IGCL LUID corroboration changed for the exact PCI identity".into());
+    }
+    Ok(index)
 }
 
 fn select_legacy_identity(rows: &[(u32, u32, u32, u32, u32)], vendor: u32, device: u32,
@@ -333,6 +477,64 @@ mod tests {
     }
 
     #[test]
+    fn a380_bus9_exact_legacy_bdf_is_accepted_but_missing_ambiguous_or_mismatched_identity_is_not() {
+        let identity = super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: "pci:0x00008086:0x000056a5@9:0.0".into(),
+            vendor: 0x8086, device: 0x56a5, bus: 9, slot: 0, function: 0, luid: None,
+        };
+        let exact = [(0x8086, 0x56a5, 9, 0, 0)];
+        assert_eq!(select_legacy_identity(&exact, 0x8086, 0x56a5, 9, 0, 0), Ok((0, false)),
+            "the reported unique exact PCI/BDF witness is valid without relying on ordinal 0");
+        assert!(select_legacy_identity(&[(0x8086, 0x56a5, 8, 0, 0)], 0x8086, 0x56a5, 9, 0, 0).is_err(),
+            "same PCI ids at a different BDF must not be used");
+        assert!(select_legacy_identity(&[exact[0], exact[0]], 0x8086, 0x56a5, 9, 0, 0).is_err(),
+            "duplicate exact rows are ambiguous");
+        let (index, pci_fallback) = select_legacy_identity(&[(0x8086, 0x56a5, 0, 0, 0)],
+            0x8086, 0x56a5, 9, 0, 0).unwrap();
+        assert_eq!(index, 0);
+        assert!(pci_fallback, "missing BDF is only a fallback witness and the A380 exception rejects it");
+        assert_eq!(identity.device, 0x56a5);
+    }
+
+    #[test]
+    fn a380_full_domain_resolver_never_uses_ordinal_luid_or_pci_only_to_select() {
+        use super::super::igcl_read_only::FullPciAddress;
+        let identity = super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: "pci:0x00008086:0x000056a5@9:0.0".into(),
+            vendor: 0x8086, device: 0x56a5, bus: 9, slot: 0, function: 0,
+            luid: Some("luid-target".into()),
+        };
+        let full = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        let observation = |domain, luid: Option<&str>| LegacyPciObservation {
+            pci_vendor_id:0x8086, pci_device_id:0x56a5,
+            address:Some(FullPciAddress::from_fields(domain, 9, 0, 0).unwrap()),
+            luid:luid.map(str::to_owned),
+        };
+        let across_domains = vec![observation(0, Some("luid-other")), observation(0x1234, Some("luid-target"))];
+        assert!(select_legacy_full_identity(&across_domains, true, &identity, full).is_err(),
+            "a duplicate PCI/BDF tuple across domains is ambiguous for the domain-less ApplyIdentity");
+        assert_eq!(select_legacy_full_identity(&[observation(0x1234, Some("luid-target"))], true, &identity, full).unwrap(), 0);
+        assert!(select_legacy_full_identity(&across_domains, false, &identity, full).is_err(),
+            "an incomplete enumeration is never a uniqueness proof");
+        assert!(select_legacy_full_identity(&[LegacyPciObservation {
+            pci_vendor_id:0x8086, pci_device_id:0x56a5, address:None, luid:None,
+        }], true, &identity, full).is_err(), "missing API/query evidence fails closed");
+        assert!(select_legacy_full_identity(&[observation(0, Some("luid-target"))], true, &identity, full).is_err(),
+            "matching LUID cannot replace the expected domain");
+        assert!(select_legacy_full_identity(&[observation(0x1234, Some("changed-luid"))], true, &identity, full).is_err(),
+            "a conflicting LUID corroboration fails after exact BDF match");
+        let duplicate = [observation(0x1234, Some("luid-target")), observation(0x1234, Some("luid-other"))];
+        assert!(select_legacy_full_identity(&duplicate, true, &identity, full).is_err(),
+            "LUID never disambiguates duplicate exact PCI addresses");
+        let wrong_device = [LegacyPciObservation { pci_vendor_id:0x8086, pci_device_id:0x56a1,
+            address:Some(full), luid:Some("luid-target".into()) }];
+        assert!(select_legacy_full_identity(&wrong_device, true, &identity, full).is_err());
+        let wrong_expected = FullPciAddress::from_fields(0x1234, 8, 0, 0).unwrap();
+        assert!(select_legacy_full_identity(&[observation(0x1234, Some("luid-target"))], true, &identity, wrong_expected).is_err(),
+            "the full proof must agree with the selected ApplyIdentity BDF");
+    }
+
+    #[test]
     fn identity_selection_requires_exact_or_unique_pci_when_all_bdfs_missing() {
         let target = (0x8086, 0xe20b, 3, 0, 0);
         assert_eq!(select_legacy_identity(&[target], target.0, target.1, target.2, target.3, target.4).unwrap(), (0, false));
@@ -376,6 +578,74 @@ mod tests {
         let mut mismatch = Mock::default();
         mismatch.power_read = Some(0x4000_0006);
         assert_eq!(apply_extended_power(&mut mismatch, 0, 250.0, 0)["ok"], false);
+    }
+
+    #[derive(Default)]
+    struct ExactPowerMock {
+        power: f64,
+        reads: Vec<Result<f64, u32>>,
+        set_result: Option<u32>,
+        set_values: Vec<f64>,
+        calls: Vec<&'static str>,
+    }
+    impl LegacyBackend for ExactPowerMock {
+        fn set_power_limit_mw(&mut self, _index: usize, milliwatts: f64) -> Result<(), u32> {
+            self.calls.push("set");
+            self.set_values.push(milliwatts);
+            if let Some(result) = self.set_result { return Err(result); }
+            self.power = milliwatts / 1000.0;
+            Ok(())
+        }
+        fn get_power_limit_w(&mut self, _index: usize) -> Result<f64, u32> {
+            self.calls.push("get");
+            if self.reads.is_empty() { return Ok(self.power); }
+            self.reads.remove(0)
+        }
+        fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+        fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+    }
+
+    #[test]
+    fn a380_exception_power_captures_before_image_sets_exactly_once_and_reads_back() {
+        let mut fake = ExactPowerMock { power: 43.0, reads: vec![Ok(43.0), Ok(75.0)], ..ExactPowerMock::default() };
+        let result = apply_a380_exception_power(&mut fake, 4, 75.0);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["readBackEqual"], true);
+        assert_eq!(result["readBackValue"], 75.0);
+        assert_eq!(fake.calls, ["get", "set", "get"], "capture before-image, one setter, independent same-target readback");
+        assert_eq!(fake.set_values, [75_000.0], "the exact W request is converted once to mW");
+    }
+
+    #[test]
+    fn a380_exception_power_reports_uncertain_setter_and_readback_failures_without_retry_or_rollback() {
+        let mut setter_error = ExactPowerMock {
+            power: 43.0, reads: vec![Ok(43.0)], set_result: Some(0x4000_0006), ..ExactPowerMock::default()
+        };
+        let result = apply_a380_exception_power(&mut setter_error, 4, 75.0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert_eq!(setter_error.calls, ["get", "set"]);
+        assert_eq!(setter_error.set_values, [75_000.0]);
+
+        let mut readback_error = ExactPowerMock { power: 43.0, reads: vec![Ok(43.0), Err(0x4000_0006)], ..ExactPowerMock::default() };
+        let result = apply_a380_exception_power(&mut readback_error, 4, 75.0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert_eq!(readback_error.calls, ["get", "set", "get"]);
+        assert_eq!(readback_error.set_values, [75_000.0], "there is no retry or rollback setter");
+
+        let mut mismatch = ExactPowerMock { power: 43.0, reads: vec![Ok(43.0), Ok(74.0)], ..ExactPowerMock::default() };
+        let result = apply_a380_exception_power(&mut mismatch, 4, 75.0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert_eq!(mismatch.set_values, [75_000.0]);
+
+        let mut before_error = ExactPowerMock { power: 43.0, reads: vec![Err(0x4000_0006)], ..ExactPowerMock::default() };
+        let result = apply_a380_exception_power(&mut before_error, 4, 75.0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["stage"], "before-image");
+        assert_eq!(before_error.calls, ["get"], "no setter after a failed before-image");
+        assert!(before_error.set_values.is_empty());
     }
 
     #[test]

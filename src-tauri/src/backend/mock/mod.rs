@@ -162,6 +162,12 @@ fn dispatch(cmd: &str, args: &Value, store: &NativeStore) -> Option<MockResult> 
             no_payload(cmd, args)?;
             Ok(MockReply::json(fixtures::sysinfo().clone()))
         })()),
+        "pcie:check-link" => Some((|| {
+            let items = wire_args(args)?;
+            if items.len() != 1 { return Err("pcie:check-link expects one request".into()); }
+            let request = items.into_iter().next().unwrap().into_json()?;
+            Ok(MockReply::json(super::pci_state_query::mock_reply(&request)))
+        })()),
         "oc-mode-get" => Some(oc_mode_get(cmd, args, store)),
         "oc-mode-set" => Some(oc_mode_set(cmd, args, store)),
         "waiver-get" => Some(waiver_get(cmd, args, store)),
