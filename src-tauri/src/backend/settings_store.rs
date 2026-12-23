@@ -32,6 +32,13 @@ impl SettingsStore {
         Ok(loaded)
     }
 
+    /// Read persisted settings without inserting normalization defaults or
+    /// saving a migration. Missing files and fields remain missing.
+    pub(crate) fn load_persisted_read_only(&self) -> Result<Option<Value>, String> {
+        let _guard = self.cache_guard()?;
+        self.files.load_read_only(StoreFile::Settings)
+    }
+
     /// No I/O, matching the close-handler snapshot contract. Callers receive an
     /// owned snapshot and cannot mutate the authoritative cache.
     pub fn load_settings_sync(&self) -> Result<Option<Value>, String> {

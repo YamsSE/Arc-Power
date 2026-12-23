@@ -26,7 +26,9 @@ import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
-import { applyFailureText, CONTROL_LABELS, shouldRetryWaiverApply } from '../pure/errors.ts';
+import { applyFailureText, CONTROL_LABELS, resetFailureText, shouldRetryWaiverApply } from '../pure/errors.ts';
+import { POLICY_NOTE_TITLE } from '../../shared/apply-copy.js';
+import { resetStockVerdict } from '../../shared/reset-verdict.js';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
 import { autoTuningModelOf } from '../pure/auto-oc-gate.ts';
@@ -2374,17 +2376,32 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
       let appliedResponse: Awaited<ReturnType<typeof api.applySettings>> | null = null;
       let before = targetState;
+      // Policy notes from a VERIFIED reset (the app's device row disagrees
+      // with the driver's own default - not a failure). Appended to the
+      // post-apply lastApply detail below.
+      let resetPolicyNotes: string[] = [];
       // A profile starts from stock: an old offset cannot conflict with a
       // saved VF curve, and the apply is a clean two-step transaction.
       if (!tuningStateIsStock(targetState, targetCaps)) {
         toast('info', 'Resetting to stock before applying…', p.name);
         let reset: Awaited<ReturnType<typeof api.resetToDefaults>> | null = null;
-        try { reset = await api.resetToDefaults(targetDeviceId); } catch { reset = null; }
+        let resetError: unknown = null;
+        try { reset = await api.resetToDefaults(targetDeviceId); } catch (err) { reset = null; resetError = err; }
         const resetState = reset?.state ?? null;
-        if (!resetState || !tuningStateIsStock(resetState, targetCaps)) {
-          toast('error', 'Profile not applied',
-            'The reset to stock could not be verified; no profile settings were written.');
+        const resetVerdict = resetState ? resetStockVerdict(resetState, targetCaps) : null;
+        if (!resetState || resetError !== null || resetVerdict?.stock !== true) {
+          // The reason (rejection, held lock or non-stock read-back) is the
+          // diagnostic - the fixed sentence only survives as a last resort.
+          // A reset failure stays an error toast with the verbatim detail.
+          const detail = resetFailureText({ error: resetError, beforeState: targetState, afterState: resetState, caps: targetCaps });
+          updateFocusedStore({ lastApply: { ok: false, at: Date.now(), detail } });
+          toast('error', 'Profile not applied', detail);
           return;
+        }
+        // A reset that SUCCEEDED with policy notes says so before applying.
+        resetPolicyNotes = resetVerdict?.policyNotes ?? [];
+        if (resetPolicyNotes.length > 0) {
+          toast('info', POLICY_NOTE_TITLE, resetPolicyNotes.join(' '));
         }
         targetState = resetState;
         before = resetState;
@@ -2444,7 +2461,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         lastApply: {
           ok: result.ok,
           at: Date.now(),
-          detail: result.ok ? `Profile "${p.name}" applied` : (failed || `Profile "${p.name}" failed`),
+          detail: [
+            result.ok ? `Profile "${p.name}" applied` : (failed || `Profile "${p.name}" failed`),
+            ...resetPolicyNotes.map((note) => `${POLICY_NOTE_TITLE}: ${note}`),
+          ].join(' '),
         },
         caps: { ...targetCaps, waiverAccepted: true },
       });

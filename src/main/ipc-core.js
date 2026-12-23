@@ -32,9 +32,7 @@ import { lhmGpuUtilizationTargetIsUnique } from './telemetry/lhm-provider.js';
 import { collectHealth } from './health.js';
 import { createIntelDriverUpdateService, INTEL_DRIVER_PAGES } from './intel-driver-update.js';
 import { CONTROLS, GRAPHICS_FRAME_GEN_OPTIONS, GRAPHICS_FLIP_MODE_OPTIONS, GRAPHICS_LOW_LATENCY_OPTIONS, DISPLAY_QUANTIZATION_OPTIONS, DISPLAY_WIRE_FORMAT_OPTIONS, DISPLAY_BPC_OPTIONS, DISPLAY_SCALING_MODE_OPTIONS, DISPLAY_SCALING_METHOD_OPTIONS, DISPLAY_GLOBAL_VRR_MODE_OPTIONS } from './backend/backend.interface.js';
-import { clampAndSnap, clampGpuLock, nearlyEqual, deviceHardwareKey, isIntegratedStyleDevice } from './backend/units.js';
-import { isBattlemageGpuName } from '../renderer/pure/hardware-icons.ts';
-import { isValidNativeVfCurve } from '../renderer/pure/vf-curve.ts';
+import { clampAndSnap, clampGpuLock, deviceHardwareKey, isIntegratedStyleDevice } from './backend/units.js';
 import { pnpParts, physicalTargetMatches } from './gpu-inventory.js';
 import { withApplyLock as withGpuApplyLock, withBrokerApplyTransaction } from './apply-lock.js';
 import { markTemperatureRefusalCacheUnavailable, recordApplyRefusalsSafely, temperatureRefusalCacheFailure, TEMPERATURE_REFUSAL_CACHE_UNAVAILABLE_MESSAGE } from './apply-refusal-cache-state.js';
@@ -47,8 +45,10 @@ import { createMockDriverInfo } from './driver-info.js';
 import { createMockSysinfo } from './sysinfo.js';
 import { createMockSysStats } from './sys-stats.js';
 import { amdComputeUnitsOf } from '../shared/amd-static-info.ts';
+import { LOCKED_MODE_GUIDANCE } from '../shared/apply-copy.js';
+import { resetStockVerdict } from '../shared/reset-verdict.js';
 import { normalizeArcSleepSettings } from './arc-sleep-policy.js';
-import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
+import { executeApply, withCapabilityFlags, createNullOldIgcl, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, workerLimitsKey, EXTENDED_UNAVAILABLE_MSG, OC_MODES, OC_MODE_ADVANCED, ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V, applyStateMayHaveChanged } from './apply-routing.js';
 import { isElevated as detectElevated } from './elevation.js';
 import { THEMES, OVERLAY_POSITIONS, OVERLAY_STAT_IDS, OVERLAY_STATS_DEFAULT, OVERLAY_POLL_MS_DEFAULT, OVERLAY_RENDERERS, normalizeOverlayRenderer, normalizeMonitorLogMetrics, normalizeMonitorLogDir, activeProfileEntries, normalizeActiveProfileIds, normalizeProfileGpuKey } from './store/profile-store.js';
 // M17c: the vendor-telemetry lane (non-Intel GPU readouts - NVML/ADL via
@@ -2945,7 +2945,7 @@ export function createIpcHandlers({
             waiverAccepted,
             ocMode,
             profileApply,
-            limitsKey: { pciDeviceId: caps.pciDeviceId ?? null, aibVendor: caps.aibVendor ?? null, aibModel: caps.aibModel ?? null },
+            limitsKey: workerLimitsKey(caps),
           });
         } catch (error) {
           if (Number.isFinite(settings?.tempLimitC)) await markTemperatureRefusalCacheUnavailable(backend, error);
@@ -4466,13 +4466,17 @@ export function createIpcHandlers({
         } else {
           await backend.resetToDefaults(deviceId);
         }
-        // No success claims without verification (plan §5): confirm the
-        // supported OC controls moved to their capability defaults
-        // (tolerance-aware). ctlOverclockResetToDefault does NOT touch fan
-        // config, so only OC controls are checked. gpuLock is expected
-        // unlocked (0,0) after a reset.
+        // No success claims without verification (plan §5): the shared
+        // reset verdict (src/shared/reset-verdict.js) confirms the supported
+        // OC controls read stock and separates POLICY NOTES (the app's
+        // device-limits row disagrees with the driver's own default) from
+        // failures. ctlOverclockResetToDefault does NOT touch fan config, so
+        // a controllable fan is restored to auto here - exactly ONCE - and a
+        // held gpuLock aborts before any fan write (M22: reboot is the only
+        // honest unlock; never write gpuLock {0,0}).
         const caps = await backend.getCapabilities(deviceId);
         let diagnostic = 'reset-to-defaults backend state read-back unavailable';
+        let fanRestoreAttempted = false;
         for (let attempt = 0; attempt < RESET_VERIFY_ATTEMPTS; attempt += 1) {
           if (attempt > 0) await resetVerifyWait(RESET_VERIFY_INTERVAL_MS);
           let readError = null;
@@ -4488,13 +4492,36 @@ export function createIpcHandlers({
             diagnostic = `reset-to-defaults backend state read-back unavailable${readError === null ? '' : `: ${readError instanceof Error ? readError.message : String(readError)}`}`;
             continue;
           }
-          const mismatched = [];
-          for (const [key, range] of Object.entries(caps.ranges)) {
-            const value = state?.[key];
-            if (value !== null && value !== undefined && range && !nearlyEqual(value, range.default, RESET_VERIFY_EPS)) {
-              mismatched.push(`${key}: read-back ${value} != default ${range.default}`);
-            }
+          let verdict = resetStockVerdict(state, caps);
+          if (verdict.lockHeld) {
+            const lockReason = verdict.failures.find((line) => line.startsWith('gpuLock:'))
+              ?? 'gpuLock: read-back != unlocked (0,0)';
+            throw new Error(`${lockReason} ${LOCKED_MODE_GUIDANCE}`);
           }
+          if (!fanRestoreAttempted && caps?.fan?.canControl === true
+            && typeof state.fanMode === 'string' && state.fanMode !== 'auto') {
+            fanRestoreAttempted = true;
+            const mode = state.fanMode ?? 'unknown';
+            let restoreError = null;
+            try {
+              const restored = await backend.applySettings(deviceId, { fanMode: 'auto' });
+              const per = restored?.perControl?.fanMode;
+              if (restored?.ok !== true && per?.ok !== true) {
+                restoreError = per?.message ?? per?.errorCode ?? 'the driver refused the fan mode change';
+              }
+            } catch (err) {
+              restoreError = err instanceof Error ? err.message : String(err);
+            }
+            if (restoreError !== null) {
+              throw new Error(`fan mode is ${mode}, stock is auto; restoring fan to auto failed: ${restoreError}`);
+            }
+            // The pre-restore read still carries the old mode; the backend
+            // verified the write, so verify the remaining controls against
+            // the restored mode without another driver read.
+            state = { ...state, fanMode: 'auto' };
+            verdict = resetStockVerdict(state, caps);
+          }
+          const mismatched = [...verdict.failures];
           if (sysmanOffsetReadable) {
             let sysmanState = null;
             try {
@@ -4507,35 +4534,6 @@ export function createIpcHandlers({
               mismatched.push('Sysman voltage offset: read-back unavailable');
             } else if (Math.abs(sysmanState.offsetV) > RESET_VERIFY_EPS) {
               mismatched.push(`Sysman voltage offset: read-back ${sysmanState.offsetV} != 0`);
-            }
-          }
-          if (caps.controls.gpuLock && state?.gpuLock
-            && (!nearlyEqual(state.gpuLock.voltageV, 0, RESET_VERIFY_EPS) || !nearlyEqual(state.gpuLock.freqMhz, 0, RESET_VERIFY_EPS))) {
-            mismatched.push(`gpuLock: read-back ${state.gpuLock.voltageV}V/${state.gpuLock.freqMhz}MHz != unlocked (0,0)`);
-          }
-          if (isBattlemageGpuName(caps.deviceName, caps)) {
-            const range = caps.controls.vfCurve === true ? caps.vfCurveRange : null;
-            const stock = state.vfCurveDefault;
-            const live = state.vfCurve;
-            const valid = range
-              && isValidNativeVfCurve(stock, range)
-              && isValidNativeVfCurve(live, range)
-              && stock.every((point) => Number.isSafeInteger(Math.round(point.voltageV * 1000))
-                && Math.abs(point.voltageV * 1000 - Math.round(point.voltageV * 1000)) <= RESET_VERIFY_EPS
-                && Number.isSafeInteger(point.freqMhz))
-              && live.every((point) => Number.isSafeInteger(Math.round(point.voltageV * 1000))
-                && Math.abs(point.voltageV * 1000 - Math.round(point.voltageV * 1000)) <= RESET_VERIFY_EPS
-                && Number.isSafeInteger(point.freqMhz));
-            if (!valid) {
-              mismatched.push('VF curve: valid STOCK and LIVE read-back unavailable');
-              } else if (stock.length !== live.length || !stock.every((point, index) =>
-                // Separate native STOCK/LIVE calls can observe different
-                // common voltage origins on Battlemage. A reset must retain
-                // the exact native spacing and frequencies, not that origin.
-                Math.round(point.voltageV * 1000) - Math.round(stock[0].voltageV * 1000)
-                  === Math.round(live[index].voltageV * 1000) - Math.round(live[0].voltageV * 1000)
-              && point.freqMhz === live[index].freqMhz)) {
-              mismatched.push('VF curve: LIVE points do not exactly match STOCK mV/MHz points');
             }
           }
           if (mismatched.length === 0) return { state };

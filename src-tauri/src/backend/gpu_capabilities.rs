@@ -2,7 +2,7 @@
 //! The renderer contract mirrors src/main/backend/igcl-backend.js; unsupported
 //! surfaces are reported honestly rather than inferred.
 use super::device_limits::{
-    device_limits_of, is_panther_lake_device, is_panther_lake_pci, DeviceLimits,
+    device_limits_of, is_a380_pci, is_panther_lake_device, is_panther_lake_pci, DeviceLimits,
     PANTHER_LAKE_TUNING_HELD_MESSAGE,
 };
 use super::gpu_devices::{map_adapters, registry_vram_bytes};
@@ -351,9 +351,40 @@ fn persist_fan_probe(device: &Value, result: FanProbe) {
     let _ = std::fs::write(path, payload.to_string());
 }
 
-fn finalize_ranges_with_witness(ranges: &mut Map<String, Value>, limits: &DeviceLimits, advanced: bool) -> Map<String, Value> {
-    let witness = ranges.clone();
+/// Validate the raw V2 witness and return the largest grid value at or below
+/// 75 W. The grid is anchored at the driver's positive minimum; the driver's
+/// step is preserved. No table/TBP/default value can substitute for it.
+fn a380_advanced_power_max(raw: &Value) -> Option<f64> {
+    if raw.get("units").and_then(Value::as_str) != Some("W") { return None; }
+    let finite = |key: &str| raw.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
+    let min = finite("min").filter(|value| *value > 0.0)?;
+    let driver_max = finite("max").filter(|value| *value >= min)?;
+    let step = finite("step").filter(|value| *value > 0.0)?;
+    if min > 75.0 { return None; }
+    let mut steps = ((75.0 - min) / step + 1e-9).floor();
+    if !steps.is_finite() || steps < 0.0 { return None; }
+    let mut max = min + steps * step;
+    if max > 75.0 + 1e-9 { steps -= 1.0; max = min + steps * step; }
+    max = max.min(75.0);
+    (max.is_finite() && max >= min && max <= 75.0 && driver_max >= min).then_some(max)
+}
+
+fn finalize_ranges_with_witness(
+    ranges: &mut Map<String, Value>, limits: &DeviceLimits, advanced: bool, a380_advanced: bool,
+) -> Map<String, Value> {
+    let mut witness = ranges.clone();
     apply_device_limits(ranges, limits, advanced);
+    if a380_advanced {
+        match witness.get("powerLimitW").and_then(a380_advanced_power_max) {
+            Some(max) => if let Some(range) = ranges.get_mut("powerLimitW") {
+                range["max"] = json!(max);
+                if let Some(default) = range.get("default").and_then(Value::as_f64) {
+                    range["default"] = json!(default.min(max));
+                }
+            },
+            None => { ranges.remove("powerLimitW"); witness.remove("powerLimitW"); }
+        }
+    }
     witness
 }
 
@@ -397,9 +428,18 @@ pub(crate) fn map_capabilities(snapshot: &ControlSnapshot, device: &Value, oc_mo
     );
     let advanced = oc_mode == "advanced";
     let limits = device_limits_of(device["pciDeviceId"].as_str(), aib_vendor, advanced);
-    let driver_ranges = finalize_ranges_with_witness(&mut ranges, &limits, advanced);
+    let a380_advanced = advanced && is_a380_pci(device["pciDeviceId"].as_str());
+    let driver_ranges = finalize_ranges_with_witness(&mut ranges, &limits, advanced, a380_advanced);
+    if a380_advanced && !ranges.contains_key("powerLimitW") {
+        controls.insert("powerLimit".into(), json!(false));
+    }
     let legacy = if limits.listed { Some(super::legacy_igcl::capability()) } else { None };
-    let extended_controls = legacy.map(|(power, temp)| json!({"powerLimitW": power, "tempLimitC": temp}));
+    let mut extended_controls = legacy.map(|(power, temp)| json!({"powerLimitW": power, "tempLimitC": temp}));
+    if a380_advanced && !ranges.contains_key("powerLimitW") {
+        if let Some(controls) = extended_controls.as_mut().and_then(Value::as_object_mut) {
+            controls.insert("powerLimitW".into(), json!(false));
+        }
+    }
     let extended_ranges = advanced && legacy.is_some_and(|(power, temp)| power || temp);
     let fan_units = fan_unit(&snapshot.fan).map(|units| if units == 1 { "percent" } else { "rpm" });
     let mut fan_control = snapshot.fan.canControl != 0;
@@ -773,7 +813,7 @@ mod tests {
         let mut ranges = Map::new();
         ranges.insert("powerLimitW".into(), json!({"min":50,"max":247.4,"step":1,"units":"W","default":200}));
         ranges.insert("tempLimitC".into(), json!({"min":50,"max":90,"step":1,"units":"C"}));
-        let raw = finalize_ranges_with_witness(&mut ranges, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true);
+        let raw = finalize_ranges_with_witness(&mut ranges, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true, false);
         // The witness keeps exactly what the driver reported.
         assert_eq!(raw["powerLimitW"]["max"], 247.4);
         assert_eq!(raw["tempLimitC"]["max"], 90);
@@ -784,6 +824,64 @@ mod tests {
         assert!(ranges["powerLimitW"]["default"].as_f64().unwrap() <= 247.4);
         // Thermal keeps the table's advanced shape (hardware-proven 115 C).
         assert_eq!(ranges["tempLimitC"]["max"], 115.0);
+    }
+
+    #[test]
+    fn a380_advanced_exposes_75_only_from_a_valid_positive_witness() {
+        let advanced_limits = device_limits_of(Some("0x000056a5"), None, true);
+        for driver_max in [21.0, 43.0, 66.0, 75.0, 76.0] {
+            let mut ranges = Map::new();
+            ranges.insert("powerLimitW".into(), json!({"min":21,"max":driver_max,"step":1,"default":driver_max,"units":"W"}));
+            let witness = finalize_ranges_with_witness(&mut ranges, &advanced_limits, true, true);
+            assert_eq!(witness["powerLimitW"]["max"], driver_max, "the raw V2 witness is retained");
+            assert_eq!(ranges["powerLimitW"]["max"], 75.0, "A380 Advanced exposes the aligned 75 W ceiling");
+            assert_eq!(ranges["powerLimitW"]["min"], 21.0);
+            assert_eq!(ranges["powerLimitW"]["step"], 1.0);
+            assert_ne!(ranges["powerLimitW"]["max"], 225.0);
+            assert_ne!(ranges["powerLimitW"]["max"], super::super::sysman_power::SYSMAN_PL_MAX_W);
+        }
+
+        // The ceiling is anchored to the driver grid, not merely floored by 75.
+        let mut stepped = Map::new();
+        stepped.insert("powerLimitW".into(), json!({"min":20,"max":43,"step":2,"units":"W"}));
+        finalize_ranges_with_witness(&mut stepped, &advanced_limits, true, true);
+        assert_eq!(stepped["powerLimitW"]["max"], 74.0);
+        assert_eq!(stepped["powerLimitW"]["min"], 20.0);
+        let mut anchored = Map::new();
+        anchored.insert("powerLimitW".into(), json!({"min":21,"max":43,"step":2,"units":"W"}));
+        finalize_ranges_with_witness(&mut anchored, &advanced_limits, true, true);
+        assert_eq!(anchored["powerLimitW"]["max"], 75.0, "the grid is anchored at min=21");
+        assert_eq!(anchored["powerLimitW"]["min"], 21.0);
+
+        // Stock keeps its existing driver-witness behavior.
+        let mut stock = Map::new();
+        stock.insert("powerLimitW".into(), json!({"min":21,"max":100,"step":1,"units":"W"}));
+        finalize_ranges_with_witness(&mut stock, &device_limits_of(Some("0x000056a5"), None, false), false, false);
+        assert_eq!(stock["powerLimitW"]["max"], 66.0);
+
+        // Other listed and unlisted devices keep their prior shapes.
+        let mut a310 = Map::new();
+        a310.insert("powerLimitW".into(), json!({"min":21,"max":100,"step":1,"units":"W"}));
+        finalize_ranges_with_witness(&mut a310, &device_limits_of(Some("0x000056a6"), None, true), true, false);
+        assert_eq!(a310["powerLimitW"]["max"], 75.0);
+        let mut unlisted = Map::new();
+        unlisted.insert("powerLimitW".into(), json!({"min":21,"max":300,"step":1,"units":"W"}));
+        finalize_ranges_with_witness(&mut unlisted, &device_limits_of(Some("0x0000e20b"), None, true), true, false);
+        assert_eq!(unlisted["powerLimitW"]["max"], 300.0);
+
+        // A missing or invalid witness cannot invent a minimum or step.
+        for raw in [None, Some(json!({"min":0,"max":43,"step":1,"units":"W"})),
+            Some(json!({"min":-1,"max":43,"step":1,"units":"W"})),
+            Some(json!({"min":21,"max":20,"step":1,"units":"W"})),
+            Some(json!({"min":21,"step":1,"units":"W"})),
+            Some(json!({"min":76,"max":80,"step":1,"units":"W"})),
+            Some(json!({"min":21,"max":43,"step":0,"units":"W"})),
+            Some(json!({"min":21,"max":43,"step":1,"units":"mW"}))] {
+            let mut ranges = Map::new();
+            if let Some(raw) = raw { ranges.insert("powerLimitW".into(), raw); }
+            finalize_ranges_with_witness(&mut ranges, &advanced_limits, true, true);
+            assert!(!ranges.contains_key("powerLimitW"), "no usable A380 Advanced power range");
+        }
     }
 
     #[test]

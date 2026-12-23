@@ -7,12 +7,27 @@ the apply transaction.
 
 ## The question
 
-Every profile apply in the shared flow - the logon/boot apply and the tray
-"Apply active profile" - begins by calling `resetProfileToStock`
-(`src/main/apply-on-boot.js`). It reads the adapter, skips the reset when the
-adapter is already stock, otherwise calls the backend's `resetToDefaults`,
-reads again, and refuses to apply the profile unless that read proves the
-adapter is stock. Only then does the profile write its controls.
+Reset-before-apply is NOT uniform across every apply path, and this note does
+not claim it is:
+
+- **Profiles page** (`src/renderer/pages/profiles.ts`) - resets first, when
+  needed: it calls `resetToDefaults` only when the shared stock verdict says the
+  target is not stock, verifies the post-reset state, and refuses to apply the
+  profile unless that verification proves stock. A verified reset that carries
+  policy notes (the app's device-limits row disagreeing with the driver's own
+  default - not a failure) shows a "Policy note" info toast and proceeds.
+- **JS boot apply** (`src/main/apply-on-boot.js` `applyProfile`) - resets
+  first through `resetProfileToStock` for the window-path boot apply, the
+  logon `--boot-apply` mode and the tray "Apply active profile" that share this
+  flow. It reads the adapter, skips the reset when the adapter already reads
+  stock, otherwise calls `resetToDefaults`, reads again, restores a
+  controllable fan to auto once, and refuses to apply the profile unless the
+  shared verdict proves stock.
+- **Native host apply** (`src-tauri/src/backend/host_apply.rs`) - does NOT
+  call `restore_stock` (`tuning_recovery.rs`) before applying a saved profile.
+  The native elevated path applies the saved controls over the current state.
+
+The rest of this note is about the reset the shared JS flow performs.
 
 The failure behind work item A: the apply starts from stock, and the
 negative-voltage path additionally clears the IGCL voltage offset to 0 mV
@@ -72,6 +87,23 @@ reduces harm without changing a transaction; and the harm this work item is
 about - a lost offset after a failed write - is now reported honestly instead of
 hidden. B is the candidate for a later release, where a transaction change can
 be tested against hardware. C is not recommended.
+
+## Unresolved: does a reset clear a held GPU lock?
+
+Two sources disagree and neither is hardware truth for every driver:
+
+- M22 (the app's current position, `src/shared/apply-copy.js`): there is no
+  in-session unlock on driver 8974 - a held GPU lock is not cleared by
+  `ctlOverclockResetToDefault`, and writing `gpuLock {0,0}` min-pins the card
+  instead of unlocking it. The only honest guidance is a reboot.
+- The 1.3.4 CHANGELOG entry (`CHANGELOG.md`) says the native reset "clears GPU
+  locks and VF curves" and verifies every supported control.
+
+Both can be true on different driver versions: whether the reset clears a held
+lock is DRIVER-DEPENDENT. This tree has no fresh hardware capture that settles
+it, so the question stays UNRESOLVED. The rules until it is settled: never
+claim an unlock was proven, never write `gpuLock {0,0}`, and keep M22's reboot
+guidance.
 
 ## Evidence that would reverse this
 

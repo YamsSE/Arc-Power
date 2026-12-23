@@ -131,6 +131,13 @@ impl SchemaStore {
         Ok(Some(data))
     }
 
+    /// Validated snapshot without persisting migrations; intended for read-only
+    /// diagnostics which must not turn a read into a settings write.
+    pub(crate) fn load_read_only(&self, kind: StoreFile) -> Result<Option<Value>, String> {
+        let _guard = self.guard()?;
+        Ok(self.read_unlocked(kind)?.map(|(data, _)| data))
+    }
+
     /// Existing corrupt or future-schema files are validated before any replacement.
     pub fn save(&self, kind: StoreFile, data: &Value) -> Result<Value, String> {
         let _guard = self.guard()?;

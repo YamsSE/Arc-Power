@@ -2,7 +2,7 @@
 //! These functions decide before any clamp whether a request is acceptable
 //! and which runtime owns each control; they perform no writes.
 use super::device_limits::{
-    default_limits_of, device_limits_of, DeviceLimits, EXTENDED_PL_MAX_W,
+    default_limits_of, device_limits_of, is_a380_pci, DeviceLimits, EXTENDED_PL_MAX_W,
     EXTENDED_TL_MAX_C, STD_PL_MAX_W, STD_TL_MAX_C,
 };
 use serde_json::{json, Map, Value};
@@ -301,6 +301,129 @@ pub fn extended_ranges_for(caps: &Value) -> Value {
     Value::Object(out)
 }
 
+pub(crate) const A380_V1_MAX_W: f64 = 75.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A380PowerRefusal {
+    MissingWitness,
+    InvalidRange,
+    NonWatt,
+    InvalidValue,
+    BelowMinimum,
+    AboveMaximum,
+    OffGrid,
+    StoredStock,
+    StoredModeUnavailable,
+}
+
+/// Exact routing decision for a stored-Advanced A380 power request. Identity
+/// uniqueness is proved by the caller; this function never selects an adapter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum A380PowerDecision {
+    NotEligible,
+    V2,
+    V1 { target_w: f64, min_w: f64, step_w: f64 },
+    Refuse(A380PowerRefusal),
+}
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|value| value.is_finite())
+}
+
+fn on_driver_grid(value: f64, min: f64, step: f64) -> bool {
+    if !(value.is_finite() && min.is_finite() && step.is_finite()) || step <= 0.0 { return false; }
+    let steps = (value - min) / step;
+    steps.is_finite() && (steps - steps.round()).abs() <= 1e-9 * steps.abs().max(1.0)
+}
+
+/// A380 Advanced only. A missing or malformed V2 witness refuses instead of
+/// falling back to the shared legacy floor. Values at or below the raw V2
+/// maximum stay on V2; values above it and at most 75 W use one exact V1 try.
+pub(crate) fn a380_power_decision(
+    pci_device_id: Option<&str>,
+    stored_advanced: bool,
+    value: Option<f64>,
+    ranges: Option<&Value>,
+    driver_ranges: Option<&Value>,
+) -> A380PowerDecision {
+    if !stored_advanced || !is_a380_pci(pci_device_id) { return A380PowerDecision::NotEligible; }
+    let Some(value) = value else { return A380PowerDecision::NotEligible; };
+    let Some(raw) = driver_ranges.and_then(|ranges| ranges.get("powerLimitW")) else {
+        return A380PowerDecision::Refuse(A380PowerRefusal::MissingWitness);
+    };
+    let Some(exposed) = ranges.and_then(|ranges| ranges.get("powerLimitW")) else {
+        return A380PowerDecision::Refuse(A380PowerRefusal::MissingWitness);
+    };
+    if raw.get("units").and_then(Value::as_str) != Some("W")
+        || exposed.get("units").and_then(Value::as_str) != Some("W") {
+        return A380PowerDecision::Refuse(A380PowerRefusal::NonWatt);
+    }
+    let raw_min = finite_number(raw.get("min")).filter(|min| *min > 0.0);
+    let raw_max = finite_number(raw.get("max"));
+    let raw_step = finite_number(raw.get("step")).filter(|step| *step > 0.0);
+    let (Some(raw_min), Some(raw_max), Some(raw_step)) = (raw_min, raw_max, raw_step) else {
+        return A380PowerDecision::Refuse(A380PowerRefusal::InvalidRange);
+    };
+    if raw_max < raw_min {
+        return A380PowerDecision::Refuse(A380PowerRefusal::InvalidRange);
+    }
+    let exposed_min = finite_number(exposed.get("min")).filter(|min| *min > 0.0);
+    let exposed_max = finite_number(exposed.get("max"));
+    let exposed_step = finite_number(exposed.get("step")).filter(|step| *step > 0.0);
+    let (Some(exposed_min), Some(exposed_max), Some(exposed_step)) = (exposed_min, exposed_max, exposed_step) else {
+        return A380PowerDecision::Refuse(A380PowerRefusal::InvalidRange);
+    };
+    if exposed_min != raw_min || exposed_step != raw_step || exposed_max < exposed_min
+        || exposed_max > A380_V1_MAX_W {
+        return A380PowerDecision::Refuse(A380PowerRefusal::InvalidRange);
+    }
+    if value <= 0.0 || !value.is_finite() { return A380PowerDecision::Refuse(A380PowerRefusal::InvalidValue); }
+    if value < exposed_min { return A380PowerDecision::Refuse(A380PowerRefusal::BelowMinimum); }
+    if value > exposed_max || value > A380_V1_MAX_W { return A380PowerDecision::Refuse(A380PowerRefusal::AboveMaximum); }
+    if !on_driver_grid(value, exposed_min, exposed_step) { return A380PowerDecision::Refuse(A380PowerRefusal::OffGrid); }
+    if value <= raw_max { A380PowerDecision::V2 } else {
+        A380PowerDecision::V1 { target_w: value, min_w: exposed_min, step_w: exposed_step }
+    }
+}
+
+/// Resolve the actual persisted mode for one device. An invalid per-device
+/// value falls back to a valid scalar, matching oc-mode-get; if neither is
+/// valid the mode is unavailable rather than defaulted to Advanced.
+pub(crate) fn stored_oc_mode<'a>(settings: &'a Value, device_key: &str) -> Option<&'a str> {
+    fn valid(mode: Option<&str>) -> Option<&str> {
+        mode.filter(|mode| matches!(*mode, "stock" | "advanced"))
+    }
+    valid(settings.get("ocModes").and_then(|modes| modes.get(device_key)).and_then(Value::as_str))
+        .or_else(|| valid(settings.get("ocMode").and_then(Value::as_str)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A380StoredGate { NotApplicable, Allow, Refuse(A380PowerRefusal) }
+
+/// Stored-mode gate for an A380 request that an effective-Advanced profile
+/// path may otherwise treat as eligible. A Stock-stored request is allowed
+/// only while it remains inside the raw V2 witness; anything that would need
+/// the A380 Advanced exception is refused. Invalid stored mode refuses.
+pub(crate) fn a380_stored_mode_gate(
+    pci_device_id: Option<&str>,
+    stored_mode: Option<&str>,
+    value: Option<f64>,
+    ranges: Option<&Value>,
+    driver_ranges: Option<&Value>,
+) -> A380StoredGate {
+    if !is_a380_pci(pci_device_id) || value.is_none() { return A380StoredGate::NotApplicable; }
+    match stored_mode {
+        Some("advanced") => A380StoredGate::Allow,
+        Some("stock") => match a380_power_decision(pci_device_id, true, value, ranges, driver_ranges) {
+            A380PowerDecision::V2 => A380StoredGate::Allow,
+            A380PowerDecision::V1 { .. } => A380StoredGate::Refuse(A380PowerRefusal::StoredStock),
+            A380PowerDecision::Refuse(reason) => A380StoredGate::Refuse(reason),
+            A380PowerDecision::NotEligible => A380StoredGate::NotApplicable,
+        },
+        _ => A380StoredGate::Refuse(A380PowerRefusal::StoredModeUnavailable),
+    }
+}
+
 pub fn split_by_runtime(settings: &Value, ranges: Option<&Value>, mode: Option<&str>, has_sysman: bool, key: Option<LimitsKey<'_>>) -> (Value, Value) {
     let mut driverstore = Map::new();
     let mut extended = Map::new();
@@ -396,6 +519,84 @@ fn js_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_a380_stock_gate_keeps_its_device_limit() {
+        let a380 = LimitsKey { pci_device_id: Some("0x000056a5"), aib_vendor: None };
+        assert_eq!(device_gate_thresholds(Some(a380), false, None), (66.0, 90.0));
+        assert_eq!(device_gate_thresholds(Some(a380), true, None), (75.0, 90.0));
+        let ranges = json!({"powerLimitW":{"units":"W","min":1,"max":75,"step":1}});
+        for watts in [43, 44, 66] {
+            assert!(oc_mode_refusal(OC_MODE_STOCK, &json!({"powerLimitW":watts}), Some(&ranges), Some(a380)).is_none());
+        }
+        for watts in [67, 75, 76] {
+            assert!(oc_mode_refusal(OC_MODE_STOCK, &json!({"powerLimitW":watts}), Some(&ranges), Some(a380)).is_some());
+        }
+    }
+
+    #[test]
+    fn a380_power_decision_keeps_v2_at_the_witness_and_routes_exact_v1_above_it() {
+        let raw = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":1,"default":43}});
+        let exposed = json!({"powerLimitW":{"units":"W","min":21,"max":75,"step":1}});
+        let decide = |watts| a380_power_decision(Some("0x000056a5"), true, Some(watts), Some(&exposed), Some(&raw));
+        assert_eq!(decide(21.0), A380PowerDecision::V2);
+        assert_eq!(decide(43.0), A380PowerDecision::V2);
+        for watts in [44.0, 66.0, 67.0, 75.0] {
+            assert_eq!(decide(watts), A380PowerDecision::V1 { target_w: watts, min_w: 21.0, step_w: 1.0 });
+        }
+        for watts in [43.0, 44.0, 66.0, 67.0, 75.0] {
+            let writers = usize::from(decide(watts) == A380PowerDecision::V2)
+                + usize::from(matches!(decide(watts), A380PowerDecision::V1 { .. }));
+            assert_eq!(writers, 1, "{watts} W has exactly one writer");
+        }
+        assert_eq!(decide(76.0), A380PowerDecision::Refuse(A380PowerRefusal::AboveMaximum));
+        assert_eq!(decide(20.0), A380PowerDecision::Refuse(A380PowerRefusal::BelowMinimum));
+        assert_eq!(decide(44.5), A380PowerDecision::Refuse(A380PowerRefusal::OffGrid));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(decide(invalid), A380PowerDecision::Refuse(A380PowerRefusal::InvalidValue));
+        }
+        // The grid is anchored at the driver minimum; 21 is valid for step 2.
+        let raw_two = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":2}});
+        let exposed_two = json!({"powerLimitW":{"units":"W","min":21,"max":75,"step":2}});
+        let decide_two = |watts| a380_power_decision(Some("0x000056a5"), true, Some(watts),
+            Some(&exposed_two), Some(&raw_two));
+        assert_eq!(decide_two(43.0), A380PowerDecision::V2);
+        assert_eq!(decide_two(45.0), A380PowerDecision::V1 { target_w: 45.0, min_w: 21.0, step_w: 2.0 });
+        assert_eq!(decide_two(44.0), A380PowerDecision::Refuse(A380PowerRefusal::OffGrid));
+        assert_eq!(a380_power_decision(Some("0x0000e20b"), true, Some(67.0), Some(&exposed), Some(&raw)),
+            A380PowerDecision::NotEligible);
+        assert_eq!(a380_power_decision(Some("0x000056a5"), false, Some(67.0), Some(&exposed), Some(&raw)),
+            A380PowerDecision::NotEligible);
+        assert_eq!(a380_power_decision(Some("0x000056a5"), true, Some(44.0), Some(&exposed), None),
+            A380PowerDecision::Refuse(A380PowerRefusal::MissingWitness));
+        let milliwatts = json!({"powerLimitW":{"units":"mW","min":21,"max":43,"step":1}});
+        assert_eq!(a380_power_decision(Some("0x000056a5"), true, Some(44.0), Some(&exposed), Some(&milliwatts)),
+            A380PowerDecision::Refuse(A380PowerRefusal::NonWatt));
+        let invalid_exposed = json!({"powerLimitW":{"units":"W","min":0,"max":75,"step":1}});
+        assert_eq!(a380_power_decision(Some("0x000056a5"), true, Some(44.0), Some(&invalid_exposed), Some(&raw)),
+            A380PowerDecision::Refuse(A380PowerRefusal::InvalidRange));
+    }
+
+    #[test]
+    fn a380_stored_gate_blocks_an_effective_advanced_profile_when_stored_stock() {
+        let raw = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":1}});
+        let exposed = json!({"powerLimitW":{"units":"W","min":21,"max":75,"step":1}});
+        let gate = |mode, watts| a380_stored_mode_gate(Some("0x000056a5"), mode, Some(watts), Some(&exposed), Some(&raw));
+        assert_eq!(gate(Some("stock"), 43.0), A380StoredGate::Allow, "V2 witness values need no exception");
+        for watts in [44.0, 66.0, 67.0, 75.0] {
+            assert_eq!(gate(Some("stock"), watts), A380StoredGate::Refuse(A380PowerRefusal::StoredStock));
+        }
+        assert_eq!(gate(Some("advanced"), 67.0), A380StoredGate::Allow);
+        assert_eq!(gate(None, 67.0), A380StoredGate::Refuse(A380PowerRefusal::StoredModeUnavailable));
+        assert_eq!(gate(Some("bogus"), 67.0), A380StoredGate::Refuse(A380PowerRefusal::StoredModeUnavailable));
+        assert_eq!(a380_stored_mode_gate(Some("0x0000e20b"), Some("stock"), Some(67.0), Some(&exposed), Some(&raw)),
+            A380StoredGate::NotApplicable);
+        assert_eq!(a380_stored_mode_gate(Some("0x000056a5"), Some("stock"), Some(44.0), Some(&exposed), None),
+            A380StoredGate::Refuse(A380PowerRefusal::MissingWitness));
+        assert_eq!(stored_oc_mode(&json!({"ocMode":"advanced","ocModes":{"gpu-a":"stock"}}), "gpu-a"), Some("stock"));
+        assert_eq!(stored_oc_mode(&json!({"ocMode":"advanced","ocModes":{"gpu-a":"bad"}}), "gpu-a"), Some("advanced"));
+        assert_eq!(stored_oc_mode(&json!({"ocMode":"bad"}), "gpu-a"), None);
+    }
 
     #[test]
     fn profile_routes_only_above_raw_driver_witness_to_legacy() {

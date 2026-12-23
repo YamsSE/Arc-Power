@@ -9,6 +9,9 @@ use super::fan_apply::{FanBackend, FanConfig, FAN_TABLE_MAX_POINTS};
 use super::gpu_apply::{ScalarBackend, ScalarControl, ScalarUnits};
 use super::gpu_units::igcl_to_canonical;
 use super::lock_apply::LockBackend;
+use super::legacy_identity::{LegacyAdapterPropertiesV0, LegacyDeviceObservation, LegacyLuidBuffer,
+    LegacyPciAddress, LegacyPciObservation, LegacyQueryError, LEGACY_PCI_ADDRESS_SIZE,
+    LEGACY_PCI_PROPERTIES_SIZE};
 use super::vf_apply::VfBackend;
 use super::display_color_capabilities::{
     classify_color_capability_blocks, ColorCapabilityClassification,
@@ -40,7 +43,7 @@ use super::igcl_raw::{
     ctlGetSetWireFormatFn, ctlGetSupportedRetroScalingCapabilityFn,
     ctlGetSupportedScalingCapabilityFn, ctlPanelDescriptorAccessFn,
     ctlPixelTransformationGetConfigFn, ctlPixelTransformationSetConfigFn,
-    ctl_panel_descriptor_access_args_t,
+    ctl_panel_descriptor_access_args_t, ctl_pci_properties_t,
 };
 use serde::Serialize;
 use std::{ffi::{c_void, CString}, fmt, marker::PhantomData, path::Path, ptr, rc::Rc};
@@ -1606,6 +1609,49 @@ impl ReadOnlyIgcl {
             .ok_or_else(|| IgclError::local("reset", "ctlOverclockResetToDefault is unavailable"))?;
         let status = unsafe { function(handle) };
         if status == SUCCESS { Ok(()) } else { Err(IgclError::native("ctlOverclockResetToDefault", status)) }
+    }
+
+    /// Number of adapter handles from the last legacy enumeration. Identity
+    /// diagnostics use the same session-local indices for both old getters.
+    pub(crate) fn legacy_handle_count(&self) -> usize { self.handles.len() }
+
+    /// Code_Ver1.0 `ctlGetDeviceProperties`: 320-byte version-0 buffer and a
+    /// caller-owned 8-byte LUID buffer. Reserved adapter bytes are not exposed.
+    pub(crate) fn legacy_device_observation(&self, index: usize) -> Result<LegacyDeviceObservation, LegacyQueryError> {
+        let handle = *self.handles.get(index).ok_or(LegacyQueryError::InvalidHandle)?;
+        if handle.is_null() { return Err(LegacyQueryError::InvalidHandle); }
+        let mut luid = LegacyLuidBuffer::sentinel();
+        let mut properties = LegacyAdapterPropertiesV0::v0(&mut luid);
+        let status = unsafe { (self.functions.properties)(handle,
+            &mut properties as *mut LegacyAdapterPropertiesV0 as *mut AdapterProperties) };
+        if status != SUCCESS { return Err(LegacyQueryError::CallFailed("ctlGetDeviceProperties", status)); }
+        Ok(properties.observation(luid.bytes()))
+    }
+
+    /// Code_Ver1.0 `ctlPciGetProperties` on the same handle. The observed
+    /// domain is returned verbatim; no zero default is substituted.
+    pub(crate) fn legacy_pci_observation(&self, index: usize) -> Result<LegacyPciObservation, LegacyQueryError> {
+        let handle = *self.handles.get(index).ok_or(LegacyQueryError::InvalidHandle)?;
+        if handle.is_null() { return Err(LegacyQueryError::InvalidHandle); }
+        let function = self.functions.pci_properties.ok_or(LegacyQueryError::MissingExport("ctlPciGetProperties"))?;
+        let mut properties: ctl_pci_properties_t = unsafe { std::mem::zeroed() };
+        properties.Size = LEGACY_PCI_PROPERTIES_SIZE;
+        properties.Version = 0;
+        properties.address.Size = LEGACY_PCI_ADDRESS_SIZE;
+        properties.address.Version = 0;
+        // An unwritten output must not appear as a valid domain-zero BDF.
+        properties.address.domain = u32::MAX;
+        properties.address.bus = u32::MAX;
+        properties.address.device = u32::MAX;
+        properties.address.function = u32::MAX;
+        properties.maxSpeed.Size = std::mem::size_of_val(&properties.maxSpeed) as u32;
+        properties.maxSpeed.Version = 0;
+        let status = unsafe { function(handle, &mut properties as *mut ctl_pci_properties_t as *mut c_void) };
+        if status != SUCCESS { return Err(LegacyQueryError::CallFailed("ctlPciGetProperties", status)); }
+        Ok(LegacyPciObservation { size: properties.Size, version: properties.Version,
+            address_size: properties.address.Size, address_version: properties.address.Version,
+            address: LegacyPciAddress { domain: properties.address.domain, bus: properties.address.bus,
+                device: properties.address.device, function: properties.address.function } })
     }
 
     pub(crate) fn legacy_supports_power(&self) -> bool {

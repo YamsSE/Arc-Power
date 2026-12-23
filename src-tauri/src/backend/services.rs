@@ -1130,9 +1130,61 @@ fn invoke_inner<'a>(
                 }
             }
             let ranges = caps.get("ranges");
+            let a380_power_present = settings.get("powerLimitW").is_some_and(|value| !value.is_null())
+                && super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str));
+            if profile_apply && settings.get("powerLimitW").is_some_and(|value| !value.is_null()) {
+                let caps_a380 = super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str));
+                let expected_a380 = expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5;
+                if caps_a380 != expected_a380 {
+                    return Some(Err("A380 capability identity does not match the selected target; no write was attempted".into()));
+                }
+                if caps_a380 {
+                    let stored_gate = super::apply_gates::a380_stored_mode_gate(
+                        caps.get("pciDeviceId").and_then(Value::as_str),
+                        Some(stored_mode.as_str()),
+                        settings.get("powerLimitW").and_then(Value::as_f64),
+                        ranges, caps.get("driverRanges"),
+                    );
+                    if let super::apply_gates::A380StoredGate::Refuse(reason) = stored_gate {
+                        let refusal = a380_power_refusal(reason);
+                        if let Some(map) = settings.as_object_mut() { map.remove("powerLimitW"); }
+                        plan_refusals["powerLimitW"] = refusal.clone();
+                        if settings.as_object().is_some_and(|map| map.is_empty()) {
+                            let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
+                            let result = json!({"ok": false, "perControl": {"powerLimitW": refusal}});
+                            return Some(encode_json(&json!({"result": result, "state": state})));
+                        }
+                    }
+                }
+            }
+            let a380_power_decision = if stored_mode == "advanced"
+                && expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5 {
+                if !super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str)) {
+                    return Some(Err("A380 identity changed during apply; refresh and try again".into()));
+                }
+                Some(super::apply_gates::a380_power_decision(
+                    caps.get("pciDeviceId").and_then(Value::as_str), true,
+                    settings.get("powerLimitW").and_then(Value::as_f64),
+                    ranges, caps.get("driverRanges"),
+                ))
+            } else { None };
+            if let Some(super::apply_gates::A380PowerDecision::Refuse(reason)) = a380_power_decision {
+                let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
+                let result = json!({"ok": false, "perControl": {"powerLimitW": a380_power_refusal(reason)}});
+                return Some(encode_json(&json!({"result": result, "state": state})));
+            }
             let mut sysman_context = if sysman_power_requested || voltage_request.is_some() {
                 let (bus, device, function) = (expected_identity.bus, expected_identity.slot, expected_identity.function);
-                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return panther_lake_held_decline(panther_lake) };
+                let mut session = match super::sysman::SysmanSession::load() {
+                    Ok(session) => session,
+                    Err(_) => {
+                        if let Some(decline) = a380_post_power_decline(a380_power_present,
+                            "A380 power cannot initialize Sysman or fall back to the compatibility path; no write was attempted") {
+                            return Some(decline);
+                        }
+                        return panther_lake_held_decline(panther_lake);
+                    }
+                };
                 let bdf = super::sysman::Bdf { domain: 0, bus, device, function };
                 let Some(mut device) = session.device(bdf) else {
                     return Some(Err("the requested GPU has no unique Sysman domain match".into()));
@@ -1154,7 +1206,13 @@ fn invoke_inner<'a>(
             };
             let snapshot = match igcl.controls_snapshot(raw_index) {
                 Ok(snapshot) => snapshot,
-                Err(_) => { let _ = igcl.close(); return panther_lake_held_decline(panther_lake); }
+                Err(_) => {
+                    let _ = igcl.close();
+                    if a380_power_present {
+                        return Some(Err("A380 power controls could not be read; no write was attempted".into()));
+                    }
+                    return panther_lake_held_decline(panther_lake);
+                }
             };
             // The legacy Sysman undervolt extends the V/F curve and can make
             // the IGCL frequency-offset getter report a derived positive value
@@ -1189,10 +1247,15 @@ fn invoke_inner<'a>(
                     legacy_targets.push((if key == "powerLimitW" { "powerLimitW" } else { "tempLimitC" }, value));
                 }
             }
+            let a380_v1 = route_a380_power(a380_power_decision, &mut legacy_targets);
             let target_names = legacy_targets.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-            if !panther_lake
-                && !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
+            let unsupported_legacy = super::apply_gates::unsupported_legacy_targets(&target_names, &caps);
+            if !panther_lake && !unsupported_legacy.is_empty() {
                 let _ = igcl.close();
+                if let Some(decline) = a380_post_power_decline(a380_power_present,
+                    "A380 power is unsupported by the bundled V1 runtime; no write was attempted") {
+                    return Some(decline);
+                }
                 return None;
             }
             // PTL legacy targets are held below without loading the legacy
@@ -1201,13 +1264,34 @@ fn invoke_inner<'a>(
             // them, and the synthetic held verdict is emitted at the legacy
             // apply point.
             let legacy_context = if panther_lake || legacy_targets.is_empty() { None } else {
-                let legacy_path = match super::legacy_igcl::locate_dll() { Some(path) => path, None => return None };
-                let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) { Ok(legacy) => legacy, Err(_) => return None };
+                let legacy_path = match super::legacy_igcl::locate_dll() {
+                    Some(path) => path,
+                    None => {
+                        if let Some(decline) = a380_post_power_decline(a380_power_present,
+                            "A380 power requires the bundled V1 runtime, which is unavailable; no write was attempted") {
+                            return Some(decline);
+                        }
+                        return None;
+                    }
+                };
+                let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) {
+                    Ok(legacy) => legacy,
+                    Err(_) => {
+                        if let Some(decline) = a380_post_power_decline(a380_power_present,
+                            "A380 power requires the bundled V1 runtime, which could not be loaded; no write was attempted") {
+                            return Some(decline);
+                        }
+                        return None;
+                    }
+                };
                 let (index, pci_fallback) = match legacy.unique_index_for_identity(&expected_identity) {
                     Ok(index) => index,
                     Err(error) => return Some(Err(error)),
                 };
                 if pci_fallback {
+                    if let Err(reason) = a380_legacy_identity_gate(a380_v1.is_some(), true) {
+                        return Some(Err(reason.into()));
+                    }
                     let current = match igcl.enumerate_adapters() { Ok(rows) => rows, Err(error) => return Some(Err(error.to_string())) };
                     if !super::legacy_igcl::current_identity_is_unique(&current, &expected_identity, raw_index) {
                         return Some(Err("legacy IGCL PCI fallback cannot uniquely prove the current GPU".into()));
@@ -1220,10 +1304,18 @@ fn invoke_inner<'a>(
             if leased_temperature_control && !temp_legacy_requested
                 && caps.get("controls").and_then(|controls| controls.get("tempLimit")) != Some(&Value::Bool(true)) {
                 let _ = igcl.close();
+                if let Some(decline) = a380_post_power_decline(a380_power_present,
+                    "A380 power cannot proceed because the temperature control is unsupported; no write was attempted") {
+                    return Some(decline);
+                }
                 return panther_lake_held_decline(panther_lake);
             }
             if leased_temperature_control && !temp_legacy_requested && igcl.scalar_backend(raw_index).is_none() {
                 let _ = igcl.close();
+                if let Some(decline) = a380_post_power_decline(a380_power_present,
+                    "A380 power cannot proceed because the temperature backend is unavailable; no write was attempted") {
+                    return Some(decline);
+                }
                 return panther_lake_held_decline(panther_lake);
             }
             // The broker FIFO is already held. Acquire the cross-process GPU
@@ -1364,7 +1456,12 @@ fn invoke_inner<'a>(
                 let mut legacy_result = json!({"ok": true, "perControl": {}});
                 for (key, value) in legacy_targets {
                     let result = if key == "powerLimitW" {
-                        gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS)
+                        match a380_v1 {
+                            Some((target_w, min_w, step_w)) => super::legacy_igcl::apply_a380_exact_power(
+                                &mut legacy, legacy_index, target_w, min_w, step_w,
+                                super::legacy_igcl::DELAYED_VERIFY_MS),
+                            None => gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS),
+                        }
                     } else {
                         let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
                             min: super::legacy_igcl::EXTENDED_TL_MIN_C,
@@ -4983,6 +5080,61 @@ fn gated_sysman_voltage_clear(
     super::sysman_voltage::clear_voltage_offset(backend, waiver)
 }
 
+pub(crate) fn a380_power_refusal(reason: super::apply_gates::A380PowerRefusal) -> Value {
+    let (code, message) = match reason {
+        super::apply_gates::A380PowerRefusal::MissingWitness =>
+            ("unsupported", "A380 raw V2 power witness is unavailable; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::InvalidRange =>
+            ("unsupported", "A380 power witness or exposure range is invalid; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::NonWatt =>
+            ("unsupported", "A380 power control is not in W units; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::InvalidValue =>
+            ("invalid-argument", "A380 power target must be finite and positive; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::BelowMinimum =>
+            ("out-of-range", "A380 power target is below the validated driver minimum; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::AboveMaximum =>
+            ("out-of-range", "A380 power target is above 75 W; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::OffGrid =>
+            ("invalid-argument", "A380 power target is not step-aligned; no write was attempted."),
+        super::apply_gates::A380PowerRefusal::StoredStock =>
+            ("out-of-range", "Stored OC mode is Stock; the A380 Advanced power exception is not available."),
+        super::apply_gates::A380PowerRefusal::StoredModeUnavailable =>
+            ("unsupported", "Stored OC mode is invalid; the A380 power exception is unavailable."),
+    };
+    json!({"ok": false, "errorCode": code, "message": message})
+}
+
+/// The A380 decision owns power exclusively: V2 leaves no legacy entry, V1
+/// replaces any existing one with the exact target. Identity gating happens
+/// before this helper; it never selects an adapter.
+fn a380_post_power_decline(a380_power_present: bool, reason: &'static str)
+    -> Option<Result<Value, String>> {
+    a380_power_present.then(|| Err(reason.to_owned()))
+}
+
+fn a380_legacy_identity_gate(a380_v1: bool, pci_fallback: bool) -> Result<(), &'static str> {
+    if a380_v1 && pci_fallback {
+        Err("A380 exact V1 requires an exact legacy PCI/BDF identity; no write was attempted")
+    } else {
+        Ok(())
+    }
+}
+
+fn route_a380_power(
+    decision: Option<super::apply_gates::A380PowerDecision>,
+    legacy_targets: &mut Vec<(&'static str, f64)>,
+) -> Option<(f64, f64, f64)> {
+    let decision = decision?;
+    legacy_targets.retain(|(key, _)| *key != "powerLimitW");
+    match decision {
+        super::apply_gates::A380PowerDecision::V1 { target_w, min_w, step_w } => {
+            legacy_targets.push(("powerLimitW", target_w));
+            Some((target_w, min_w, step_w))
+        }
+        _ => None,
+    }
+}
+
 fn gated_legacy_extended_apply(
     backend: &mut dyn super::legacy_igcl::LegacyBackend,
     key: &str,
@@ -5620,6 +5772,61 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let cleared = gated_sysman_voltage_clear(&mut b580, false, false);
         assert_eq!(cleared, json!({"ok": true, "readBackEqual": true}));
         assert_eq!(b580.sets, 0);
+    }
+
+    #[test]
+    fn a380_exact_v1_never_uses_the_legacy_pci_fallback() {
+        assert!(a380_legacy_identity_gate(true, true).is_err());
+        assert!(a380_legacy_identity_gate(true, false).is_ok());
+        assert!(a380_legacy_identity_gate(false, true).is_ok(), "non-A380 keeps its prior fallback");
+    }
+
+    #[test]
+    fn stored_stock_a380_mixed_control_decline_is_not_a_compatibility_handoff() {
+        use super::super::apply_gates::{a380_stored_mode_gate, A380PowerDecision,
+            A380PowerRefusal, A380StoredGate};
+        let raw = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":1}});
+        let exposed = json!({"powerLimitW":{"units":"W","min":21,"max":75,"step":1}});
+        // 67 W plus another legacy control, with the profile effective mode
+        // Advanced but the actual stored mode Stock.
+        assert_eq!(a380_stored_mode_gate(Some("0x000056a5"), Some("stock"), Some(67.0),
+            Some(&exposed), Some(&raw)), A380StoredGate::Refuse(A380PowerRefusal::StoredStock));
+        // a380_power_decision is only computed for stored Advanced, so this is
+        // exactly the a380_v1 == None case the old arms mishandled.
+        let a380_power_decision: Option<A380PowerDecision> = None;
+        let mut legacy_targets = vec![("tempLimitC", 90.0)];
+        assert_eq!(route_a380_power(a380_power_decision, &mut legacy_targets), None);
+        let decline = a380_post_power_decline(true,
+            "A380 power is unsupported by the bundled V1 runtime; no write was attempted")
+            .expect("A380 power must return an error, never None/compatibility");
+        let error = decline.unwrap_err();
+        assert!(!error.contains("105"), "no shared 105 W fallback: {error}");
+        assert_eq!(legacy_targets, vec![("tempLimitC", 90.0)],
+            "the unrelated temperature control is preserved for the caller's plan");
+    }
+
+    #[test]
+    fn a380_power_ownership_has_exactly_one_writer() {
+        use super::super::apply_gates::{A380PowerDecision, A380PowerRefusal};
+        let mut legacy = vec![("powerLimitW", 99.0)];
+        assert_eq!(route_a380_power(Some(A380PowerDecision::V2), &mut legacy), None);
+        assert!(legacy.is_empty(), "V2 owns power and leaves no legacy writer");
+        for watts in [44.0, 66.0, 67.0, 75.0] {
+            let mut legacy = vec![("powerLimitW", 99.0), ("tempLimitC", 90.0)];
+            let attempt = route_a380_power(Some(A380PowerDecision::V1 {
+                target_w: watts, min_w: 21.0, step_w: 1.0,
+            }), &mut legacy);
+            assert_eq!(attempt, Some((watts, 21.0, 1.0)));
+            assert_eq!(legacy.iter().filter(|(key, _)| *key == "powerLimitW").count(), 1);
+            assert_eq!(legacy.iter().find(|(key, _)| *key == "powerLimitW").unwrap().1, watts);
+            assert!(legacy.iter().any(|(key, _)| *key == "tempLimitC"), "temperature routing is preserved");
+        }
+        let mut refused = vec![("powerLimitW", 50.0)];
+        assert_eq!(route_a380_power(Some(A380PowerDecision::Refuse(A380PowerRefusal::AboveMaximum)), &mut refused), None);
+        assert!(refused.is_empty(), "a refusal cannot leave a power writer");
+        let mut ineligible = vec![("powerLimitW", 50.0)];
+        assert_eq!(route_a380_power(None, &mut ineligible), None);
+        assert_eq!(ineligible, vec![("powerLimitW", 50.0)], "non-A380 routing is untouched");
     }
 
     #[test]

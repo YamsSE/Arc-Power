@@ -2,6 +2,11 @@
 // Each code gets a clear, actionable message for a per-control toast.
 
 import type { OcErrorCode } from '../types.ts';
+import { LOCKED_MODE_GUIDANCE, POLICY_NOTE_TITLE } from '../../shared/apply-copy.js';
+import { heldLock, resetStockVerdict } from '../../shared/reset-verdict.js';
+
+// Re-exported so existing renderer importers keep one M22 source of truth.
+export { LOCKED_MODE_GUIDANCE };
 
 /** Only retry a waiver refusal when no control reports an uncertain write. */
 export function shouldRetryWaiverApply(result: import('../types.ts').ApplyResult, retryCount: number): boolean {
@@ -40,11 +45,9 @@ export const CONTROL_LABELS: Record<string, string> = {
 const ERROR_MESSAGES: Record<OcErrorCode, string> = {
   'waiver-not-set': 'The warranty waiver is not accepted for this GPU. Accept the waiver and apply again.',
   'out-of-range': 'The value is outside the range supported by this GPU - the slider clamps to the supported range.',
-  // M22: reworded - there is NO in-session unlock on driver 8974 (a {0,0}
-  // GpuLockSet write min-pins instead of unlocking and resetToDefaults does
-  // not clear a held lock), so the old "Unlock it to apply changes" offered
-  // an action that does not exist - the honest guidance is the reboot.
-  'locked-mode': 'Overclocking is locked on this GPU (voltage locked mode). The GPU lock is held - reboot to clear it, then apply changes.',
+  // M22: the sentence lives in src/shared/apply-copy.js so the tray and the
+  // boot path say the same thing as the renderer.
+  'locked-mode': LOCKED_MODE_GUIDANCE,
   'reset-required': 'This GPU requires a reset before the value can be applied. Reset the device and apply again.',
   unsupported: 'This control is not supported on this GPU.',
   'unavailable-symbol': 'The IGCL runtime on this driver is missing the API for this control - update the Intel graphics driver.',
@@ -162,6 +165,58 @@ export function unverifiedApplyText(per: import('../types.ts').PerControlResult 
   if (message && !/^The GPU driver refused the change/.test(message)) return message;
   return 'The driver accepted the change, but its read-back could not confirm it. '
     + 'The value may or may not be applied; refresh after the driver settles, then re-check this setting.';
+}
+
+export interface ResetFailureEvidence {
+  /** The reset rejection (Error, string or anything thrown). */
+  error?: unknown;
+  /** The device state read BEFORE the reset (a held lock shows here). */
+  beforeState?: unknown;
+  /** The device state read AFTER the reset, when one was returned. */
+  afterState?: unknown;
+  caps?: {
+    ranges?: Record<string, { default?: number | null }>;
+    controls?: Record<string, boolean | undefined>;
+  } | null;
+}
+
+/**
+ * True when a device state carries a HELD GPU lock (a non-zero voltage/freq
+ * pair - {0,0} is the driver's unlocked/dynamic reading). The predicate
+ * lives in src/shared/reset-verdict.js; this historical export is the same
+ * function so the renderer, boot reset and verdict cannot drift.
+ */
+export { heldLock as heldGpuLock };
+
+/** The reason text of a rejection, verbatim; '' when nothing was thrown. */
+function resetErrorText(error: unknown): string {
+  if (error === null || error === undefined || error === '') return '';
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  return String(error);
+}
+
+/**
+ * The failure body for a profile load whose reset-to-stock did not verify.
+ * The rejection reason is kept VERBATIM, then the shared verdict's failures
+ * verbatim, then POLICY NOTES (`Policy note: ...` - the app's device row
+ * disagreeing with the driver's own default is not a failure), and the M22
+ * lock guidance only when a lock is held (state or reason; never twice).
+ * The fixed sentence is only the last resort - it never replaces a reason.
+ */
+export function resetFailureText({ error, beforeState, afterState, caps }: ResetFailureEvidence): string {
+  const reason = resetErrorText(error);
+  const verdict = afterState ? resetStockVerdict(afterState, caps) : null;
+  const lockHeld = heldLock(beforeState, caps) || verdict?.lockHeld === true || /gpuLock/i.test(reason);
+  const parts: string[] = [];
+  if (reason) parts.push(reason);
+  if (verdict && verdict.failures.length > 0) parts.push(verdict.failures.join('; '));
+  for (const note of verdict?.policyNotes ?? []) parts.push(`${POLICY_NOTE_TITLE}: ${note}`);
+  if (lockHeld && !reason.includes(LOCKED_MODE_GUIDANCE)) parts.push(LOCKED_MODE_GUIDANCE);
+  if (parts.length === 0) {
+    return 'The reset to stock could not be verified; no profile settings were written.';
+  }
+  return parts.join(' ');
 }
 
 /** Prefer a possibly changed voltage state over a simultaneous clock refusal. */

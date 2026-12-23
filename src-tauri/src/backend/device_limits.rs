@@ -55,6 +55,12 @@ fn normalize_pci_id(value: Option<&str>) -> String {
     padded[padded.len().saturating_sub(4)..].to_owned()
 }
 
+/// Canonical four-hex-digit A380 PCI device match. The marketing name is
+/// never consulted.
+pub(crate) fn is_a380_pci(pci_device_id: Option<&str>) -> bool {
+    normalize_pci_id(pci_device_id) == "56a5"
+}
+
 fn pci_id_of(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(text)) => normalize_pci_id(Some(text)),
@@ -129,7 +135,10 @@ const A380_STOCK: DeviceLimits = DeviceLimits {
 
 const A380_ADVANCED: DeviceLimits = DeviceLimits {
     listed: true,
-    power_limit_w: Some(ControlLimit { min: None, max: Some(225.0), step: None, unclamp: false }),
+    // Advanced exposure is capped at 75 W. The raw V2 witness supplies the
+    // positive minimum and step; gpu_capabilities declines the control when
+    // that witness is missing or invalid.
+    power_limit_w: Some(ControlLimit { min: None, max: Some(75.0), step: None, unclamp: false }),
     temp_limit_c: Some(ControlLimit { min: None, max: Some(90.0), step: None, unclamp: false }),
     gpu_volt_offset_v: Some(ControlLimit { min: Some(-0.800), max: None, step: Some(0.001), unclamp: false }),
 };
@@ -260,7 +269,7 @@ mod tests {
         assert_eq!((pl(&a380), tl(&a380)), (Some(66.0), Some(90.0)));
         assert_eq!(a380.gpu_volt_offset_v, Some(volt(-0.5, None, 0.001, false)));
         let a380a = device_limits_of(Some(A380_PCI_DEVICE_ID), None, true);
-        assert_eq!((pl(&a380a), tl(&a380a)), (Some(225.0), Some(90.0)));
+        assert_eq!((pl(&a380a), tl(&a380a)), (Some(75.0), Some(90.0)));
         assert_eq!(a380a.gpu_volt_offset_v, Some(volt(-0.8, None, 0.001, false)));
         for advanced in [false, true] {
             let a310 = device_limits_of(Some(A310_PCI_DEVICE_ID), None, advanced);

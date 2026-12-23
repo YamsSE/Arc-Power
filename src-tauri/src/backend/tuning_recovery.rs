@@ -1193,6 +1193,23 @@ mod tests {
     }
 
     #[test]
+    fn prove_lock_pins_a_set_pair_as_not_stock_and_a_zero_pair_as_stock() {
+        assert_eq!(prove_lock(&json!({})), None);
+        assert_eq!(prove_lock(&json!({"gpuLock": null})), None);
+        assert_eq!(
+            prove_lock(&json!({"gpuLock": {"voltageV": 0, "freqMhz": 0}})),
+            None,
+            "a zero pair is the driver's unlocked reading"
+        );
+        assert_eq!(
+            prove_lock(&json!({"gpuLock": {"freqMhz": 2600, "voltageV": 1}})),
+            Some(StockVerdict::NotStock(
+                "gpuLock is set ({\"freqMhz\":2600,\"voltageV\":1})".to_owned()
+            ))
+        );
+    }
+
+    #[test]
     fn a_supported_but_unreadable_power_limit_is_unprovable_not_stock() {
         let snapshot = trap_snapshot();
         let device = device();

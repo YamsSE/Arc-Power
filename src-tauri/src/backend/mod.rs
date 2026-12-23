@@ -25,6 +25,8 @@ pub(crate) mod profile_apply_preflight;
 pub mod host_apply;
 pub mod gpu_apply;
 pub(crate) mod gpu_apply_identity;
+#[allow(dead_code)] // Private, mock-only identity diagnostic; no product call site.
+pub(crate) mod legacy_identity;
 pub mod fan_apply;
 pub mod graphics;
 pub mod display;
@@ -63,6 +65,8 @@ pub mod pdh_gpu_engine;
 pub mod gpu_memory;
 pub mod vendor_telemetry;
 pub mod sysman_power;
+#[allow(dead_code)] // Private, explicitly invoked capability seam; not routed in phase 1.
+pub(crate) mod sysman_power_capability;
 pub mod sysman_voltage;
 pub mod sysman;
 pub mod vf_apply;

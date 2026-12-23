@@ -1,4 +1,41 @@
 ## Migration status
+- A380 Advanced power exposure is capped at 75 W only when the raw same-device
+  V2 witness supplies an absolute W range with a positive, on-grid minimum and
+  a positive step. The ceiling is anchored to that grid; missing or invalid
+  witness data leaves the control unavailable. This is an exposure policy, not
+  proof that A380 hardware accepts 75 W. Stock A380, A310, other GPU rows and
+  the non-A380 shared 105 W clamp remain unchanged. A stored-Advanced A380
+  power request above its raw V2 witness now has a private exact V1 attempt
+  between the validated driver minimum and 75 W: one sustained-only set, strict
+  same-device readback, no PL2 companion and no V2/Sysman/compatibility
+  fallback. PL2 was not verified. The shared boot/tray host planner applies the same stored-mode gate:
+  a Stock-stored profile cannot use the exception, and that control is refused
+  rather than delegated to compatibility. Once an A380 power control is
+  present, post-planning Delegate and Declined outcomes are converted to A380
+  refusals instead of broker handoff. Evidence is mock/fake only and
+  hardware acceptance is not claimed. The portable build is a separate
+  packaging surface and was not built in this phase.
+- The private A380 legacy IGCL identity diagnostic is **mock-only and
+  uninvoked**: no real provider has been exercised and no hardware support is
+  verified. It follows Intel's Code_Ver1.0 x64 ABI evidence: the version-0
+  adapter-properties buffer is 320 bytes with a caller-owned 8-byte LUID buffer,
+  and PCI properties are 64 bytes with domain/bus/device/function taken from the
+  observed address (never a default domain). It does not use model names,
+  ordinals or the old reserved adapter bytes as a BDF; LUID is corroboration
+  only and never disambiguates a duplicate BDF. The bundled runtime's private
+  property ID 5 and its 1.5x synthetic maximum are **not** accepted as a range
+  witness. The diagnostic exposes no power/range fields, calls no power getter
+  or setter, and establishes **no 75 W capability**; the existing 105 W legacy
+  clamp and A380 apply behavior are unchanged.
+- The private A380 read-only Sysman diagnostic seam is **fake-only and
+  uninvoked**: no real provider or hardware verification exists. It requires
+  explicitly persisted Advanced mode and full PCI identity; no domain or
+  descriptor is mapped to the IGCL control. A reported current value above an
+  IGCL maximum is only an apparent unmapped discrepancy, not an upper bound or
+  evidence that 75 W is supported. Zero-initialized in/out descriptor values
+  remain unknown when the getter cannot prove they were populated. Bounded
+  repeated enumeration detects observed instability but cannot provide an
+  atomic snapshot against changes between driver calls.
 - Rust owns persistence (profiles, settings, layouts, stability, game/recording,
   fan-resume, window-state) plus native build/driver info, open-external, native
   file/folder dialogs, recording folder/storage/process inventory, clipboard

@@ -16,7 +16,7 @@
 // the elevated apply-worker.
 
 import { validateSettingsPayload } from '../renderer/pure/settings.ts';
-import { isBattlemageGpuName } from '../renderer/pure/hardware-icons.ts';
+import { isAlchemistGpuName, isBattlemageGpuName } from '../renderer/pure/hardware-icons.ts';
 import { isValidNativeVfCurve } from '../renderer/pure/vf-curve.ts';
 import { hasScalarCoreOffsets, repairLegacyScalarProfile } from '../renderer/pure/profile-core-surface.ts';
 import { applyOnce } from './apply-once.js';
@@ -188,8 +188,8 @@ export function deviceGateThresholds(limitsKey, advanced, ranges = null) {
   const limits = deviceLimitsOf(identity, { advanced: advanced === true });
   if (!limits || !limits.listed) {
     return advanced
-      ? { plMax: EXTENDED_PL_MAX_W, tlMax: EXTENDED_TL_MAX_C }
-      : { plMax: STD_PL_MAX_W, tlMax: STD_TL_MAX_C };
+      ? { plMax: EXTENDED_PL_MAX_W, tlMax: EXTENDED_TL_MAX_C, listed: false }
+      : { plMax: STD_PL_MAX_W, tlMax: STD_TL_MAX_C, listed: false };
   }
   const livePowerMax = ranges?.powerLimitW?.units === 'W'
     && typeof ranges.powerLimitW.max === 'number'
@@ -201,6 +201,7 @@ export function deviceGateThresholds(limitsKey, advanced, ranges = null) {
       : (livePowerMax ?? (advanced ? EXTENDED_PL_MAX_W : STD_PL_MAX_W)),
     tlMax: typeof limits.tempLimitC?.max === 'number' ? limits.tempLimitC.max
       : (advanced ? EXTENDED_TL_MAX_C : STD_TL_MAX_C),
+    listed: true,
   };
 }
 
@@ -247,6 +248,62 @@ export const OC_MODE_REFUSAL_MSG =
 export const OC_CEILING_REFUSAL_MSG =
   'This value is above the maximum the GPU can accept. Nothing was changed.';
 
+/** The A-series ceiling copy's control nouns/units (not a hardware value). */
+const A_SERIES_CEILING_LABELS = {
+  powerLimitW: { label: 'power limit', unit: 'W' },
+  tempLimitC: { label: 'temperature limit', unit: 'C' },
+};
+
+/** A short card label from the device name ('Intel Arc A380 Graphics' -> 'Arc A380'). */
+function aSeriesCardLabel(limitsKey) {
+  const name = typeof limitsKey?.deviceName === 'string' ? limitsKey.deviceName.trim() : '';
+  const model = /\bA(\d{3,4})\b/i.exec(name);
+  if (model) return `Arc A${model[1]}`;
+  return name.length > 0 ? name : 'This Arc A-series card';
+}
+
+/** A number as the refusal copy prints it (integers stay integers). */
+function copyNumber(value) {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)));
+}
+
+/**
+ * The device identity a parent sends to the elevated apply worker
+ * (`limitsKey`) and the worker normalizes back: the AIB fields the
+ * device-limits table keys on PLUS the display name and PCI vendor the
+ * NAMED A-series refusal reads. Without a device name (or an Intel
+ * vendor+device pair) the worker's gate can only answer with the generic
+ * ceiling text, even though the parent showed the named sentence.
+ * @param {{ pciDeviceId?: unknown, pciVendorId?: unknown, aibVendor?: unknown, aibModel?: unknown, deviceName?: unknown }|null|undefined} limitsKey
+ * @returns {{ pciDeviceId: unknown, pciVendorId: unknown, aibVendor: unknown, aibModel: unknown, deviceName: unknown }|null}
+ */
+export function workerLimitsKey(limitsKey) {
+  if (!limitsKey || typeof limitsKey !== 'object') return null;
+  return {
+    pciDeviceId: limitsKey.pciDeviceId ?? null,
+    pciVendorId: limitsKey.pciVendorId ?? null,
+    aibVendor: limitsKey.aibVendor ?? null,
+    aibModel: limitsKey.aibModel ?? null,
+    deviceName: limitsKey.deviceName ?? null,
+  };
+}
+
+/**
+ * The NAMED ceiling refusal for an A-series LISTED card: the card, the saved
+ * value and the resolved cap all come from the live row/request - the cap is
+ * never hardcoded. One sentence per refused control, one closing fact.
+ */
+function aSeriesCeilingMessage(limitsKey, over, savedValues, capValues) {
+  const card = aSeriesCardLabel(limitsKey);
+  const sentences = over.map((key) => {
+    const { label, unit } = A_SERIES_CEILING_LABELS[key];
+    const saved = copyNumber(savedValues[key]);
+    const cap = copyNumber(capValues[key]);
+    return `${card}: the profile's ${label} is ${saved} ${unit}, above the ${cap} ${unit} Advanced cap for this card. Lower the saved value to ${cap} ${unit} or below, then apply again.`;
+  });
+  return `${sentences.join(' ')} Nothing was changed.`;
+}
+
 /**
  * The OC-mode gate. Returns null when the settings are acceptable in the
  * current mode, else the refusal descriptor { mode, controls, message }.
@@ -290,15 +347,18 @@ export const OC_CEILING_REFUSAL_MSG =
  * @param {string} ocMode 'stock' | 'advanced'
  * @param {Record<string, unknown>} settings
  * @param {Record<string, { units?: string }>} [ranges]
- * @param {{ pciDeviceId?: string|null, aibVendor?: string|null, aibModel?: string|null }|null} [limitsKey]
+ * @param {{ pciDeviceId?: string|null, pciVendorId?: string|null, aibVendor?: string|null, aibModel?: string|null, deviceName?: string|null }|null} [limitsKey]
  *   M17c: the device identity (the caps object - the device-limits table
- *   keys on it); null/absent -> the default row (today's thresholds).
+ *   keys on pciDeviceId/aibVendor/aibModel); null/absent -> the default row
+ *   (today's thresholds). The NAMED A-series refusal also reads deviceName
+ *   (or the PCI vendor+device pair), so the elevated worker's limits-key
+ *   carries them too (workerLimitsKey).
  * @returns {{ mode: string, controls: string[], message: string } | null}
  */
 export function ocModeRefusal(ocMode, settings, ranges = null, limitsKey = null) {
   if (!settings || typeof settings !== 'object') return null;
   const mode = ocMode === OC_MODE_ADVANCED ? OC_MODE_ADVANCED : OC_MODE_STOCK;
-  const { plMax, tlMax } = deviceGateThresholds(limitsKey, mode === OC_MODE_ADVANCED, ranges);
+  const { plMax, tlMax, listed } = deviceGateThresholds(limitsKey, mode === OC_MODE_ADVANCED, ranges);
   const isWcUnits = (key) => {
     const units = ranges?.[key]?.units ?? null;
     if (units === null || units === undefined) return true; // unknown -> historical behavior
@@ -308,6 +368,16 @@ export function ocModeRefusal(ocMode, settings, ranges = null, limitsKey = null)
   if (typeof settings.powerLimitW === 'number' && settings.powerLimitW > plMax && isWcUnits('powerLimitW')) over.push('powerLimitW');
   if (typeof settings.tempLimitC === 'number' && settings.tempLimitC > tlMax && isWcUnits('tempLimitC')) over.push('tempLimitC');
   if (over.length === 0) return null;
+  if (mode === OC_MODE_ADVANCED && listed === true
+    && isAlchemistGpuName(limitsKey?.deviceName, limitsKey)) {
+    // The A-series listed card gets the NAMED refusal; the generic ceiling
+    // text remains for non-A-series/unlisted cards.
+    return {
+      mode,
+      controls: over,
+      message: aSeriesCeilingMessage(limitsKey, over, settings, { powerLimitW: plMax, tempLimitC: tlMax }),
+    };
+  }
   return {
     mode,
     controls: over,
@@ -1375,10 +1445,13 @@ export async function applySettingsRouted({ backend, oldIgcl, deviceId, deviceKe
           { sleep, log },
         );
         if (verifiedVoltageResult(result, wantedOffsetV)) {
-          perControl.gpuVoltOffsetV = { ok: true, readBackEqual: true };
-          if (wantedOffsetV !== settings.gpuVoltOffsetV) {
-            log(`[apply] negative Alchemist voltage was capped at ${wantedOffsetV.toFixed(3)} V (the requested value was ${settings.gpuVoltOffsetV.toFixed(3)} V)`);
-          }
+          // The cap is a NOTE on a successful write, never a failure: the
+          // request was reduced to the Alchemist apply-path floor.
+          const floorNote = wantedOffsetV !== settings.gpuVoltOffsetV
+            ? `requested ${settings.gpuVoltOffsetV.toFixed(3)} V, applied ${wantedOffsetV.toFixed(3)} V (the Alchemist apply-path floor)`
+            : null;
+          perControl.gpuVoltOffsetV = { ok: true, readBackEqual: true, ...(floorNote ? { message: floorNote } : {}) };
+          if (floorNote) log(`[apply] negative Alchemist voltage was capped: ${floorNote}`);
         } else {
           // The Sysman setter may already carry the driver-uncertain warning
           // (sysman_voltage partial_failure). Append only the cleared-first
@@ -1944,6 +2017,13 @@ export async function executeApply({ backend, oldIgcl, deviceId, deviceKey: expe
   if (partialCapability) {
     log(`[apply] mixed capability ceiling: routing available controls; refusing ${capabilityControls.join(', ')}`);
   }
+  // The pre-clamp voltage request, kept so a request the Alchemist
+  // apply-path floor reduces can report the honest requested/applied pair
+  // (a successful write WITH a note, never a failure).
+  const requestedVoltOffsetV = typeof routedSettings.gpuVoltOffsetV === 'number'
+    && Number.isFinite(routedSettings.gpuVoltOffsetV)
+    ? routedSettings.gpuVoltOffsetV
+    : null;
   const clamped = {};
   for (const [key, value] of Object.entries(routedSettings)) {
     if (value === null || value === undefined) continue;
@@ -1994,6 +2074,32 @@ export async function executeApply({ backend, oldIgcl, deviceId, deviceKey: expe
     ? OC_MODE_STOCK
     : ocMode;
   const out = await applySettingsRouted({ backend, oldIgcl, deviceId, deviceKey, physicalTarget, settings: clamped, opts, log, delayedVerifyMs, sleep, ranges: effectiveClampRanges, mode: routeMode, sysmanPowerLimits, limitsKey: { pciDeviceId: caps.pciDeviceId ?? null, aibVendor: caps.aibVendor ?? null, aibModel: caps.aibModel ?? null } });
+  {
+    // The clamp above may have reduced a negative request to the Alchemist
+    // apply-path floor before the routed writer ever saw it. Report the
+    // user's requested value beside the applied one - the write succeeded.
+    const appliedVoltOffsetV = typeof clamped.gpuVoltOffsetV === 'number' ? clamped.gpuVoltOffsetV : null;
+    const per = out.result.perControl.gpuVoltOffsetV;
+    // A held lock owns the voltage/frequency pair: its branch only clears a
+    // stale Sysman offset (and reports ok with no message), so the floor note
+    // would claim a -0.200 V write that never happened.
+    const lockRequested = Boolean(settings.gpuLock) && typeof settings.gpuLock === 'object'
+      && (Math.abs(Number(settings.gpuLock.voltageV ?? 0)) > 1e-9
+        || Math.abs(Number(settings.gpuLock.freqMhz ?? 0)) > 1e-9);
+    if (requestedVoltOffsetV !== null
+      && !lockRequested
+      && requestedVoltOffsetV < ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V
+      && caps.ranges?.gpuVoltOffsetV?.units === 'V'
+      && appliedVoltOffsetV !== null
+      && appliedVoltOffsetV >= ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V - 1e-9
+      && per?.ok === true
+      && typeof per.message !== 'string') {
+      out.result.perControl.gpuVoltOffsetV = {
+        ...per,
+        message: `requested ${requestedVoltOffsetV.toFixed(3)} V, applied ${appliedVoltOffsetV.toFixed(3)} V (the Alchemist apply-path floor)`,
+      };
+    }
+  }
   let state = null;
   try { state = await backend.getCurrentSettings(deviceId); } catch { /* degraded */ }
   // DriverStore exposes the stock temperature surface. The extended

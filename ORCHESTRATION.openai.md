@@ -3,12 +3,12 @@
 > **Conditional activation.** This OpenAI mapping applies **only when an OpenAI
 > model is selected as the active model** (for example in `.opencode/opencode.json`
 > or the session's selected model). When the active model is not an OpenAI model
-> — e.g. the current OpenCode Go setup — the mapping in `ORCHESTRATION.md` applies
+> — e.g. the current OpenScale setup — the mapping in `ORCHESTRATION.md` applies
 > instead.
 
 > **Reference/prepared alternative, not the active configuration.** The active
-> project config is `.opencode/opencode.json` and it currently targets OpenCode
-> Go, so the models below are **not** what this repository runs today. Switching
+> project config is `.opencode/opencode.json` and it currently targets OpenScale,
+> so the models below are **not** what this repository runs today. Switching
 > providers is done by changing `.opencode/opencode.json` to the OpenAI IDs —
 > editing this document does nothing on its own, and this file is not a switch.
 

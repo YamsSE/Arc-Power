@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { sanitizeSettings, clampSettings, sanitizeGraphicsSettings, sanitizeDisplaySettings } from './ipc-core.js';
-import { executeApply, withCapabilityFlags, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODE_STOCK, OC_MODE_ADVANCED } from './apply-routing.js';
+import { executeApply, withCapabilityFlags, ocModeRefusal, refusalPerControl, extendedUnavailableRefusal, extendedUnavailablePerControl, extendedRangesFor, isSysmanPrimaryPowerRequest, wcUnitControls, workerLimitsKey, EXTENDED_UNAVAILABLE_MSG, OC_MODE_STOCK, OC_MODE_ADVANCED } from './apply-routing.js';
 import { displayKeyInNamespace, normalizeDisplayStateIdentity } from './display-identity.js';
 import { validateSafeGameCandidate } from './game-candidate.js';
 
@@ -516,13 +516,10 @@ export async function runApplyWorker({ reqPath, outPath, backend, oldIgcl, log =
     // portable branch overrides the decode parent-side); the parent's
     // limits-key makes the worker's gate match the user-facing surface.
     // Absent -> the worker's own caps (the historical behavior).
-    const limitsKey = req.limitsKey && typeof req.limitsKey === 'object'
-      ? {
-          pciDeviceId: req.limitsKey.pciDeviceId ?? null,
-          aibVendor: req.limitsKey.aibVendor ?? null,
-          aibModel: req.limitsKey.aibModel ?? null,
-        }
-      : null;
+    // Keep every field the gate reads, including the device name and PCI
+    // vendor the NAMED A-series refusal needs (dropping them degraded the
+    // worker's copy to the generic ceiling text).
+    const limitsKey = workerLimitsKey(req.limitsKey);
     // M17d (Run D): the APPLY MODE is the same value ocModeRefusal receives
     // (the request's ocMode for interactive applies, OC_MODE_ADVANCED for
     // profile applies - a profile applies as saved) and the same value

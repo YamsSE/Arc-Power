@@ -265,13 +265,14 @@ const A380_ROW_STOCK: DeviceLimits = {
   tempLimitC: { max: 90 },
 };
 
-/** The Arc A380 ADVANCED shape: PL 225 W (user-specified ceiling for the
- *  A380 in advanced mode) + the Alchemist TL ceiling 90 C (no evidence
- *  of a higher KMD ceiling on the A380). */
+/** The Arc A380 ADVANCED shape: PL 75 W (the approved A380 Advanced
+ *  exposure ceiling) + the Alchemist TL ceiling 90 C (no evidence of a
+ *  higher KMD ceiling on the A380). The native finalizer preserves the
+ *  positive driver minimum/step and declines an invalid V2 witness. */
 const A380_ROW_ADVANCED: DeviceLimits = {
   listed: true,
   gpuVoltOffsetV: { min: ALCHEMIST_VOLT_FLOOR_V, step: 0.001 }, // A-series -200 mV floor (both shapes)
-  powerLimitW: { max: 225 },
+  powerLimitW: { max: 75 },
   tempLimitC: { max: 90 },
 };
 
@@ -330,10 +331,10 @@ const LISTED_ROWS: Record<string, (input: DeviceLimitsInput, advanced: boolean) 
       ...(pl !== undefined ? { powerLimitW: { max: pl } } : {}),
     };
   },
-  // The A380: 0x56A5 (pci-ids-verified). Stock 66 W / advanced 225 W
-  // (user-specified ceilings - the driver may report a lower max ~55 W;
-  // IGS sets 66 W; the row overrides so the slider exposes the IGS-spec
-  // ceiling). TL 90 C (shared Alchemist ceiling).
+  // The A380: 0x56A5 (pci-ids-verified). Stock 66 W / advanced 75 W.
+  // The stock row exposes the IGS-spec 66 W ceiling; the advanced row is the
+  // approved 75 W exposure, never a 225 W or generic 315 W fallback. TL 90 C
+  // (shared Alchemist ceiling).
   [A380_PCI_DEVICE_ID]: (_input, advanced) => advanced ? A380_ROW_ADVANCED : A380_ROW_STOCK,
   // The A310: 0x56A6 (pci-ids-verified). PL 75 W for both shapes
   // (user-specified ceiling). TL 90 C.

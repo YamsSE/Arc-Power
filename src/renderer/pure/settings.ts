@@ -10,6 +10,8 @@ import type { Capabilities, DeviceState, FanMode, LockRange, RangeInfo, Settings
 import { MAX_CURVE_POINTS } from './curve.ts';
 import { ALCHEMIST_VOLT_FLOOR_V, A770_PCI_DEVICE_ID, defaultLimitsOf, deviceLimitsOf } from './device-limits.ts';
 import { isAlchemistGpuName } from './hardware-icons.ts';
+import { resetStockVerdict } from '../../shared/reset-verdict.js';
+import type { ResetVerdictCaps } from '../../shared/reset-verdict.js';
 
 // F3 PT clamp (M2C-A): the driver setter refuses temp limits above 90 C
 // (0x44000005). The exposed max is pinned here on top of the backend clamp
@@ -528,31 +530,18 @@ export function vfDivergenceMessage(
   return parts.join('. ');
 }
 
-/** True when every supported tuning control already reads its stock default. */
+/**
+ * True when every supported tuning control already reads stock.
+ * Delegates to the ONE shared verdict (src/shared/reset-verdict.js) the
+ * broker's reset verification and the boot apply also use - policy notes
+ * (the app's device row disagreeing with the driver's own default) never
+ * make the state non-stock.
+ */
 export function tuningStateIsStock(
   state: unknown,
-  caps: { ranges?: Record<string, { default?: number | null }> } | null | undefined,
+  caps: ResetVerdictCaps | null | undefined,
 ): boolean {
-  if (!state || typeof state !== 'object') return false;
-  const record = state as Record<string, unknown>;
-  for (const [key, range] of Object.entries(caps?.ranges ?? {})) {
-    const live = record[key];
-    if (live === null || live === undefined || !range) continue;
-    if (typeof range.default !== 'number' || !Number.isFinite(range.default)) continue;
-    if (typeof live !== 'number' || !Number.isFinite(live)) return false;
-    if (Math.abs(live - range.default) > 1e-6) return false;
-  }
-  const lock = record.gpuLock as { voltageV?: number; freqMhz?: number } | null | undefined;
-  if (lock && (Math.abs(Number(lock.voltageV ?? 0)) > 1e-9 || Math.abs(Number(lock.freqMhz ?? 0)) > 1e-9)) return false;
-  const stock = record.vfCurveDefault as Array<{ freqMhz?: number }> | null | undefined;
-  const liveCurve = record.vfCurve as Array<{ freqMhz?: number }> | null | undefined;
-  if (Array.isArray(stock) && Array.isArray(liveCurve)) {
-    if (stock.length !== liveCurve.length) return false;
-    for (let index = 0; index < stock.length; index += 1) {
-      if (Number(stock[index]?.freqMhz) !== Number(liveCurve[index]?.freqMhz)) return false;
-    }
-  }
-  return true;
+  return resetStockVerdict(state, caps ?? null).stock;
 }
 
 /**

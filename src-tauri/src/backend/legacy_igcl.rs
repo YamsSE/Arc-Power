@@ -57,6 +57,88 @@ pub fn apply_extended_power(
     }
 }
 
+fn a380_grid_member(value: f64, min: f64, step: f64) -> bool {
+    if !(value.is_finite() && min.is_finite() && step.is_finite()) || step <= 0.0 { return false; }
+    let steps = (value - min) / step;
+    steps.is_finite() && (steps - steps.round()).abs() <= 1e-9 * steps.abs().max(1.0)
+}
+
+fn a380_exact_milliwatts(watts: f64) -> Option<f64> {
+    if !watts.is_finite() || watts <= 0.0 { return None; }
+    let milliwatts = watts * 1000.0;
+    if !milliwatts.is_finite() { return None; }
+    let rounded = milliwatts.round();
+    ((milliwatts - rounded).abs() <= 1e-9 * rounded.abs().max(1.0)).then_some(rounded)
+}
+
+fn a380_readback_matches(read_back_w: f64, requested_mw: f64) -> bool {
+    let Some(read_back_mw) = a380_exact_milliwatts(read_back_w) else { return false; };
+    (read_back_mw - requested_mw).abs() <= 1e-9 * requested_mw.abs().max(1.0)
+}
+
+fn a380_power_failure(code: &str, message: impl Into<String>, before_w: Option<f64>,
+    set_result: Option<u32>, read_back_w: Option<f64>, state_may_have_changed: bool) -> Value {
+    let mut result = json!({ "ok": false, "errorCode": code, "readBackEqual": false,
+        "message": message.into(), "sustainedOnly": true, "pl2Verified": false,
+        "stateMayHaveChanged": state_may_have_changed,
+        // A failed exact attempt is never "momentary-lie" upgraded into a
+        // success, and no compensating write is attempted.
+        "rollback": { "attempted": false, "ok": false,
+            "message": "the A380 exact V1 attempt never writes a second time" } });
+    if let Some(before) = before_w { result["beforeW"] = json!(before); }
+    if let Some(set_result) = set_result { result["setResult"] = json!(set_result); }
+    if let Some(read_back) = read_back_w { result["readBackValue"] = json!(read_back); }
+    result
+}
+
+/// One exact, sustained-only V1 attempt for a stored-Advanced A380. The target
+/// is never clamped or snapped. The shared 105 W floor is deliberately not
+/// applied. There is one setter call and no retry, second writer, or fallback.
+pub(crate) fn apply_a380_exact_power(
+    backend: &mut dyn LegacyBackend,
+    index: usize,
+    target_w: f64,
+    min_w: f64,
+    step_w: f64,
+    delayed_verify_ms: u64,
+) -> Value {
+    if !target_w.is_finite() || target_w <= 0.0 { return a380_power_failure("invalid-argument", "A380 power target must be finite and positive (zero disables V1)", None, None, None, false); }
+    if !min_w.is_finite() || min_w <= 0.0 || min_w > 75.0
+        || !step_w.is_finite() || step_w <= 0.0 {
+        return a380_power_failure("unsupported", "A380 V1 minimum or step is invalid", None, None, None, false);
+    }
+    if target_w < min_w || target_w > 75.0 || !a380_grid_member(target_w, min_w, step_w) {
+        return a380_power_failure("out-of-range", format!("A380 power {target_w} W is outside the exact V1 grid [{min_w}, 75] W"), None, None, None, false);
+    }
+    let Some(target_mw) = a380_exact_milliwatts(target_w) else {
+        return a380_power_failure("invalid-argument", format!("A380 power {target_w} W is not exactly representable in mW"), None, None, None, false);
+    };
+    let before_w = match backend.get_power_limit_w(index) {
+        Ok(value) if value.is_finite() && value >= 0.0 => value,
+        Ok(_) => return a380_power_failure("stale-state", "A380 power before-image is invalid; no write was attempted", None, None, None, false),
+        Err(result) => return a380_power_failure("stale-state", format!("A380 power before-image could not be read (0x{result:08x}); no write was attempted"), None, None, None, false),
+    };
+    if let Err(result) = backend.set_power_limit_mw(index, target_mw) {
+        return a380_power_failure(igcl_error_code(result).unwrap_or("io-failed"),
+            format!("A380 V1 setter refused {target_w} W (IGCL result 0x{result:08x})"),
+            Some(before_w), Some(result), None, false);
+    }
+    std::thread::sleep(Duration::from_millis(delayed_verify_ms));
+    match backend.get_power_limit_w(index) {
+        Ok(read_back) if a380_readback_matches(read_back, target_mw) => json!({
+            "ok": true, "readBackEqual": true, "readBackValue": read_back,
+            "requestedW": target_w, "beforeW": before_w,
+            "sustainedOnly": true, "pl2Verified": false,
+        }),
+        Ok(read_back) => a380_power_failure("io-failed",
+            format!("A380 V1 read-back {read_back} W != requested {target_w} W; no second write was attempted"),
+            Some(before_w), None, Some(read_back), true),
+        Err(result) => a380_power_failure("cleanup-pending",
+            format!("A380 V1 set succeeded but read-back failed (0x{result:08x}); no second write was attempted"),
+            Some(before_w), None, None, true),
+    }
+}
+
 pub fn apply_extended_temp(
     backend: &mut dyn LegacyBackend,
     index: usize,
@@ -171,6 +253,22 @@ pub(crate) fn current_identity_is_unique(adapters: &[AdapterInfo], identity: &su
 fn current_rows_unique(rows: &[(u32, u32, u32, u32, u32)], expected: (u32, u32, u32, u32, u32), index: usize) -> bool {
     let matching: Vec<_> = rows.iter().enumerate().filter(|(_, row)| row.0 == expected.0 && row.1 == expected.1).collect();
     matching.len() == 1 && matching[0].0 == index && *matching[0].1 == expected
+}
+
+/// Private identity-only adapter for the old runtime. It has no product call
+/// site and exposes no power/range operation.
+impl super::legacy_identity::LegacyIdentityProvider for LegacyIgcl {
+    fn handles(&mut self) -> Result<Vec<usize>, super::legacy_identity::LegacyQueryError> {
+        Ok((0..self.session.legacy_handle_count()).collect())
+    }
+    fn device_properties(&mut self, handle: usize)
+        -> Result<super::legacy_identity::LegacyDeviceObservation, super::legacy_identity::LegacyQueryError> {
+        self.session.legacy_device_observation(handle)
+    }
+    fn pci_properties(&mut self, handle: usize)
+        -> Result<super::legacy_identity::LegacyPciObservation, super::legacy_identity::LegacyQueryError> {
+        self.session.legacy_pci_observation(handle)
+    }
 }
 
 impl LegacyBackend for LegacyIgcl {
@@ -347,6 +445,17 @@ mod tests {
         assert!(!current_rows_unique(&[target], target, 1));
     }
 
+    #[test]
+    fn a380_current_identity_witness_rejects_missing_duplicate_or_stale_rows() {
+        let target = (0x8086, 0x56a5, 3, 0, 0);
+        assert!(current_rows_unique(&[target], target, 0));
+        assert!(!current_rows_unique(&[], target, 0));
+        assert!(!current_rows_unique(&[(0x8086, 0x56a5, 0, 0, 0)], target, 0));
+        assert!(!current_rows_unique(&[target, target], target, 0));
+        assert!(!current_rows_unique(&[(0x8086, 0x56a5, 4, 0, 0)], target, 0));
+        assert!(!current_rows_unique(&[target], target, 1));
+    }
+
     struct Mock {
         power: f64, temp: f64,
         power_set: u32, temp_set: u32,
@@ -366,6 +475,142 @@ mod tests {
         fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> {
             if let Some(result) = self.temp_read { Err(result) } else { Ok(self.temp_read_value.unwrap_or(self.temp)) }
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingPower {
+        writes: Vec<(usize, f64)>, temp_writes: usize,
+        read_back: f64, reject: bool,
+    }
+    impl LegacyBackend for RecordingPower {
+        fn set_power_limit_mw(&mut self, index: usize, mw: f64) -> Result<(), u32> {
+            self.writes.push((index, mw));
+            if self.reject { Err(0x4400_0004) } else { Ok(()) }
+        }
+        fn get_power_limit_w(&mut self, _: usize) -> Result<f64, u32> { Ok(self.read_back) }
+        fn set_temp_limit_c(&mut self, _: usize, _: f64) -> Result<(), u32> { self.temp_writes += 1; Ok(()) }
+        fn get_temp_limit_c(&mut self, _: usize) -> Result<f64, u32> { Ok(90.0) }
+    }
+    #[test]
+    fn legacy_power_fake_sends_one_exact_mw_write_and_reports_failure() {
+        let mut good = RecordingPower { read_back: 250.0, ..Default::default() };
+        assert_eq!(apply_extended_power(&mut good, 2, 250.0, 0)["ok"], true);
+        assert_eq!(good.writes, [(2, 250_000.0)]);
+        assert_eq!(good.temp_writes, 0);
+        let mut refused = RecordingPower { reject: true, ..Default::default() };
+        assert_eq!(apply_extended_power(&mut refused, 2, 250.0, 0)["ok"], false);
+        assert_eq!(refused.writes, [(2, 250_000.0)]);
+        assert_eq!(refused.temp_writes, 0);
+        let mut mismatch = RecordingPower { read_back: 249.0, ..Default::default() };
+        assert_eq!(apply_extended_power(&mut mismatch, 2, 250.0, 0)["ok"], false);
+        assert_eq!(mismatch.writes, [(2, 250_000.0)]);
+        assert_eq!(mismatch.temp_writes, 0);
+    }
+
+    #[test]
+    fn existing_generic_legacy_path_keeps_its_non_a380_floor() {
+        // This legacy function has no device argument. A later A380 path must
+        // not relax the shared floor for existing non-A380 users.
+        let mut legacy = RecordingPower { read_back: 105.0, ..Default::default() };
+        assert_eq!(apply_extended_power(&mut legacy, 0, 66.0, 0)["ok"], true);
+        assert_eq!(legacy.writes, [(0, 105_000.0)]);
+        assert_eq!(legacy.temp_writes, 0);
+    }
+
+    #[derive(Default)]
+    struct A380PowerFake {
+        writes: Vec<(usize, f64)>,
+        reads: std::collections::VecDeque<Result<f64, u32>>,
+        set_result: u32,
+        temp_writes: usize,
+    }
+    impl LegacyBackend for A380PowerFake {
+        fn set_power_limit_mw(&mut self, index: usize, milliwatts: f64) -> Result<(), u32> {
+            self.writes.push((index, milliwatts));
+            if self.set_result == 0 { Ok(()) } else { Err(self.set_result) }
+        }
+        fn get_power_limit_w(&mut self, _: usize) -> Result<f64, u32> {
+            self.reads.pop_front().unwrap_or(Err(0x4000_0006))
+        }
+        fn set_temp_limit_c(&mut self, _: usize, _: f64) -> Result<(), u32> {
+            self.temp_writes += 1; Ok(())
+        }
+        fn get_temp_limit_c(&mut self, _: usize) -> Result<f64, u32> {
+            self.temp_writes += 1; Ok(90.0)
+        }
+    }
+    fn a380_fake(before: Result<f64, u32>, after: Option<Result<f64, u32>>, set_result: u32) -> A380PowerFake {
+        let mut reads = std::collections::VecDeque::from(vec![before]);
+        if let Some(after) = after { reads.push_back(after); }
+        A380PowerFake { reads, set_result, ..Default::default() }
+    }
+
+    #[test]
+    fn a380_exact_v1_writes_once_in_mw_without_the_shared_floor() {
+        for watts in [44.0, 66.0, 67.0, 75.0] {
+            let mut fake = a380_fake(Ok(21.0), Some(Ok(watts)), 0);
+            let result = apply_a380_exact_power(&mut fake, 2, watts, 21.0, 1.0, 0);
+            assert_eq!(result["ok"], true, "{watts}: {result}");
+            assert_eq!(result["readBackEqual"], true);
+            assert_eq!(result["sustainedOnly"], true);
+            assert_eq!(result["pl2Verified"], false);
+            assert_eq!(fake.writes, [(2, watts * 1000.0)], "one exact V1 write in mW");
+            assert_eq!(fake.temp_writes, 0, "no temperature/PL2 companion");
+        }
+        // A two-watt grid anchored at 21 W is valid.
+        let mut anchored = a380_fake(Ok(21.0), Some(Ok(45.0)), 0);
+        let result = apply_a380_exact_power(&mut anchored, 0, 45.0, 21.0, 2.0, 0);
+        assert_eq!(result["ok"], true);
+        assert_eq!(anchored.writes, [(0, 45_000.0)]);
+    }
+
+    #[test]
+    fn a380_exact_v1_refuses_invalid_targets_before_any_backend_call() {
+        let cases = [(0.0, 21.0, 1.0), (-1.0, 21.0, 1.0), (f64::NAN, 21.0, 1.0),
+            (f64::INFINITY, 21.0, 1.0), (76.0, 21.0, 1.0), (20.0, 21.0, 1.0),
+            (44.5, 21.0, 1.0), (44.0, 0.0, 1.0), (44.0, 21.0, 0.0)];
+        for (target, min, step) in cases {
+            let mut fake = a380_fake(Ok(21.0), Some(Ok(target)), 0);
+            let result = apply_a380_exact_power(&mut fake, 0, target, min, step, 0);
+            assert_eq!(result["ok"], false, "{target}/{min}/{step}");
+            assert!(fake.writes.is_empty(), "no setter for {target}/{min}/{step}");
+            assert_eq!(fake.reads.len(), 2, "no before-image read for a rejected target");
+        }
+        let mut unrepresentable = a380_fake(Ok(21.0), Some(Ok(21.0002)), 0);
+        let result = apply_a380_exact_power(&mut unrepresentable, 0, 21.0002, 21.0001, 0.0001, 0);
+        assert_eq!(result["errorCode"], "invalid-argument");
+        assert!(unrepresentable.writes.is_empty());
+    }
+
+    #[test]
+    fn a380_exact_v1_keeps_before_image_and_never_writes_twice_on_failure() {
+        let mut refusal = a380_fake(Ok(21.0), None, 0x4400_0004);
+        let result = apply_a380_exact_power(&mut refusal, 0, 44.0, 21.0, 1.0, 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["beforeW"], 21.0);
+        assert_eq!(refusal.writes, [(0, 44_000.0)]);
+
+        for read_back in [105.0, 43.0, 44.5] {
+            let mut mismatch = a380_fake(Ok(21.0), Some(Ok(read_back)), 0);
+            let result = apply_a380_exact_power(&mut mismatch, 0, 44.0, 21.0, 1.0, 0);
+            assert_eq!(result["ok"], false, "read-back {read_back}");
+            assert_eq!(result["readBackEqual"], false);
+            assert_eq!(result["readBackValue"], read_back);
+            assert_eq!(result["stateMayHaveChanged"], true);
+            assert_eq!(result["rollback"]["attempted"], false);
+            assert_eq!(mismatch.writes, [(0, 44_000.0)], "no second write after mismatch");
+        }
+
+        let mut stale = a380_fake(Err(0x4000_0006), None, 0);
+        let result = apply_a380_exact_power(&mut stale, 0, 44.0, 21.0, 1.0, 0);
+        assert_eq!(result["errorCode"], "stale-state");
+        assert!(stale.writes.is_empty());
+
+        let mut unreadable = a380_fake(Ok(21.0), Some(Err(0x4000_0006)), 0);
+        let result = apply_a380_exact_power(&mut unreadable, 0, 44.0, 21.0, 1.0, 0);
+        assert_eq!(result["errorCode"], "cleanup-pending");
+        assert_eq!(result["stateMayHaveChanged"], true);
+        assert_eq!(unreadable.writes, [(0, 44_000.0)], "no cleanup write");
     }
 
     #[test]

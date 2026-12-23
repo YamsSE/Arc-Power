@@ -32,8 +32,10 @@
 // non-elevated instance fails honestly per control.
 
 import { TRAY_BALLOON_TITLE, trayBalloonForOutcome } from './tray.js';
+import { LOCKED_MODE_GUIDANCE } from '../shared/apply-copy.js';
+import { heldLock, resetStockVerdict } from '../shared/reset-verdict.js';
 import { canonicalProfileById } from './store/profile-identity.js';
-import { executeApply, withCapabilityFlags, ocModeRefusal, extendedUnavailableRefusal, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, EXTENDED_UNAVAILABLE_MSG, OC_MODE_ADVANCED, applyStateMayHaveChanged } from './apply-routing.js';
+import { executeApply, withCapabilityFlags, ocModeRefusal, extendedUnavailableRefusal, extendedRangesFor, tempCapabilityRefusal, tempCapabilityPerControl, isSysmanPrimaryPowerRequest, wcUnitControls, workerLimitsKey, EXTENDED_UNAVAILABLE_MSG, OC_MODE_ADVANCED, applyStateMayHaveChanged } from './apply-routing.js';
 import { physicalTargetOf, pnpParts } from './gpu-inventory.js';
 import { readWindowsPnpLocationSnapshot, resolvePnpDeviceByLiveLocation } from './windows-pnp-location.js';
 // M17c (step-4 N2): the clamp helper for the REFUSAL RECORDING - the
@@ -179,45 +181,140 @@ function comparableProfileSettings(settings, state, deviceName = null) {
   return comparable;
 }
 
-/** True when every supported OC control already reads its stock default. */
+/**
+ * True when every supported OC control already reads stock.
+ * Delegates to the ONE shared verdict (src/shared/reset-verdict.js) the
+ * broker's reset verification and the Profiles page also use. A controllable
+ * fan that is not auto is NOT stock (the classifier owns that rule), and a
+ * power/temperature value at the raw driver default is a policy note, never
+ * a failure.
+ */
 export function profileStateIsStock(state, caps) {
-  if (!state || typeof state !== 'object') return false;
-  for (const [key, range] of Object.entries(caps?.ranges ?? {})) {
-    const live = state[key];
-    if (live === null || live === undefined || !range) continue;
-    if (!Number.isFinite(Number(range.default))) continue; // ranges without a default are not checkable
-    if (!Number.isFinite(Number(live))) return false;
-    if (Math.abs(Number(live) - Number(range.default)) > 1e-6) return false;
-  }
-  if (state.gpuLock && (Math.abs(Number(state.gpuLock.voltageV ?? 0)) > 1e-9
-    || Math.abs(Number(state.gpuLock.freqMhz ?? 0)) > 1e-9)) return false;
-  const stock = state.vfCurveDefault;
-  const liveCurve = state.vfCurve;
-  if (Array.isArray(stock) && Array.isArray(liveCurve)) {
-    if (stock.length !== liveCurve.length) return false;
-    for (let index = 0; index < stock.length; index += 1) {
-      if (Number(stock[index]?.freqMhz) !== Number(liveCurve[index]?.freqMhz)) return false;
-    }
-  }
-  return true;
+  return resetStockVerdict(state, caps).stock;
 }
 
-/** Read → skip when already stock → reset → verify. Never writes on a failed read. */
+/**
+ * True when a device state carries a HELD GPU lock (a non-zero pair; {0,0} is
+ * unlocked). The predicate lives in src/shared/reset-verdict.js; this
+ * historical export is the same function so no surface can drift.
+ */
+export { heldLock as heldGpuLockState };
+
+function resetErrorText(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** One line per failure the shared verdict reports (controls, lock, VF, fan). */
+export function nonStockResetLines(state, caps) {
+  return resetStockVerdict(state, caps).failures;
+}
+
+/**
+ * Read → skip when already stock → reset → verify. Never writes on a
+ * failed read. Every failure arm returns a reason (and `locked: true` as
+ * outcome metadata when a held GPU lock is indicated by the state or the
+ * reason text) so the caller can surface the real cause: a held lock cannot
+ * be cleared by resetToDefaults, so there is no retry for it.
+ */
 export async function resetProfileToStock({ backend, deviceId, caps }) {
   let live = null;
-  try { live = await backend.getCurrentSettings(deviceId); } catch { return { reset: false, verified: false, state: null }; }
-  // The mock/older compatibility backend has no reset primitive or no
-  // capability ranges; leave the mock path unchanged. The native/Tauri path
-  // always provides both.
-  if (typeof backend.resetToDefaults !== 'function' || !caps?.ranges
-    || Object.keys(caps.ranges).length === 0) {
-    return { reset: false, verified: true, state: live };
+  try { live = await backend.getCurrentSettings(deviceId); } catch (err) {
+    return { reset: false, verified: false, state: null, reason: `could not read the current settings before the reset: ${resetErrorText(err)}`, resetPolicyNotes: [] };
   }
-  if (profileStateIsStock(live, caps)) return { reset: false, verified: true, state: live };
-  try { await backend.resetToDefaults(deviceId); } catch { return { reset: true, verified: false, state: null }; }
+  // The mock/older compatibility backend has no reset primitive; leave it
+  // unchanged. No ranges are required: a controllable fan that is not auto
+  // (or a held lock / VF curve) still counts as not stock, and the shared
+  // verdict decides.
+  if (typeof backend.resetToDefaults !== 'function') {
+    return { reset: false, verified: true, state: live, resetPolicyNotes: [] };
+  }
+  if (profileStateIsStock(live, caps)) {
+    return { reset: false, verified: true, state: live, resetPolicyNotes: resetStockVerdict(live, caps).policyNotes };
+  }
+  const lockHeld = heldLock(live, caps);
+  try { await backend.resetToDefaults(deviceId); } catch (err) {
+    const reason = resetErrorText(err);
+    // The native recovery and broker verification reasons name a held lock in
+    // text; keep the guidance even when no state carries the lock object.
+    const locked = lockHeld || /gpuLock/i.test(reason);
+    return {
+      reset: true,
+      verified: false,
+      state: null,
+      reason: locked ? `${LOCKED_MODE_GUIDANCE} ${reason}` : reason,
+      ...(locked ? { locked: true } : {}),
+      resetPolicyNotes: [],
+    };
+  }
   let after = null;
-  try { after = await backend.getCurrentSettings(deviceId); } catch { return { reset: true, verified: false, state: null }; }
-  return { reset: true, verified: profileStateIsStock(after, caps), state: after };
+  try { after = await backend.getCurrentSettings(deviceId); } catch (err) {
+    const reason = `could not read the settings after the reset: ${resetErrorText(err)}`;
+    const locked = lockHeld || /gpuLock/i.test(reason);
+    return {
+      reset: true,
+      verified: false,
+      state: null,
+      reason: locked ? `${LOCKED_MODE_GUIDANCE} ${reason}` : reason,
+      ...(locked ? { locked: true } : {}),
+      resetPolicyNotes: [],
+    };
+  }
+  // A held lock cannot be cleared by resetToDefaults (M22: reboot is the only
+  // honest unlock; gpuLock {0,0} is never written). Abort before the fan
+  // restore exactly like the broker's reset verification.
+  const afterVerdict = resetStockVerdict(after, caps);
+  if (afterVerdict.lockHeld) {
+    const lockReason = afterVerdict.failures.find((line) => line.startsWith('gpuLock:'))
+      ?? 'gpuLock: read-back != unlocked (0,0)';
+    return {
+      reset: true,
+      verified: false,
+      state: after,
+      reason: `${lockReason} ${LOCKED_MODE_GUIDANCE}`,
+      locked: true,
+      resetPolicyNotes: afterVerdict.policyNotes,
+    };
+  }
+  // ctlOverclockResetToDefault does not touch fan config: restore a
+  // controllable fan to auto ONCE, with the broker's exact failure text.
+  if (caps?.fan?.canControl === true && typeof after.fanMode === 'string' && after.fanMode !== 'auto'
+    && typeof backend.applySettings === 'function') {
+    const mode = after.fanMode ?? 'unknown';
+    let restoreError = null;
+    try {
+      const restored = await backend.applySettings(deviceId, { fanMode: 'auto' });
+      const per = restored?.perControl?.fanMode;
+      if (restored?.ok !== true && per?.ok !== true) {
+        restoreError = per?.message ?? per?.errorCode ?? 'the driver refused the fan mode change';
+      }
+    } catch (err) {
+      restoreError = resetErrorText(err);
+    }
+    if (restoreError !== null) {
+      return {
+        reset: true,
+        verified: false,
+        state: after,
+        reason: `fan mode is ${mode}, stock is auto; restoring fan to auto failed: ${restoreError}`,
+        resetPolicyNotes: afterVerdict.policyNotes,
+      };
+    }
+    after = { ...after, fanMode: 'auto' };
+  }
+  const verdict = resetStockVerdict(after, caps);
+  if (verdict.stock) {
+    return { reset: true, verified: true, state: after, resetPolicyNotes: verdict.policyNotes };
+  }
+  const reason = `reset-to-defaults verification failed: ${verdict.failures.join('; ')}`;
+  const locked = lockHeld || verdict.lockHeld || /gpuLock/i.test(reason);
+  return {
+    reset: true,
+    verified: false,
+    state: after,
+    reason: locked ? `${LOCKED_MODE_GUIDANCE} ${reason}` : reason,
+    ...(locked ? { locked: true } : {}),
+    resetPolicyNotes: verdict.policyNotes,
+  };
 }
 
 export function profileSettingsMatchCurrentState(settings, state, sysmanPowerLimits = null, deviceName = null) {
@@ -669,7 +766,7 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
           // request - the worker's gate thresholds must match the parent's
           // (the worker's own caps decode the subsystem only; the parent's
           // finalized caps carry the laptop branch).
-          limitsKey: { pciDeviceId: caps.pciDeviceId ?? null, aibVendor: caps.aibVendor ?? null, aibModel: caps.aibModel ?? null },
+          limitsKey: workerLimitsKey(caps),
         });
       } catch (error) {
         if (Number.isFinite(routedProfileSettings?.tempLimitC)) await markTemperatureRefusalCacheUnavailable(backend, error);
@@ -719,8 +816,24 @@ async function applyProfileUnlocked({ backend, store, profileId, deviceId = null
     // profile write so an old offset cannot conflict with a saved VF curve.
     const stock = await resetProfileToStock({ backend, deviceId: deviceId_, caps });
     if (!stock.verified) {
-      return { applied: false, resetFailed: true, reason: 'reset-to-defaults did not verify; the profile was not applied' };
+      // The reset's own reason is the diagnostic; the fixed sentence only
+      // remains for a reset arm that produced none. A held lock is reported
+      // honestly - resetToDefaults cannot clear it, so there is no retry.
+      // `locked` is outcome metadata for callers/tests; the user-facing M22
+      // copy is already inside `reason`, so no separate tray copy consumes it.
+      return {
+        applied: false,
+        resetFailed: true,
+        reason: stock.reason ?? 'reset-to-defaults did not verify; the profile was not applied',
+        ...(stock.locked ? { locked: true } : {}),
+        ...(stock.resetPolicyNotes?.length ? { resetPolicyNotes: stock.resetPolicyNotes } : {}),
+      };
     }
+    // Policy notes mean the reset verified but the app's device row differs
+    // from the driver's own default. They are not failures. BootApplyDiagnostics
+    // is native and privacy-filtered (fixed literals + numeric slots only), so
+    // the free-form notes stay in the apply outcome/log rather than that file.
+    for (const note of stock.resetPolicyNotes ?? []) log(`[apply-on-boot] reset policy note: ${note}`);
     let effectiveWaiverAccepted = caps.waiverAccepted === true;
     let out = await attempt(effectiveWaiverAccepted);
     result = profileResultOf(out);

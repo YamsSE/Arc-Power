@@ -25,10 +25,11 @@
 
 use super::{
     apply_gates::{
-        extended_unavailable_per_control, split_profile_by_driver_witness, unsupported_legacy_targets,
+        a380_power_decision, a380_stored_mode_gate, extended_unavailable_per_control,
+        split_profile_by_driver_witness, stored_oc_mode, unsupported_legacy_targets,
         is_sysman_primary_power_request, oc_mode_refusal, refusal_per_control,
-        LimitsKey, EXTENDED_UNAVAILABLE_MSG,
-        OC_MODE_ADVANCED,
+        A380PowerDecision, A380StoredGate, LimitsKey,
+        EXTENDED_UNAVAILABLE_MSG, OC_MODE_ADVANCED,
     },
     gpu_apply_identity::{identity_from_row, ApplyIdentity},
     gpu_devices,
@@ -946,8 +947,8 @@ pub(crate) fn plan_host_profile_apply_with(
     target: &HostTarget,
     inputs: &HostApplyInputs<'_>,
 ) -> HostApplyOutcome {
-    let settings = match profile.get("settings").filter(|settings| settings.is_object()) {
-        Some(settings) => settings,
+    let mut settings = match profile.get("settings").filter(|settings| settings.is_object()) {
+        Some(settings) => settings.clone(),
         None => return HostApplyOutcome::delegate("profile settings are unavailable"),
     };
     let caps = inputs.caps;
@@ -956,6 +957,41 @@ pub(crate) fn plan_host_profile_apply_with(
         pci_device_id: caps.get("pciDeviceId").and_then(Value::as_str),
         aib_vendor: caps.get("aibVendor").and_then(Value::as_str),
     };
+    let mut a380_refusal: Option<Value> = None;
+    let mut a380_power_present = false;
+    if settings.get("powerLimitW").is_some_and(|value| !value.is_null()) {
+        let caps_a380 = super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str));
+        let target_a380 = target.physical_target.get("pciDeviceId").and_then(Value::as_str)
+            .is_some_and(|id| super::device_limits::is_a380_pci(Some(id)));
+        if caps_a380 || target_a380 {
+            if caps_a380 != target_a380 {
+                return refused("A380 capability identity does not match the apply target",
+                    json!({ "powerLimitW": { "ok": false, "errorCode": "unsupported",
+                        "message": "A380 identity is inconsistent; no write was attempted." } }),
+                    HostRefusalKind::Ceiling);
+            }
+            a380_power_present = true;
+            let watts = settings.get("powerLimitW").and_then(Value::as_f64);
+            let stored_mode = stored_oc_mode(inputs.app_settings, &target.device_key);
+            let decision = a380_power_decision(caps.get("pciDeviceId").and_then(Value::as_str),
+                true, watts, ranges, caps.get("driverRanges"));
+            let gate = a380_stored_mode_gate(caps.get("pciDeviceId").and_then(Value::as_str),
+                stored_mode, watts, ranges, caps.get("driverRanges"));
+            let refusal = match gate {
+                A380StoredGate::Refuse(reason) => Some(services::a380_power_refusal(reason)),
+                _ if stored_mode == Some("advanced") => match decision {
+                    A380PowerDecision::Refuse(reason) => Some(services::a380_power_refusal(reason)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(refusal) = refusal {
+                if let Some(map) = settings.as_object_mut() { map.remove("powerLimitW"); }
+                a380_refusal = Some(refusal);
+            }
+        }
+    }
+    let settings = &settings;
 
     // Electron skips both waiver gates on OC-locked devices; the driver's
     // per-control `unsupported` answers are the honest floor there.
@@ -994,7 +1030,7 @@ pub(crate) fn plan_host_profile_apply_with(
     let sysman_primary = is_sysman_primary_power_request(settings, ranges, inputs.sysman_power_limits);
     let (_, legacy) = match split_profile_by_driver_witness(settings, caps.get("driverRanges"), sysman_primary) {
         Ok(split) => split,
-        Err(error) => return HostApplyOutcome::delegate(error),
+        Err(error) => return delegate_or_a380(a380_power_present, &a380_refusal, error),
     };
     let targets: Vec<&str> = ["powerLimitW", "tempLimitC"].into_iter()
         .filter(|key| legacy.get(*key).is_some()).collect();
@@ -1011,29 +1047,33 @@ pub(crate) fn plan_host_profile_apply_with(
                     .all(|key| unavailable.contains(&key.as_str()))
         });
         if !all_refused {
-            return HostApplyOutcome::delegate(
-                "extended power/temperature controls require the compatibility broker",
-            );
+            return delegate_or_a380(a380_power_present, &a380_refusal,
+                "extended power/temperature controls require the compatibility broker");
         }
-        return refused(
-            EXTENDED_UNAVAILABLE_MSG,
-            extended_unavailable_per_control(&unavailable),
-            HostRefusalKind::ExtendedUnavailable,
-        );
+        let mut per_control = extended_unavailable_per_control(&unavailable);
+        if let Some(refusal) = a380_refusal.as_ref() {
+            if let Some(map) = per_control.as_object_mut() { map.insert("powerLimitW".into(), refusal.clone()); }
+        }
+        return refused(EXTENDED_UNAVAILABLE_MSG, per_control, HostRefusalKind::ExtendedUnavailable);
     }
 
     // An OC-locked device cannot apply natively; the broker owns the exact
     // per-control `unsupported` envelope.
     if caps.get("overclockingSupported") == Some(&Value::Bool(false)) {
-        return HostApplyOutcome::delegate("overclocking is not supported on this GPU");
+        return delegate_or_a380(a380_power_present, &a380_refusal, "overclocking is not supported on this GPU");
     }
 
     // The shared process refusal cache owns learned temperature ceilings and
     // refusal-cache authority for every profile apply.
-    let plan = match planner(&target.device_key, settings, caps) {
+    let mut plan = match planner(&target.device_key, settings, caps) {
         Ok(plan) => plan,
-        Err(_) => return HostApplyOutcome::delegate("temperature refusal cache is unavailable"),
+        Err(_) => return delegate_or_a380(a380_power_present, &a380_refusal, "temperature refusal cache is unavailable"),
     };
+    if let Some(refusal) = a380_refusal.as_ref() {
+        if let Some(map) = plan.refused_per_control.as_object_mut() {
+            map.insert("powerLimitW".into(), refusal.clone());
+        }
+    }
     let refused_count = plan.refused_per_control.as_object().map(|map| map.len()).unwrap_or(0);
     let routed_count = plan.routed_settings.as_object().map(|map| map.len()).unwrap_or(0);
     if refused_count > 0 && routed_count == 0 {
@@ -1048,10 +1088,14 @@ pub(crate) fn plan_host_profile_apply_with(
             .and_then(|map| map.values().find_map(|entry| entry.get("message").and_then(Value::as_str)))
             .unwrap_or("temperature capability ceiling refused")
             .to_owned();
+        let a380_refused = a380_refusal.as_ref().is_some_and(|refusal|
+            plan.refused_per_control.get("powerLimitW") == Some(refusal));
         return refused(
             reason,
             plan.refused_per_control,
-            if cache_unavailable {
+            if a380_refused {
+                HostRefusalKind::Ceiling
+            } else if cache_unavailable {
                 HostRefusalKind::RefusalCacheUnavailable
             } else {
                 HostRefusalKind::CapabilityCeiling
@@ -1072,7 +1116,7 @@ pub(crate) fn plan_host_profile_apply_with(
     ]);
     let payload = match wire::encode_json(&args) {
         Ok(payload) => payload,
-        Err(_) => return HostApplyOutcome::delegate("profile settings are not JSON-safe"),
+        Err(_) => return delegate_or_a380(a380_power_present, &a380_refusal, "profile settings are not JSON-safe"),
     };
     // Prove the payload is claimable by the same parser the native seam uses;
     // VF profiles, unknown controls and empty profiles keep the broker route.
@@ -1083,8 +1127,8 @@ pub(crate) fn plan_host_profile_apply_with(
             routed_settings: plan.routed_settings,
             refused_per_control: plan.refused_per_control,
         }),
-        Ok(None) => HostApplyOutcome::delegate("the profile payload is not a proven native apply"),
-        Err(error) => HostApplyOutcome::delegate(error),
+        Ok(None) => delegate_or_a380(a380_power_present, &a380_refusal, "the profile payload is not a proven native apply"),
+        Err(error) => delegate_or_a380(a380_power_present, &a380_refusal, error),
     }
 }
 
@@ -1253,9 +1297,15 @@ pub fn execute_host_profile_apply(
     };
     match execute(&plan) {
         Ok(HostApplyExecution::Replied(reply)) => outcome_from_reply(reply),
-        Ok(HostApplyExecution::Declined) => HostApplyOutcome::delegate(
-            "the native profile apply declined before any setter",
-        ),
+        Ok(HostApplyExecution::Declined) => {
+            if host_plan_has_a380_power(&plan) {
+                let refusal = plan.refused_per_control.get("powerLimitW").cloned()
+                    .unwrap_or_else(a380_power_unavailable);
+                a380_refusal_outcome(&refusal)
+            } else {
+                HostApplyOutcome::delegate("the native profile apply declined before any setter")
+            }
+        }
         Err(error) => execution_failed(format!(
             "profile apply failed and may have changed the GPU: {error}"
         )),
@@ -1296,6 +1346,35 @@ fn execution_failed(reason: impl Into<String>) -> HostApplyOutcome {
         per_control: json!({}),
         kind: HostRefusalKind::ExecutionFailed,
     }
+}
+
+fn a380_power_unavailable() -> Value {
+    json!({ "ok": false, "errorCode": "unsupported",
+        "message": "A380 power cannot be delegated to the compatibility path; no write was attempted." })
+}
+
+fn a380_refusal_outcome(refusal: &Value) -> HostApplyOutcome {
+    let reason = refusal.get("message").and_then(Value::as_str)
+        .unwrap_or("A380 power was refused")
+        .to_owned();
+    refused(reason, json!({ "powerLimitW": refusal.clone() }), HostRefusalKind::Ceiling)
+}
+
+fn delegate_or_a380(a380_power: bool, a380_refusal: &Option<Value>,
+    reason: impl Into<String>) -> HostApplyOutcome {
+    if a380_power {
+        let refusal = a380_refusal.clone().unwrap_or_else(a380_power_unavailable);
+        a380_refusal_outcome(&refusal)
+    } else {
+        HostApplyOutcome::delegate(reason)
+    }
+}
+
+fn host_plan_has_a380_power(plan: &HostApplyPlan) -> bool {
+    let a380_target = plan.target.physical_target.get("pciDeviceId").and_then(Value::as_str)
+        .is_some_and(|id| super::device_limits::is_a380_pci(Some(id)));
+    a380_target && (plan.routed_settings.get("powerLimitW").is_some()
+        || plan.refused_per_control.get("powerLimitW").is_some())
 }
 
 fn refused(reason: impl Into<String>, per_control: Value, kind: HostRefusalKind) -> HostApplyOutcome {
@@ -1678,6 +1757,103 @@ mod tests {
             HostApplyOutcome::Refused { kind: HostRefusalKind::Waiver, ref reason, .. }
                 if reason == "waiver not accepted on the device"
         ));
+    }
+
+    #[test]
+    fn a380_stored_mode_blocks_the_profile_exception_without_a_compatibility_fallback() {
+        let a380_key = "pci:0x00008086:0x000056a5@3:0.0";
+        let inventory = vec![json!({ "id": 1, "deviceKey": a380_key,
+            "pciVendorId": "0x00008086", "pciDeviceId": "0x000056a5",
+            "bdf": {"bus": 3, "device": 0, "function": 0},
+            "luid": "0x00000003:0x00000002", "integrated": false })];
+        let profile = json!({"id":"p","deviceKey":a380_key,"settings":{"powerLimitW":67}});
+        let target = resolve_host_target(&inventory, &json!({}), &profile, None).unwrap();
+        let mut caps = capabilities(true, true, None);
+        caps["pciDeviceId"] = json!("0x000056a5");
+        caps["driverRanges"]["powerLimitW"] = json!({"units":"W","min":21,"max":43,"step":1});
+        caps["ranges"]["powerLimitW"] = json!({"units":"W","min":21,"max":75,"step":1});
+
+        let stock = json!({"ocMode":"stock","waiverAccepted":true});
+        let outcome = plan_host_profile_apply(&profile, &target, &HostApplyInputs {
+            app_settings: &stock, caps: &caps, extended_capable: true, sysman_power_limits: false,
+        });
+        let HostApplyOutcome::Refused { reason, per_control, kind } = outcome else {
+            panic!("stored Stock must refuse the A380 exception, not delegate: {outcome:?}");
+        };
+        assert!(reason.contains("Stored OC mode is Stock"));
+        assert_eq!(per_control["powerLimitW"]["ok"], json!(false));
+        assert_eq!(kind, HostRefusalKind::Ceiling);
+
+        let advanced = json!({"ocMode":"advanced","waiverAccepted":true});
+        let outcome = plan_host_profile_apply(&profile, &target, &HostApplyInputs {
+            app_settings: &advanced, caps: &caps, extended_capable: true, sysman_power_limits: false,
+        });
+        let HostApplyOutcome::Planned(plan) = outcome else {
+            panic!("stored Advanced may hand the exception to the native exact attempt: {outcome:?}");
+        };
+        assert_eq!(plan.routed_settings["powerLimitW"], json!(67));
+
+        let within_witness = json!({"id":"p","deviceKey":a380_key,"settings":{"powerLimitW":43}});
+        let outcome = plan_host_profile_apply(&within_witness, &target, &HostApplyInputs {
+            app_settings: &stock, caps: &caps, extended_capable: true, sysman_power_limits: false,
+        });
+        assert!(matches!(outcome, HostApplyOutcome::Planned(_)),
+            "a V2-witness value does not need the exception: {outcome:?}");
+
+        let invalid = json!({"ocMode":"bogus","waiverAccepted":true});
+        let outcome = plan_host_profile_apply(&profile, &target, &HostApplyInputs {
+            app_settings: &invalid, caps: &caps, extended_capable: true, sysman_power_limits: false,
+        });
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "invalid mode declines: {outcome:?}");
+    }
+
+    #[test]
+    fn a380_power_never_hands_delegate_or_decline_to_compatibility() {
+        let a380_key = "pci:0x00008086:0x000056a5@3:0.0";
+        let inventory = vec![json!({ "id": 1, "deviceKey": a380_key,
+            "pciVendorId": "0x00008086", "pciDeviceId": "0x000056a5",
+            "bdf": {"bus": 3, "device": 0, "function": 0},
+            "luid": "0x00000003:0x00000002", "integrated": false })];
+        let profile = json!({"id":"p","deviceKey":a380_key,"settings":{"powerLimitW":67}});
+        let target = resolve_host_target(&inventory, &json!({}), &profile, None).unwrap();
+        let mut caps = capabilities(true, true, None);
+        caps["pciDeviceId"] = json!("0x000056a5");
+        caps["driverRanges"]["powerLimitW"] = json!({"units":"W","min":21,"max":43,"step":1});
+        caps["ranges"]["powerLimitW"] = json!({"units":"W","min":21,"max":75,"step":1});
+        let advanced = json!({"ocMode":"advanced","waiverAccepted":true});
+        fn inputs<'a>(caps: &'a Value, app: &'a Value) -> HostApplyInputs<'a> {
+            HostApplyInputs { app_settings: app, caps, extended_capable: true, sysman_power_limits: false }
+        }
+
+        // Stored Advanced but no trustworthy witness.
+        let mut missing = caps.clone();
+        missing["driverRanges"].as_object_mut().unwrap().remove("powerLimitW");
+        let outcome = plan_host_profile_apply(&profile, &target, &inputs(&missing, &advanced));
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "missing witness: {outcome:?}");
+        let mut invalid = caps.clone();
+        invalid["driverRanges"]["powerLimitW"]["min"] = json!(0);
+        let outcome = plan_host_profile_apply(&profile, &target, &inputs(&invalid, &advanced));
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "invalid witness: {outcome:?}");
+
+        // A mixed profile whose A380 power target is unsupported by V1.
+        let mut mixed_caps = caps.clone();
+        mixed_caps["extendedControls"] = json!({"powerLimitW": false});
+        let mixed = json!({"id":"p","deviceKey":a380_key,
+            "settings":{"powerLimitW":67,"gpuFreqOffsetMhz":10}});
+        let outcome = plan_host_profile_apply(&mixed, &target, &inputs(&mixed_caps, &advanced));
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "unsupported power: {outcome:?}");
+
+        // Planner/cache failure after the A380 request is proven.
+        let outcome = plan_host_profile_apply_with(|_, _, _| Err("cache unavailable".into()),
+            &profile, &target, &inputs(&caps, &advanced));
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "planner failure: {outcome:?}");
+
+        // Native execution declined before a setter: no broker handoff.
+        let plan = HostApplyPlan { payload: json!([]), target: target.clone(),
+            routed_settings: json!({"powerLimitW":67}), refused_per_control: json!({}) };
+        let outcome = execute_host_profile_apply(HostApplyOutcome::Planned(plan),
+            |_| Ok(HostApplyExecution::Declined));
+        assert!(matches!(outcome, HostApplyOutcome::Refused { .. }), "native decline: {outcome:?}");
     }
 
     #[test]
