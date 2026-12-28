@@ -7,9 +7,9 @@
 
 ## Context
 
-The Arc Power website is a plain static site in `website/`: 16 tracked files
+The Arc Power website is a plain static site in `website/`: 36 tracked files
 (`index.html`, `style.css`, `script.js`, the 8 existing files in `assets/` and
-the 5 screenshots in `assets/shots/`), no build step and no `package.json`.
+the 25 screenshots in `assets/shots/`), no build step and no `package.json`.
 Today it is published only by `.github/workflows/pages.yml` to GitHub Pages
 at `https://yamsse.github.io/Arc-Power/`.
 

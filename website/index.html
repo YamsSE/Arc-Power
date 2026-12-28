@@ -13,6 +13,7 @@
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="theme-color" content="#070A1C">
+  <link rel="canonical" href="https://arcpower.xyz/">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg?v=1.4.2">
   <link rel="alternate icon" type="image/png" href="assets/favicon.png?v=1.4.2">
   <link rel="stylesheet" href="style.css?v=1.4.2">
@@ -85,12 +86,12 @@
     <div class="shot">
       <div class="tabs" role="tablist" aria-label="Arc Power 1.4.2 screens">
         <button type="button" role="tab" id="tab-dashboard" aria-selected="true" aria-controls="hero-shot-panel" data-shot="dashboard">Dashboard</button>
-        <button type="button" role="tab" id="tab-temperature" aria-selected="false" aria-controls="hero-shot-panel" data-shot="temperature" tabindex="-1">Temperature</button>
         <button type="button" role="tab" id="tab-tuning" aria-selected="false" aria-controls="hero-shot-panel" data-shot="tuning" tabindex="-1">Tuning</button>
+        <button type="button" role="tab" id="tab-profiles" aria-selected="false" aria-controls="hero-shot-panel" data-shot="profiles" tabindex="-1">Profiles</button>
         <button type="button" role="tab" id="tab-overlay" aria-selected="false" aria-controls="hero-shot-panel" data-shot="overlay" tabindex="-1">Overlay</button>
       </div>
       <figure role="tabpanel" aria-labelledby="tab-dashboard" id="hero-shot-panel">
-        <img id="hero-shot" src="assets/shots/dashboard.png?v=1.4.2" width="1440" height="900" decoding="async" alt="Arc Power 1.4.2 Dashboard in the Arc Classic theme: the Live Monitoring card with GPU art on the left, a four-metric rail with GPU utilization selected, and one large GPU utilization graph on the right." fetchpriority="high">
+        <img id="hero-shot" src="assets/shots/classic-dashboard.png?v=1.4.2" width="1440" height="900" decoding="async" alt="Arc Power 1.4.2 Dashboard in the Arc Classic theme: the Live Monitoring card with GPU art on the left, a four-metric rail with GPU utilization selected, and one large GPU utilization graph on the right." fetchpriority="high">
       </figure>
     </div>
   </section>
@@ -113,7 +114,7 @@
         <li><span class="it-name">Arc Classic and a new dock</span><span class="it-desc">Arc Classic is the default; Dark moves navigation to a bottom dock.</span></li>
       </ul>
       <figure class="gfig">
-        <img src="assets/shots/result-panel.png?v=1.4.2" width="660" height="322" loading="lazy" decoding="async" alt="The Auto Tune Result panel: a table with Setting, Before test, Tested and Safer step columns for the VF curve and VRAM clock, a “Safer step not re-tested” note, and Apply tested, Apply safer step and Reset to Defaults buttons.">
+        <img id="result-panel-shot" src="assets/shots/classic-result-panel.png?v=1.4.2" width="660" height="322" loading="lazy" decoding="async" alt="The Auto Tune Result panel in the Arc Classic theme: a table with Setting, Before test, Tested and Safer step columns for the VF curve and VRAM clock, a “Safer step not re-tested” note, and Apply tested, Apply safer step and Reset to Defaults buttons.">
         <figcaption>Auto Tune Result — Setting, Before test, Tested, Safer step; 1.4.2 renderer preview, synthetic values.</figcaption>
       </figure>
       </div>
@@ -261,7 +262,7 @@
     <div class="legal">
       <p>Overclocking voids warranties and can damage hardware. Arc Power respects the ranges Intel reports and never overrides driver-level ceilings; use the extended range at your own risk.</p>
       <p>Not affiliated with or endorsed by Intel Corporation. Built on Intel's Graphics Control Library (IGCL), running on Tauri 2 with WebView2.</p>
-      <p>Interface images: Arc Power 1.4.2 renderer preview with fixture data (Arc Classic theme, Option I monitoring). Auto Tune Result values are synthetic.</p>
+      <p>Interface images: Arc Power 1.4.2 renderer preview with fixture data (Option I monitoring); the hero screenshot and Auto Tune Result panel follow the preview theme you select (Arc Classic, Midnight, Arctic Light, Red or Yellow). Auto Tune Result values are synthetic.</p>
     </div>
   </div>
 </footer>
