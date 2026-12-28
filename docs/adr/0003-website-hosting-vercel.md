@@ -7,10 +7,11 @@
 
 ## Context
 
-The Arc Power website is a plain static site in `website/`: 11 tracked files
-(`index.html`, `style.css`, `script.js` and `assets/`), no build step and no
-`package.json`. Today it is published only by `.github/workflows/pages.yml`
-to GitHub Pages at `https://yamsse.github.io/Arc-Power/`.
+The Arc Power website is a plain static site in `website/`: 16 tracked files
+(`index.html`, `style.css`, `script.js`, the 8 existing files in `assets/` and
+the 5 screenshots in `assets/shots/`), no build step and no `package.json`.
+Today it is published only by `.github/workflows/pages.yml` to GitHub Pages
+at `https://yamsse.github.io/Arc-Power/`.
 
 `arcpower.xyz` is owned at Vercel and already delegated to Vercel nameservers,
 but no Vercel project serves it yet. The site's `og:url`, `og:image` and the
@@ -43,6 +44,9 @@ root `README.md` website link still point at the GitHub Pages host.
 - `.github/workflows/pages.yml` still deploys `website/` to GitHub Pages until
   it is retired, so two hosts coexist and the GitHub Pages copy also carries
   the apex `og:` tags.
+- The page injects the Vercel Web Analytics and Speed Insights scripts via
+  `/_vercel/*` paths; those paths are served only on Vercel, so the GitHub
+  Pages copy 404s them harmlessly until `pages.yml` retires.
 - Production publishing is a manual CLI step until CI is added.
 - `--force` domain moves require a human.
 

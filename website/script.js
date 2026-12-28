@@ -22,6 +22,7 @@
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
   var shot = document.getElementById('hero-shot');
   var panel = document.getElementById('hero-shot-panel');
+  panel.tabIndex = 0;
   function select(i) {
     tabs.forEach(function (t, j) {
       var on = j === i;
@@ -36,7 +37,11 @@
   tabs.forEach(function (tab, i) {
     tab.addEventListener('click', function () { select(i); });
     tab.addEventListener('keydown', function (e) {
-      var next = e.key === 'ArrowRight' ? (i + 1) % tabs.length : e.key === 'ArrowLeft' ? (i - 1 + tabs.length) % tabs.length : -1;
+      var next = -1;
+      if (e.key === 'ArrowRight') next = (i + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') next = (i - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = tabs.length - 1;
       if (next < 0) return;
       e.preventDefault();
       select(next);
@@ -44,12 +49,14 @@
     });
   });
 
+  var THEMES = ['classic', 'midnight', 'light', 'red', 'yellow'];
   var sw = Array.prototype.slice.call(document.querySelectorAll('[data-set-theme]'));
   function applyTheme(name) {
+    if (THEMES.indexOf(name) < 0) name = 'classic';
     if (name === 'classic') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', name);
     sw.forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.setTheme === name ? 'true' : 'false'); });
     try { localStorage.setItem('arcpower-theme-142', name); } catch (err) {}
   }
   sw.forEach(function (b) { b.addEventListener('click', function () { applyTheme(b.dataset.setTheme); }); });
-  try { var saved = localStorage.getItem('arcpower-theme-142'); if (saved) applyTheme(saved); } catch (err) {}
+  try { var saved = localStorage.getItem('arcpower-theme-142'); if (saved) applyTheme(THEMES.indexOf(saved) < 0 ? 'classic' : saved); } catch (err) {}
 })();
