@@ -28,6 +28,7 @@ type DeviceWaiverFn = unsafe extern "system" fn(Handle) -> ZeResult;
 type DeviceStateFn = unsafe extern "system" fn(Handle, *mut DeviceStateRaw) -> ZeResult;
 type EnumMemoryFn = unsafe extern "system" fn(Handle, *mut u32, *mut Handle) -> ZeResult;
 type MemoryGetFn = unsafe extern "system" fn(Handle, *mut MemoryStateRaw) -> ZeResult;
+type PciStateFn = unsafe extern "C" fn(Handle, *mut PciStateRaw) -> ZeResult;
 
 const SUCCESS: ZeResult = 0;
 const ERROR_NOT_AVAILABLE: ZeResult = 0x7800_0009;
@@ -39,6 +40,23 @@ const ERROR_UNSUPPORTED_SIZE: ZeResult = 0x7800_0009;
 const ERROR_INVALID_ENUMERATION: ZeResult = 0x7800_000c;
 const ERROR_UNSUPPORTED_ENUMERATION: ZeResult = 0x7800_000d;
 const ERROR_SYSMAN_NOT_AVAILABLE: ZeResult = 0x7001_0001;
+
+/// Canonical Level Zero results used by the new PCI-state read. These are
+/// deliberately fresh names: the legacy constants above include a mislabeled
+/// 0x78000009 and must not be reused for this surface.
+const ZE_ERROR_UNSUPPORTED_VERSION: ZeResult = 0x7800_0002;
+const ZE_ERROR_UNSUPPORTED_FEATURE: ZeResult = 0x7800_0003;
+const ZE_ERROR_UNSUPPORTED_SIZE: ZeResult = 0x7800_0009;
+const ZE_ERROR_UNSUPPORTED_ENUMERATION: ZeResult = 0x7800_000d;
+const ZE_ERROR_NOT_AVAILABLE: ZeResult = 0x7001_0001;
+const ZE_ERROR_INSUFFICIENT_PERMISSIONS: ZeResult = 0x7001_0000;
+const ZE_ERROR_DEVICE_IN_LOW_POWER_STATE: ZeResult = 0x7000_0007;
+const ZE_ERROR_DEPENDENCY_UNAVAILABLE: ZeResult = 0x7002_0000;
+const ZE_ERROR_DEVICE_LOST: ZeResult = 0x7000_0001;
+const ZE_ERROR_DEVICE_REQUIRES_RESET: ZeResult = 0x7000_0006;
+
+/// `ZES_STRUCTURE_TYPE_PCI_STATE` from the official Level Zero `zes_api.h`.
+const ZES_STRUCTURE_TYPE_PCI_STATE: u32 = 0x17;
 
 /// Why a read-only Sysman health read did not produce a value. Only
 /// `UnsupportedInterface` degrades the lane without invalidating the run: the
@@ -85,6 +103,101 @@ pub fn classify_sysman_status(status: u32) -> SysmanErrorClass {
     }
 }
 
+/// Fresh error classification for the read-only PCI-state surface. It does not
+/// reuse the legacy `ERROR_*` constants above (one of which is mislabeled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PciStateErrorKind {
+    MissingSymbol, Unsupported, NotAvailable, Permission, LowPower,
+    Dependency, DeviceFault, DriverError, InvalidState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PciStateError {
+    pub kind: PciStateErrorKind,
+    pub status: Option<u32>,
+    pub detail: String,
+}
+
+impl PciStateError {
+    fn invalid(detail: impl Into<String>) -> Self {
+        Self { kind: PciStateErrorKind::InvalidState, status: None, detail: detail.into() }
+    }
+    pub(crate) fn missing_symbol() -> Self {
+        Self { kind: PciStateErrorKind::MissingSymbol, status: None,
+            detail: "zesDevicePciGetState is unavailable".into() }
+    }
+    fn from_status(status: ZeResult) -> Self {
+        let kind = match status {
+            ZE_ERROR_UNSUPPORTED_VERSION | ZE_ERROR_UNSUPPORTED_FEATURE
+            | ZE_ERROR_UNSUPPORTED_SIZE | ZE_ERROR_UNSUPPORTED_ENUMERATION => PciStateErrorKind::Unsupported,
+            ZE_ERROR_NOT_AVAILABLE => PciStateErrorKind::NotAvailable,
+            ZE_ERROR_INSUFFICIENT_PERMISSIONS => PciStateErrorKind::Permission,
+            ZE_ERROR_DEVICE_IN_LOW_POWER_STATE => PciStateErrorKind::LowPower,
+            ZE_ERROR_DEPENDENCY_UNAVAILABLE => PciStateErrorKind::Dependency,
+            ZE_ERROR_DEVICE_LOST | ZE_ERROR_DEVICE_REQUIRES_RESET => PciStateErrorKind::DeviceFault,
+            _ => PciStateErrorKind::DriverError,
+        };
+        Self { kind, status: Some(status), detail: format!("zesDevicePciGetState failed (0x{status:08x})") }
+    }
+}
+
+/// The validated output of one `zesDevicePciGetState` call. `maxBandwidth` is
+/// deliberately not represented: it is never used as generation or width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciStateReading {
+    pub status: u32,
+    pub quality_issues: u32,
+    pub stability_issues: u32,
+    pub gen: i32,
+    pub width: i32,
+}
+
+/// Validate one echoed PCI-state struct. Structural errors (foreign stype,
+/// unknown status/flags, or a speed value below -1) never become a reading.
+/// The flags' consistency with status is interpreted by the caller so a
+/// successful contradictory-flag answer can be reported as unknown/not shown.
+fn validated_pci_state(raw: &PciStateRaw) -> Result<PciStateReading, PciStateError> {
+    if raw.stype != ZES_STRUCTURE_TYPE_PCI_STATE {
+        return Err(PciStateError::invalid(format!(
+            "zesDevicePciGetState did not echo the PCI-state structure (stype=0x{:08x})", raw.stype)));
+    }
+    if !(0..=4).contains(&raw.status) {
+        return Err(PciStateError::invalid(format!(
+            "zesDevicePciGetState returned an unknown PCI link status ({})", raw.status)));
+    }
+    if raw.quality_issues & !0b11 != 0 {
+        return Err(PciStateError::invalid(format!(
+            "zesDevicePciGetState returned unknown quality-issue flags (0x{:08x})", raw.quality_issues)));
+    }
+    if raw.stability_issues & !0b1 != 0 {
+        return Err(PciStateError::invalid(format!(
+            "zesDevicePciGetState returned unknown stability-issue flags (0x{:08x})", raw.stability_issues)));
+    }
+    if raw.speed.gen < -1 || raw.speed.width < -1 {
+        return Err(PciStateError::invalid(
+            "zesDevicePciGetState returned a negative speed value below -1"));
+    }
+    Ok(PciStateReading {
+        status: raw.status as u32,
+        quality_issues: raw.quality_issues,
+        stability_issues: raw.stability_issues,
+        gen: raw.speed.gen,
+        width: raw.speed.width,
+    })
+}
+
+/// Header semantics: issue flags are only meaningful for their matching status
+/// and are zero otherwise. A mismatch is reported as inconsistent, never as a
+/// link value and never as a successful `good` link.
+pub(crate) fn pci_status_flags_consistent(status: u32, quality: u32, stability: u32) -> bool {
+    match status {
+        0 | 1 | 4 => quality == 0 && stability == 0,
+        2 => stability == 0,
+        3 => quality == 0,
+        _ => false,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct PowerSustained { enabled: u8, power: i32, interval: i32 }
@@ -105,6 +218,20 @@ struct PciSpeed { gen: i32, width: i32, max_bandwidth: i64 }
 struct PciProperties {
     stype: u32, next: *mut c_void, address: PciAddress, max_speed: PciSpeed,
     have_bandwidth_counters: u8, have_packet_counters: u8, have_replay_counters: u8,
+}
+/// `zes_pci_state_t` per the official Level Zero `zes_api.h`. On Windows
+/// x64: sizeof 48, align 8; stype@0, pNext@8, status@16, qualityIssues@20,
+/// stabilityIssues@24, speed@32 (gen@32, width@36, maxBandwidth@40).
+/// The field order was taken from the official header, not inferred.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PciStateRaw {
+    stype: u32,
+    next: *mut c_void,
+    status: i32,
+    quality_issues: u32,
+    stability_issues: u32,
+    speed: PciSpeed,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -165,12 +292,14 @@ impl Drop for Library {
 
 struct Functions {
     init: InitFn, driver_get: DriverGetFn, device_get: DeviceGetFn,
-    pci_get: PciGetFn, enum_power: EnumPowerFn, power_get: PowerGetFn, power_set: PowerSetFn,
+    pci_get: PciGetFn, enum_power: Option<EnumPowerFn>, power_get: Option<PowerGetFn>,
+    power_set: Option<PowerSetFn>,
     enum_freq: Option<EnumFreqFn>, freq_props: Option<FreqPropsFn>, freq_state: Option<FreqStateFn>,
     freq_caps: Option<FreqCapsFn>, oc_get_voltage: Option<FreqOcGetVoltageFn>,
     oc_set_voltage: Option<FreqOcSetVoltageFn>, oc_set_mode: Option<FreqOcSetModeFn>,
     oc_set_freq: Option<FreqOcSetFreqFn>, device_waiver: Option<DeviceWaiverFn>,
     device_state: Option<DeviceStateFn>, enum_memory: Option<EnumMemoryFn>, memory_get: Option<MemoryGetFn>,
+    pci_state: Option<PciStateFn>,
 }
 struct Device {
     handle: Handle,
@@ -178,12 +307,14 @@ struct Device {
     power: Option<Handle>,
     freq: Option<Handle>,
     freq_max: f64,
+    pci_max: Option<PciSpeed>,
 }
 
 pub struct SysmanSession {
     _library: Library,
     functions: Functions,
     devices: Vec<Device>,
+    unreadable_bdf: usize,
 }
 
 fn unique_device_index(devices: &[Device], bdf: Bdf) -> Option<usize> {
@@ -219,6 +350,25 @@ impl SysmanSession {
         load(&path)
     }
 
+    /// Load the PCI-only Sysman view. The same vendor gate applies; unlike
+    /// `load`, no power or frequency domain is enumerated or required.
+    pub fn load_pci() -> Result<Self, String> {
+        Self::load_pci_with(super::gpu_devices::os_display_vendors().as_deref(),
+            locate_loader, Self::load_pci_from)
+    }
+
+    pub(crate) fn load_pci_with(
+        vendors: Option<&[u16]>,
+        locate: impl FnOnce() -> Option<PathBuf>,
+        load: impl FnOnce(&Path) -> Result<Self, String>,
+    ) -> Result<Self, String> {
+        if super::gpu_devices::read_gate(vendors) == super::gpu_devices::IgclReadGate::NoIntelAdapter {
+            return Err("Level Zero Sysman is not initialised on a display inventory with no Intel adapter".into());
+        }
+        let path = locate().ok_or("ze_loader.dll was not found")?;
+        load(&path)
+    }
+
     /// Raw loader for an explicit DLL path. Prefer [`load`], which applies the
     /// process-wide vendor gate before anything here runs.
     ///
@@ -226,15 +376,27 @@ impl SysmanSession {
     /// the vendor gate, so nothing outside this module (including the
     /// injectable `load_with` tests) may call or name it.
     fn load_from(path: &Path) -> Result<Self, String> {
+        Self::load_from_mode(path, false)
+    }
+
+    /// PCI-only loader: it performs the same init/driver/device enumeration
+    /// and only `zesDevicePciGetProperties` per handle. It never calls power
+    /// or frequency enumeration, so a device without those domains still
+    /// counts for the uniqueness check.
+    fn load_pci_from(path: &Path) -> Result<Self, String> {
+        Self::load_from_mode(path, true)
+    }
+
+    fn load_from_mode(path: &Path, pci_only: bool) -> Result<Self, String> {
         let library = Library::load(path)?;
         let functions = unsafe { Functions {
             init: library.symbol("zesInit").ok_or("missing zesInit")?,
             driver_get: library.symbol("zesDriverGet").ok_or("missing zesDriverGet")?,
             device_get: library.symbol("zesDeviceGet").ok_or("missing zesDeviceGet")?,
             pci_get: library.symbol("zesDevicePciGetProperties").ok_or("missing zesDevicePciGetProperties")?,
-            enum_power: library.symbol("zesDeviceEnumPowerDomains").ok_or("missing zesDeviceEnumPowerDomains")?,
-            power_get: library.symbol("zesPowerGetLimits").ok_or("missing zesPowerGetLimits")?,
-            power_set: library.symbol("zesPowerSetLimits").ok_or("missing zesPowerSetLimits")?,
+            enum_power: library.symbol("zesDeviceEnumPowerDomains"),
+            power_get: library.symbol("zesPowerGetLimits"),
+            power_set: library.symbol("zesPowerSetLimits"),
             enum_freq: library.symbol("zesDeviceEnumFrequencyDomains"),
             freq_props: library.symbol("zesFrequencyGetProperties"),
             freq_state: library.symbol("zesFrequencyGetState"),
@@ -247,7 +409,13 @@ impl SysmanSession {
             device_state: library.symbol("zesDeviceGetState"),
             enum_memory: library.symbol("zesDeviceEnumMemoryModules"),
             memory_get: library.symbol("zesMemoryGetState"),
+            pci_state: library.symbol("zesDevicePciGetState"),
         } };
+        if !pci_only {
+            if functions.enum_power.is_none() { return Err("missing zesDeviceEnumPowerDomains".into()); }
+            if functions.power_get.is_none() { return Err("missing zesPowerGetLimits".into()); }
+            if functions.power_set.is_none() { return Err("missing zesPowerSetLimits".into()); }
+        }
         if unsafe { (functions.init)(0) } != SUCCESS { return Err("zesInit failed".into()); }
         let mut driver_count = 0u32;
         if unsafe { (functions.driver_get)(&mut driver_count, ptr::null_mut()) } != SUCCESS || driver_count == 0 {
@@ -258,6 +426,7 @@ impl SysmanSession {
             return Err("zesDriverGet failed".into());
         }
         let mut devices = Vec::new();
+        let mut unreadable_bdf = 0usize;
         for driver in drivers.into_iter().take(driver_count as usize) {
             let mut count = 0u32;
             if unsafe { (functions.device_get)(driver, &mut count, ptr::null_mut()) } != SUCCESS || count == 0 { continue; }
@@ -267,39 +436,102 @@ impl SysmanSession {
                 if handle.is_null() { continue; }
                 let mut properties = PciProperties::default();
                 properties.stype = 2; // ZES_STRUCTURE_TYPE_PCI_PROPERTIES
-                let bdf = if unsafe { (functions.pci_get)(handle, &mut properties) } == SUCCESS {
-                    Some(Bdf { domain: properties.address.domain, bus: properties.address.bus,
-                        device: properties.address.device, function: properties.address.function })
-                } else { None };
+                let (bdf, pci_max) = if unsafe { (functions.pci_get)(handle, &mut properties) } == SUCCESS {
+                    (Some(Bdf { domain: properties.address.domain, bus: properties.address.bus,
+                        device: properties.address.device, function: properties.address.function }),
+                     Some(properties.max_speed))
+                } else { (None, None) };
+                if pci_only {
+                    if bdf.is_none() { unreadable_bdf += 1; continue; }
+                    devices.push(Device { handle, bdf, power: None, freq: None, freq_max: 0.0, pci_max });
+                    continue;
+                }
                 let power = usable_power_domain(&functions, handle);
                 let (freq, freq_max) = gpu_frequency_domain(&functions, handle);
                 if power.is_some() || freq.is_some() {
-                    devices.push(Device { handle, bdf, power, freq, freq_max });
+                    devices.push(Device { handle, bdf, power, freq, freq_max, pci_max });
                 }
             }
         }
-        if devices.is_empty() { return Err("no usable Sysman power or frequency domain".into()); }
-        Ok(Self { _library: library, functions, devices })
+        if devices.is_empty() {
+            return Err(if pci_only { "no usable Sysman PCI device".into() }
+                else { "no usable Sysman power or frequency domain".into() });
+        }
+        Ok(Self { _library: library, functions, devices, unreadable_bdf })
     }
 
     pub fn device(&mut self, bdf: Bdf) -> Option<SysmanDevice<'_>> {
         let index = unique_device_index(&self.devices, bdf)?;
         Some(SysmanDevice { session: self, index })
     }
+
+    /// Resolve one Sysman device by physical BDF. A trusted explicit domain
+    /// requires the full address; when the OS BDF has no domain (the normal
+    /// Windows case) exactly one match across all domains is required and its
+    /// reported domain is used. Zero matches, duplicates, an all-zero address
+    /// or any unreadable BDF fail closed.
+    pub(crate) fn resolve_pci_device_index(
+        &self, domain: Option<u32>, bus: u32, device: u32, function: u32,
+    ) -> Result<usize, &'static str> {
+        unique_pci_device_index(&self.devices, self.unreadable_bdf, domain, bus, device, function)
+    }
+
+    pub(crate) fn device_bdf(&self, index: usize) -> Option<Bdf> {
+        self.devices.get(index).and_then(|device| device.bdf)
+    }
+
+    pub(crate) fn device_at(&mut self, index: usize) -> Option<SysmanDevice<'_>> {
+        if index < self.devices.len() {
+            Some(SysmanDevice { session: self, index })
+        } else { None }
+    }
+}
+
+
+/// Unique physical BDF lookup used by the one-shot query. It never assumes
+/// domain 0: without a trusted domain, the bus/device/function must match
+/// exactly one enumerated Sysman device across every domain. Any duplicate,
+/// zero address or unreadable BDF fails closed.
+fn unique_pci_device_index(
+    devices: &[Device], unreadable_bdf: usize,
+    domain: Option<u32>, bus: u32, device: u32, function: u32,
+) -> Result<usize, &'static str> {
+    if unreadable_bdf > 0 { return Err("device-not-unique"); }
+    // A missing or all-zero row cannot be identified, so uniqueness across
+    // the whole enumeration is unproven even when another row matches.
+    if devices.iter().any(|entry| match entry.bdf {
+        None => true,
+        Some(bdf) => bdf.bus == 0 && bdf.device == 0 && bdf.function == 0,
+    }) { return Err("device-not-unique"); }
+    if bus == 0 && device == 0 && function == 0 { return Err("device-not-unique"); }
+    let mut matches = devices.iter().enumerate().filter(|(_, entry)| {
+        let Some(bdf) = entry.bdf else { return false; };
+        match domain {
+            Some(value) => bdf.domain == value && bdf.bus == bus
+                && bdf.device == device && bdf.function == function,
+            None => bdf.bus == bus && bdf.device == device && bdf.function == function,
+        }
+    });
+    let (index, _) = matches.next().ok_or("device-not-unique")?;
+    if matches.next().is_some() { return Err("device-not-unique"); }
+    Ok(index)
 }
 
 fn usable_power_domain(functions: &Functions, handle: Handle) -> Option<Handle> {
+    let (Some(enum_power), Some(power_get)) = (functions.enum_power, functions.power_get) else {
+        return None;
+    };
     let mut power_count = 0u32;
-    if unsafe { (functions.enum_power)(handle, &mut power_count, ptr::null_mut()) } != SUCCESS || power_count == 0 {
+    if unsafe { enum_power(handle, &mut power_count, ptr::null_mut()) } != SUCCESS || power_count == 0 {
         return None;
     }
     let mut handles = vec![ptr::null_mut(); power_count as usize];
-    if unsafe { (functions.enum_power)(handle, &mut power_count, handles.as_mut_ptr()) } != SUCCESS {
+    if unsafe { enum_power(handle, &mut power_count, handles.as_mut_ptr()) } != SUCCESS {
         return None;
     }
     for candidate in handles.into_iter().take(power_count as usize) {
         let (mut s, mut b, mut p) = (PowerSustained::default(), PowerBurst::default(), PowerPeak::default());
-        if unsafe { (functions.power_get)(candidate, &mut s, &mut b, &mut p) } == SUCCESS {
+        if unsafe { power_get(candidate, &mut s, &mut b, &mut p) } == SUCCESS {
             return Some(candidate);
         }
     }
@@ -395,7 +627,30 @@ impl MemoryHealth {
 
 pub struct SysmanDevice<'a> { session: &'a mut SysmanSession, index: usize }
 
+fn read_pci_state_raw(function: Option<PciStateFn>, handle: Handle) -> Result<PciStateReading, PciStateError> {
+    let function = function.ok_or_else(PciStateError::missing_symbol)?;
+    let mut raw = PciStateRaw { stype: ZES_STRUCTURE_TYPE_PCI_STATE, ..Default::default() };
+    let status = unsafe { function(handle, &mut raw) };
+    if status != SUCCESS { return Err(PciStateError::from_status(status)); }
+    validated_pci_state(&raw)
+}
+
 impl SysmanDevice<'_> {
+    /// Read-only `zesDevicePciGetState`. It is the only PCI-state call and
+    /// never calls a setter, reset or power/frequency API.
+    pub(crate) fn pci_state(&mut self) -> Result<PciStateReading, PciStateError> {
+        let device = &self.session.devices[self.index];
+        read_pci_state_raw(self.session.functions.pci_state, device.handle)
+    }
+
+    /// Maximum link captured from `zesDevicePciGetProperties.maxSpeed` during
+    /// enumeration. The value is validated by the caller; `maxBandwidth` is
+    /// never used.
+    pub(crate) fn pci_max_speed(&self) -> Option<(i32, i32)> {
+        let max = self.session.devices[self.index].pci_max?;
+        Some((max.gen, max.width))
+    }
+
     /// Read-only `zesDeviceGetState`. This module never calls a reset API.
     pub fn health(&mut self) -> Result<DeviceHealth, SysmanReadError> {
         let device = &self.session.devices[self.index];
@@ -446,8 +701,9 @@ impl SysmanPower for SysmanDevice<'_> {
     fn read_limits(&mut self) -> Result<PowerLimits, u32> {
         let device = &self.session.devices[self.index];
         let power = device.power.ok_or(ERROR_NOT_AVAILABLE)?;
+        let power_get = self.session.functions.power_get.ok_or(ERROR_NOT_AVAILABLE)?;
         let (mut sustained, mut burst, mut peak) = (PowerSustained::default(), PowerBurst::default(), PowerPeak::default());
-        let status = unsafe { (self.session.functions.power_get)(power, &mut sustained, &mut burst, &mut peak) };
+        let status = unsafe { power_get(power, &mut sustained, &mut burst, &mut peak) };
         if status != SUCCESS { return Err(status); }
         Ok(PowerLimits {
             sustained_enabled: sustained.enabled,
@@ -461,9 +717,10 @@ impl SysmanPower for SysmanDevice<'_> {
     fn set_limits(&mut self, sustained_w: f64, burst_w: f64, interval_ms: i32) -> u32 {
         let device = &self.session.devices[self.index];
         let Some(power) = device.power else { return ERROR_NOT_AVAILABLE; };
+        let Some(power_set) = self.session.functions.power_set else { return ERROR_NOT_AVAILABLE; };
         let mut sustained = PowerSustained { enabled: 1, power: (sustained_w * 1000.0).round() as i32, interval: interval_ms };
         let mut burst = PowerBurst { enabled: 1, power: (burst_w * 1000.0).round() as i32 };
-        unsafe { (self.session.functions.power_set)(power, &mut sustained, &mut burst, ptr::null_mut()) }
+        unsafe { power_set(power, &mut sustained, &mut burst, ptr::null_mut()) }
     }
 }
 
@@ -580,7 +837,7 @@ mod tests {
     }
 
     fn device(bdf: Option<Bdf>) -> Device {
-        Device { handle: std::ptr::null_mut(), bdf, power: None, freq: None, freq_max: 0.0 }
+        Device { handle: std::ptr::null_mut(), bdf, power: None, freq: None, freq_max: 0.0, pci_max: None }
     }
 
     #[test]
@@ -635,6 +892,192 @@ mod tests {
         let error = SysmanReadError::from_status("zesDeviceGetState", 0x7800_0003);
         assert_eq!(error.class.as_str(), "unsupported");
         assert_eq!(error.status, Some(0x7800_0003));
+    }
+
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PCI_STATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PCI_STATE_SAW_REQUEST: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn good_pci_state(_handle: Handle, raw: *mut PciStateRaw) -> ZeResult {
+        PCI_STATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            if (*raw).stype == ZES_STRUCTURE_TYPE_PCI_STATE && (*raw).next.is_null() {
+                PCI_STATE_SAW_REQUEST.fetch_add(1, Ordering::SeqCst);
+            }
+            (*raw).status = 1;
+            (*raw).quality_issues = 0;
+            (*raw).stability_issues = 0;
+            (*raw).speed = PciSpeed { gen: 4, width: 8, max_bandwidth: -1 };
+        }
+        SUCCESS
+    }
+    unsafe extern "C" fn not_available_pci_state(_handle: Handle, _raw: *mut PciStateRaw) -> ZeResult {
+        ZE_ERROR_NOT_AVAILABLE
+    }
+    unsafe extern "C" fn unsupported_pci_state(_handle: Handle, _raw: *mut PciStateRaw) -> ZeResult {
+        ZE_ERROR_UNSUPPORTED_FEATURE
+    }
+    unsafe extern "C" fn zeroed_pci_state(_handle: Handle, raw: *mut PciStateRaw) -> ZeResult {
+        unsafe { *raw = PciStateRaw::default(); }
+        SUCCESS
+    }
+
+    #[test]
+    fn pci_state_abi_matches_the_official_level_zero_header() {
+        assert_eq!(std::mem::size_of::<PciStateRaw>(), 48);
+        assert_eq!(std::mem::align_of::<PciStateRaw>(), 8);
+        assert_eq!(std::mem::size_of::<PciSpeed>(), 16);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, stype), 0);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, next), 8);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, status), 16);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, quality_issues), 20);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, stability_issues), 24);
+        assert_eq!(std::mem::offset_of!(PciStateRaw, speed), 32);
+        assert_eq!(std::mem::offset_of!(PciSpeed, gen), 0);
+        assert_eq!(std::mem::offset_of!(PciSpeed, width), 4);
+        assert_eq!(std::mem::offset_of!(PciSpeed, max_bandwidth), 8);
+        assert_eq!(ZES_STRUCTURE_TYPE_PCI_STATE, 0x17);
+    }
+
+    #[test]
+    fn validated_pci_state_rejects_foreign_stype_bad_status_flags_and_negative_speeds() {
+        let mut raw = PciStateRaw {
+            stype: ZES_STRUCTURE_TYPE_PCI_STATE, next: std::ptr::null_mut(),
+            status: 1, quality_issues: 0, stability_issues: 0,
+            speed: PciSpeed { gen: 4, width: 8, max_bandwidth: i64::MIN },
+        };
+        let reading = validated_pci_state(&raw).expect("valid reading");
+        assert_eq!((reading.status, reading.gen, reading.width), (1, 4, 8));
+        // maxBandwidth is never read as gen/width and may be any value.
+        raw.speed.max_bandwidth = 123456789;
+        assert_eq!(validated_pci_state(&raw).unwrap().width, 8);
+        // -1 is the documented unknown value for gen and width.
+        raw.speed = PciSpeed { gen: -1, width: -1, max_bandwidth: 0 };
+        assert_eq!(validated_pci_state(&raw).unwrap().gen, -1);
+        raw.speed = PciSpeed { gen: 4, width: 8, max_bandwidth: 0 };
+        for stype in [0u32, 2, 0x15, 0x18] {
+            raw.stype = stype;
+            assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState,
+                "stype 0x{stype:08x}");
+        }
+        raw.stype = ZES_STRUCTURE_TYPE_PCI_STATE;
+        for status in [-1i32, 5, 0x7fff_ffff] {
+            raw.status = status;
+            assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState,
+                "status {status}");
+        }
+        raw.status = 1;
+        raw.quality_issues = 0b100;
+        assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState);
+        raw.quality_issues = 0b11;
+        raw.stability_issues = 0b10;
+        assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState);
+        raw.stability_issues = 0b1;
+        assert!(validated_pci_state(&raw).is_ok());
+        raw.quality_issues = 0;
+        raw.stability_issues = 0;
+        raw.speed.gen = -2;
+        assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState);
+        raw.speed.gen = 4;
+        raw.speed.width = -2;
+        assert_eq!(validated_pci_state(&raw).unwrap_err().kind, PciStateErrorKind::InvalidState);
+    }
+
+    #[test]
+    fn pci_status_flags_are_consistent_only_with_their_matching_status() {
+        assert!(pci_status_flags_consistent(0, 0, 0));
+        assert!(pci_status_flags_consistent(1, 0, 0));
+        assert!(pci_status_flags_consistent(4, 0, 0));
+        assert!(pci_status_flags_consistent(2, 0b11, 0));
+        assert!(pci_status_flags_consistent(3, 0, 0b1));
+        for (status, quality, stability) in [
+            (0u32, 1u32, 0u32), (1, 0, 1), (1, 1, 0), (2, 0, 1), (3, 1, 0),
+            (4, 0, 1), (9, 0, 0),
+        ] {
+            assert!(!pci_status_flags_consistent(status, quality, stability),
+                "status={status} quality={quality} stability={stability}");
+        }
+    }
+
+    #[test]
+    fn pci_state_read_calls_the_export_once_and_maps_errors_without_claiming_a_link() {
+        PCI_STATE_CALLS.store(0, Ordering::SeqCst);
+        PCI_STATE_SAW_REQUEST.store(0, Ordering::SeqCst);
+        let missing = read_pci_state_raw(None, std::ptr::null_mut()).unwrap_err();
+        assert_eq!(missing.kind, PciStateErrorKind::MissingSymbol);
+        let reading = read_pci_state_raw(Some(good_pci_state), std::ptr::null_mut()).expect("fake read");
+        assert_eq!((reading.status, reading.gen, reading.width), (1, 4, 8));
+        assert_eq!(PCI_STATE_CALLS.load(Ordering::SeqCst), 1, "exactly one call");
+        assert_eq!(PCI_STATE_SAW_REQUEST.load(Ordering::SeqCst), 1,
+            "the struct carried stype 0x17 and a null pNext before the call");
+        let unavailable = read_pci_state_raw(Some(not_available_pci_state), std::ptr::null_mut()).unwrap_err();
+        assert_eq!(unavailable.kind, PciStateErrorKind::NotAvailable);
+        assert_eq!(unavailable.status, Some(0x7001_0001));
+        let unsupported = read_pci_state_raw(Some(unsupported_pci_state), std::ptr::null_mut()).unwrap_err();
+        assert_eq!(unsupported.kind, PciStateErrorKind::Unsupported);
+        let invalid = read_pci_state_raw(Some(zeroed_pci_state), std::ptr::null_mut()).unwrap_err();
+        assert_eq!(invalid.kind, PciStateErrorKind::InvalidState);
+    }
+
+    #[test]
+    fn pci_only_loader_keeps_the_vendor_gate_and_never_loads_without_an_intel_adapter() {
+        for vendor in [0x1002u16, 0x10de] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let error = SysmanSession::load_pci_with(
+                Some(&[vendor]),
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-ze-loader.dll")) },
+                |_| { loads.set(loads.get() + 1); Err("fixture loader".to_owned()) },
+            ).err().expect("non-Intel must refuse");
+            assert!(error.contains("no Intel adapter"));
+            assert_eq!(locates.get(), 0);
+            assert_eq!(loads.get(), 0);
+        }
+        for vendors in [Some(&[0x8086u16][..]), Some(&[0x8086u16, 0x1002][..]), None] {
+            let locates = Cell::new(0);
+            let loads = Cell::new(0);
+            let error = SysmanSession::load_pci_with(
+                vendors,
+                || { locates.set(locates.get() + 1); Some(PathBuf::from("fixture-ze-loader.dll")) },
+                |_| { loads.set(loads.get() + 1); Err("fixture loader".to_owned()) },
+            ).err().expect("fixture loader fails");
+            assert_eq!(error, "fixture loader");
+            assert_eq!(locates.get(), 1);
+            assert_eq!(loads.get(), 1);
+        }
+    }
+
+
+    #[test]
+    fn pci_device_resolution_never_assumes_domain_zero_and_fails_closed_on_duplicates() {
+        let bdf = |domain, bus, device, function| Bdf { domain, bus, device, function };
+        let target = bdf(0, 3, 0, 0);
+        let other_domain = bdf(1, 3, 0, 0);
+        assert_eq!(unique_pci_device_index(&[device(Some(target))], 0, None, 3, 0, 0), Ok(0));
+        // Same bus/device/function in two domains is ambiguous without a trusted domain.
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(target)), device(Some(other_domain))], 0, None, 3, 0, 0), Err("device-not-unique"));
+        // A trusted domain selects only that exact full address.
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(target)), device(Some(other_domain))], 0, Some(1), 3, 0, 0), Ok(1));
+        assert_eq!(unique_pci_device_index(&[device(Some(target))], 0, Some(1), 3, 0, 0), Err("device-not-unique"));
+        // Duplicate same-domain rows, zero address, missing address, unreadable BDF and no match fail closed.
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(target)), device(Some(target))], 0, None, 3, 0, 0), Err("device-not-unique"));
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(bdf(0, 0, 0, 0)))], 0, None, 0, 0, 0), Err("device-not-unique"));
+        // A zero device row beside the target still leaves the set unproven.
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(target)), device(Some(bdf(0, 0, 0, 0)))], 0, None, 3, 0, 0),
+            Err("device-not-unique"));
+        assert_eq!(unique_pci_device_index(
+            &[device(Some(target)), device(Some(bdf(0, 0, 0, 0)))], 0, Some(0), 3, 0, 0),
+            Err("device-not-unique"));
+        assert_eq!(unique_pci_device_index(&[device(None)], 0, None, 3, 0, 0), Err("device-not-unique"));
+        assert_eq!(unique_pci_device_index(&[device(Some(target))], 1, None, 3, 0, 0), Err("device-not-unique"));
+        assert_eq!(unique_pci_device_index(&[device(Some(target))], 0, None, 4, 0, 0), Err("device-not-unique"));
     }
 
     #[test]

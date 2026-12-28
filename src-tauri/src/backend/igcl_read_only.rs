@@ -30,6 +30,7 @@ use super::igcl_raw::{
     ctlOverclockPowerLimitGetFn, ctlOverclockPowerLimitSetFn,
     ctlOverclockTemperatureLimitGetFn, ctlOverclockTemperatureLimitSetFn,
     ctl_display_properties_t, ctl_display_settings_t, ctl_edid_management_args_t,
+    ctl_pci_address_t, ctl_pci_properties_t, ctl_pci_speed_t,
     ctl_intel_arc_sync_monitor_params_t, ctl_intel_arc_sync_profile_params_t,
     ctl_get_set_wire_format_config_t, ctl_retro_scaling_caps_t, ctl_retro_scaling_settings_t,
     ctl_scaling_caps_t, ctl_scaling_settings_t, ctl_wire_format_t,
@@ -135,6 +136,47 @@ struct FirmwareVersion { major: u64, minor: u64, build: u64 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct AdapterBdf { pub bus: u8, pub device: u8, pub function: u8 }
+
+/// Full PCI address observed through ctlPciGetProperties on a specific IGCL
+/// adapter handle. ApplyIdentity intentionally remains the existing partial
+/// bus/device/function proof; the V1 exception must obtain this complete
+/// address from the selected V2 handle and match it against the same setter
+/// session's fully enumerated V1 handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FullPciAddress {
+    pub(crate) domain: u32,
+    pub(crate) bus: u32,
+    pub(crate) device: u32,
+    pub(crate) function: u32,
+}
+
+impl FullPciAddress {
+    pub(crate) fn from_fields(domain: u32, bus: u32, device: u32, function: u32) -> Result<Self, IgclError> {
+        if domain == u32::MAX { return Err(IgclError::local("pci-properties", "PCI domain is unavailable")); }
+        if domain > 0xffff || bus > 255 || device > 31 || function > 7 {
+            return Err(IgclError::local("pci-properties", "PCI address fields are malformed"));
+        }
+        Ok(Self { domain, bus, device, function })
+    }
+
+    pub(crate) fn matches_apply_identity(&self, identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+        self.bus == identity.bus && self.device == identity.slot && self.function == identity.function
+    }
+}
+
+fn decode_pci_properties(exported: bool, status: u32, properties: &ctl_pci_properties_t)
+    -> Result<FullPciAddress, IgclError> {
+    if !exported { return Err(IgclError::local("pci-properties", "ctlPciGetProperties is unavailable")); }
+    if status != SUCCESS { return Err(IgclError::native("ctlPciGetProperties", status)); }
+    // Only the outer header and the address member this function reads are
+    // validated; maxSpeed is not identity and may be left zero by a driver.
+    if properties.Size as usize != std::mem::size_of::<ctl_pci_properties_t>() || properties.Version != 0
+        || properties.address.Size as usize != std::mem::size_of::<ctl_pci_address_t>()
+        || properties.address.Version != 0
+    { return Err(IgclError::local("pci-properties", "ctlPciGetProperties returned malformed structure headers")); }
+    FullPciAddress::from_fields(properties.address.domain, properties.address.bus,
+        properties.address.device, properties.address.function)
+}
 #[repr(C)]
 struct AdapterProperties {
     size: u32, version: u8, device_id: *mut c_void, device_id_size: u32,
@@ -886,6 +928,17 @@ impl ReadOnlyIgcl {
     }
 
     pub fn enumerate_adapters(&mut self) -> Result<Vec<AdapterInfo>, IgclError> {
+        self.enumerate_adapters_inner(false)
+    }
+
+    /// Strict enumeration for an exact write target: count/fill must describe
+    /// one unchanged complete snapshot. The ordinary informational inventory
+    /// keeps its historical count behavior.
+    pub(crate) fn enumerate_adapters_complete(&mut self) -> Result<Vec<AdapterInfo>, IgclError> {
+        self.enumerate_adapters_inner(true)
+    }
+
+    fn enumerate_adapters_inner(&mut self, require_complete: bool) -> Result<Vec<AdapterInfo>, IgclError> {
         if self.api.is_null() || self.close_failed { return Err(IgclError::local("enumerate", "session is closed or cleanup failed")); }
         let mut count = 0;
         let result = unsafe { (self.functions.enumerate)(self.api, &mut count, ptr::null_mut()) };
@@ -897,6 +950,9 @@ impl ReadOnlyIgcl {
         let result = unsafe { (self.functions.enumerate)(self.api, &mut count, handles.as_mut_ptr()) };
         if result != SUCCESS { return Err(IgclError::native("ctlEnumerateDevices(fill)", result)); }
         if count > capacity { return Err(IgclError::local("enumerate", "driver increased count beyond supplied capacity")); }
+        if require_complete && count != capacity {
+            return Err(IgclError::local("enumerate", "adapter count changed during enumeration"));
+        }
         let mut devices = Vec::with_capacity(count as usize);
         for (index, handle) in handles.iter().copied().take(count as usize).enumerate() {
             if handle.is_null() { return Err(IgclError::local("enumerate", "driver returned a null adapter handle")); }
@@ -1024,6 +1080,35 @@ impl ReadOnlyIgcl {
     /// oracle); everything else is output-scoped.
     pub(crate) fn display_adapter_handle(&self, index: usize) -> Option<Handle> {
         self.handles.get(index).copied().filter(|handle| !handle.is_null())
+    }
+
+    /// Read the complete PCI address for one already-selected adapter handle.
+    /// All BDF fields come from the declared ctl_pci_properties_t address
+    /// member; reserved bytes are never interpreted as identity.
+    pub(crate) fn pci_address(&self, index: usize) -> Result<FullPciAddress, IgclError> {
+        if self.api.is_null() || self.close_failed {
+            return Err(IgclError::local("pci-properties", "session is closed or cleanup failed"));
+        }
+        let handle = *self.handles.get(index)
+            .ok_or_else(|| IgclError::local("pci-properties", "unknown adapter index"))?;
+        let function = self.functions.pci_properties
+            .ok_or_else(|| IgclError::local("pci-properties", "ctlPciGetProperties is unavailable"))?;
+        let mut properties: ctl_pci_properties_t = unsafe { std::mem::zeroed() };
+        properties.Size = std::mem::size_of::<ctl_pci_properties_t>() as u32;
+        properties.Version = 0;
+        properties.address.Size = std::mem::size_of::<ctl_pci_address_t>() as u32;
+        properties.address.Version = 0;
+        // A sentinel distinguishes an API that leaves a field untouched from
+        // a legitimate zero-valued domain. Every field is an ABI member, not
+        // reserved-byte interpretation.
+        properties.address.domain = u32::MAX;
+        properties.address.bus = u32::MAX;
+        properties.address.device = u32::MAX;
+        properties.address.function = u32::MAX;
+        properties.maxSpeed.Size = std::mem::size_of::<ctl_pci_speed_t>() as u32;
+        properties.maxSpeed.Version = 0;
+        let status = unsafe { function(handle, (&mut properties as *mut ctl_pci_properties_t).cast()) };
+        decode_pci_properties(true, status, &properties)
     }
 
     /// The driver's own Resizable-BAR verdict (`ctlPciGetProperties`) plus
@@ -2286,6 +2371,31 @@ mod tests {
     thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
     #[derive(Default)]
+    struct PciPropertiesDriver {
+        domain: u32, bus: u32, device: u32, function: u32,
+        status: u32, missing_domain: bool, malformed_header: bool,
+        handles: Vec<usize>,
+    }
+    thread_local! { static PCI_PROPERTIES_DRIVER: RefCell<PciPropertiesDriver> = RefCell::new(PciPropertiesDriver::default()); }
+
+    unsafe extern "C" fn fake_pci_properties(handle: Handle, raw: *mut c_void) -> u32 {
+        let properties = unsafe { &mut *raw.cast::<ctl_pci_properties_t>() };
+        assert_eq!(properties.Size, std::mem::size_of::<ctl_pci_properties_t>() as u32);
+        assert_eq!(properties.address.Size, std::mem::size_of::<ctl_pci_address_t>() as u32);
+        PCI_PROPERTIES_DRIVER.with(|driver| {
+            let mut driver = driver.borrow_mut();
+            driver.handles.push(handle as usize);
+            if driver.status != SUCCESS { return driver.status; }
+            if !driver.missing_domain { properties.address.domain = driver.domain; }
+            properties.address.bus = driver.bus;
+            properties.address.device = driver.device;
+            properties.address.function = driver.function;
+            if driver.malformed_header { properties.address.Size = 0; }
+            SUCCESS
+        })
+    }
+
+    #[derive(Default)]
     struct DisplayEnumerationDriver {
         count: u32,
         fill_count: Option<u32>,
@@ -2801,6 +2911,90 @@ mod tests {
         let mut functions = base_functions();
         configure(&mut functions);
         ReadOnlyIgcl::initialize(functions, #[cfg(windows)] None)
+    }
+
+    #[test]
+    fn full_pci_address_requires_complete_domain_and_validated_ctlpci_properties() {
+        let identity = crate::backend::gpu_apply_identity::ApplyIdentity {
+            device_key: "pci:0x00008086:0x000056a5@9:0.0".into(),
+            vendor: 0x8086, device: 0x56a5, bus: 9, slot: 0, function: 0, luid: None,
+        };
+        let expected = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        assert!(expected.matches_apply_identity(&identity),
+            "the full-domain observation corroborates the already selected PCI/BDF identity");
+        assert!(!FullPciAddress::from_fields(0x1234, 8, 0, 0).unwrap().matches_apply_identity(&identity));
+        assert!(FullPciAddress::from_fields(u32::MAX, 9, 0, 0).is_err(), "an untouched domain sentinel is missing proof");
+        assert!(FullPciAddress::from_fields(0x1_0000, 9, 0, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 256, 0, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 9, 32, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 9, 0, 8).is_err());
+
+        let mut properties: ctl_pci_properties_t = unsafe { std::mem::zeroed() };
+        properties.Size = std::mem::size_of::<ctl_pci_properties_t>() as u32;
+        properties.Version = 0;
+        properties.address.Size = std::mem::size_of::<ctl_pci_address_t>() as u32;
+        properties.address.Version = 0;
+        properties.address.domain = 0x1234;
+        properties.address.bus = 9;
+        properties.address.device = 0;
+        properties.address.function = 0;
+        assert_eq!(decode_pci_properties(true, SUCCESS, &properties).unwrap(), expected);
+        assert!(decode_pci_properties(false, SUCCESS, &properties).is_err(), "missing export fails closed");
+        assert!(decode_pci_properties(true, 0x4000_0006, &properties).is_err(), "query failure fails closed");
+        let mut malformed = properties;
+        malformed.address.Size = 0;
+        assert!(decode_pci_properties(true, SUCCESS, &malformed).is_err(), "malformed nested layout fails closed");
+        let mut missing_domain = properties;
+        missing_domain.address.domain = u32::MAX;
+        assert!(decode_pci_properties(true, SUCCESS, &missing_domain).is_err(), "missing domain fails closed");
+    }
+
+    #[test]
+    fn pci_address_query_uses_the_selected_adapter_handle_and_fails_closed_on_missing_api_or_bad_data() {
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, ..PciPropertiesDriver::default()
+        });
+        let mut session = start_with(State { count:2, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        session.enumerate_adapters().unwrap();
+        assert_eq!(session.pci_address(1).unwrap(), FullPciAddress::from_fields(0x1234,9,0,0).unwrap());
+        PCI_PROPERTIES_DRIVER.with(|driver| assert_eq!(driver.borrow().handles, [3],
+            "PCI properties are read on the exact selected adapter handle"));
+        session.close().unwrap();
+
+        let mut missing = start(State { count:1, ..State::default() }).unwrap();
+        missing.enumerate_adapters().unwrap();
+        assert!(missing.pci_address(0).is_err(), "missing ctlPciGetProperties export refuses");
+        missing.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, status:0x4000_0006, ..PciPropertiesDriver::default()
+        });
+        let mut failed = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        failed.enumerate_adapters().unwrap();
+        assert!(failed.pci_address(0).is_err(), "query failure is not an identity");
+        failed.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, missing_domain:true, ..PciPropertiesDriver::default()
+        });
+        let mut missing_domain = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        missing_domain.enumerate_adapters().unwrap();
+        assert!(missing_domain.pci_address(0).is_err(), "an untouched domain sentinel is rejected");
+        missing_domain.close().unwrap();
+    }
+
+    #[test]
+    fn complete_legacy_enumeration_rejects_a_count_change_between_count_and_fill() {
+        let mut session = start_with(State { count:2, fill_count:Some(1), ..State::default() }, |_| {}).unwrap();
+        let error = session.enumerate_adapters_complete().unwrap_err();
+        assert!(error.to_string().contains("changed during enumeration"), "{error}");
+        session.close().unwrap();
     }
 
     #[test]

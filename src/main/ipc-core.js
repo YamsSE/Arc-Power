@@ -4926,6 +4926,37 @@ export function createIpcHandlers({
         return typeof sysinfo.get === 'function' ? sysinfo.get() : sysinfo;
       },
 
+      // Explicit one-shot read-only Intel-driver PCIe state check. Electron
+      // has no live driver path: this dev-only compatibility handler answers
+      // honestly unavailable and never probes hardware.
+      'pcie:check-link': async (...args) => {
+        if (args.length !== 1 || !args[0] || typeof args[0] !== 'object' || Array.isArray(args[0])) {
+          throw new Error('pcie:check-link expects one request');
+        }
+        const request = args[0];
+        const raw = request.bdf;
+        const bdf = raw && typeof raw === 'object' && !Array.isArray(raw) ? {
+          domain: Number.isInteger(raw.domain) ? raw.domain : null,
+          bus: Number.isInteger(raw.bus) ? raw.bus : 0,
+          device: Number.isInteger(raw.device) ? raw.device : 0,
+          function: Number.isInteger(raw.function) ? raw.function : 0,
+        } : null;
+        return {
+          v: 1,
+          kind: 'unsupported',
+          target: {
+            deviceKey: typeof request.deviceKey === 'string' ? request.deviceKey : '',
+            bdf,
+            driverVersion: typeof request.driverVersion === 'string' ? request.driverVersion : null,
+            generation: Number.isInteger(request.generation) ? request.generation : 0,
+          },
+          reason: 'driver-unavailable',
+          source: 'sysman',
+          snapshot: true,
+          capturedAt: Date.now(),
+        };
+      },
+
       // M4-D: the integrated-title-bar window controls. No payload;
       // the ops are injected (default no-ops in tests; main.js wires the
       // real BrowserWindow in the product path, counting probes in

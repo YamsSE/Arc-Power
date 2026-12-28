@@ -72,6 +72,8 @@ import type {
   StabilityRunStatus,
   OverlayLayout,
   OverlayLayoutsEnvelope,
+  PcieCheckReply,
+  PcieCheckRequest,
   StreamScene,
   StreamStatus,
   VendorDeviceInfo,
@@ -458,6 +460,10 @@ export interface ArcPowerApi {
   /** M4-D: the CIM system info (CPU/RAM/video controllers) - the dashboard
    *  CPU card + the real-GPU VRAM suffix source. */
   sysinfo(): Promise<SysInfo>;
+  /** Explicit one-shot read-only Intel-driver PCIe state check. Never polled;
+   *  a timeout reply keeps stillRunning: true because the driver call may
+   *  still be running and was not cancelled. */
+  pcieCheckLink(request: PcieCheckRequest): Promise<PcieCheckReply>;
   /** M17d (round-1 S2): the vendor-lane static info - the no-Intel
    *  dashboard VRAM/Compute rows' source ({ vramBytes, computeCores,
    *  computeUnits } - vendor VRAM and vendor-specific compute metrics). */

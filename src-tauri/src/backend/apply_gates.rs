@@ -40,6 +40,133 @@ pub struct TempCapabilityRefusal {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum A380PowerRoute {
+    NotApplicable,
+    DriverStore,
+    LegacyV1 { ceiling_w: f64 },
+}
+
+/// Why the A380 exception route refused. Typed so every caller reports an
+/// honest identity/waiver/ceiling classification instead of matching text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A380PowerRefusalKind {
+    Ceiling,
+    Waiver,
+    Identity,
+    Witness,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct A380PowerRefusal {
+    pub(crate) kind: A380PowerRefusalKind,
+    pub(crate) message: String,
+}
+
+impl A380PowerRefusal {
+    pub(crate) fn new(kind: A380PowerRefusalKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    /// The per-control error code this refusal reports.
+    pub(crate) fn error_code(&self) -> &'static str {
+        match self.kind {
+            A380PowerRefusalKind::Ceiling => "out-of-range",
+            A380PowerRefusalKind::Waiver => "waiver-required",
+            A380PowerRefusalKind::Identity => "identity-unavailable",
+            A380PowerRefusalKind::Witness => "driver-witness-unavailable",
+            A380PowerRefusalKind::Unsupported => "unsupported",
+        }
+    }
+}
+
+const A380_V1_POWER_POLICY_MAX_W: f64 = 75.0;
+
+fn power_witness_values(range: &Value) -> Option<(f64, f64, f64)> {
+    if range.get("units").and_then(Value::as_str) != Some("W") { return None; }
+    let min = number(range.get("min")? )?;
+    let max = number(range.get("max")? )?;
+    let step = number(range.get("step")? )?;
+    (min >= 0.0 && max > min && step > 0.0).then_some((min, max, step))
+}
+
+/// The largest grid point anchored at the raw DriverStore minimum and step
+/// that does not exceed the A380 V1 policy cap. The raw V2 maximum is validated
+/// as part of the witness but deliberately does not cap this result.
+pub(crate) fn a380_v1_power_ceiling(range: &Value) -> Option<f64> {
+    let (min, _, step) = power_witness_values(range)?;
+    if min > A380_V1_POWER_POLICY_MAX_W { return None; }
+    let intervals = ((A380_V1_POWER_POLICY_MAX_W - min) / step).floor();
+    if !intervals.is_finite() || intervals < 0.0 { return None; }
+    let mut ceiling = min + intervals * step;
+    if ceiling > A380_V1_POWER_POLICY_MAX_W {
+        ceiling -= step;
+    }
+    (ceiling.is_finite() && ceiling >= min && ceiling <= A380_V1_POWER_POLICY_MAX_W).then_some(ceiling)
+}
+
+/// A setter-time raw witness must preserve the unit and the exact V2 min/max/
+/// step that selected the V1 exception and its anchored grid.
+pub(crate) fn a380_power_witness_still_matches(before: &Value, fresh: &Value) -> bool {
+    if power_witness_values(before).is_none() || power_witness_values(fresh).is_none() { return false; }
+    ["units", "min", "max", "step"].into_iter().all(|key| before.get(key) == fresh.get(key))
+}
+
+/// Decide the exceptional A380 V1 route. A request at or below raw V2 max is
+/// left on DriverStore; only a request above it can reach the one-shot V1
+/// writer. Other GPUs retain their established routing unchanged.
+///
+/// unique_identity: Some(true) only when a complete exact enumeration has just
+/// proved one physical adapter, Some(false) when that proof failed, and None
+/// while V1 handle uniqueness is deferred to the setter boundary.
+pub(crate) fn a380_power_exception_route(
+    pci_device_id: Option<&str>,
+    stored_mode: &str,
+    waiver_accepted: bool,
+    unique_identity: Option<bool>,
+    raw_range: Option<&Value>,
+    requested_w: f64,
+) -> Result<A380PowerRoute, A380PowerRefusal> {
+    use A380PowerRefusalKind::{Ceiling, Identity, Unsupported, Waiver, Witness};
+    if !super::device_limits::is_a380_pci(pci_device_id) { return Ok(A380PowerRoute::NotApplicable); }
+    if !requested_w.is_finite() {
+        return Err(A380PowerRefusal::new(Unsupported, "A380 power limit must be finite; no settings were written"));
+    }
+    let range = raw_range.ok_or_else(|| A380PowerRefusal::new(Witness,
+        "A380 V1 power exception requires a raw same-device DriverStore witness; no settings were written"))?;
+    let (min, max, step) = power_witness_values(range).ok_or_else(|| A380PowerRefusal::new(Witness,
+        "A380 V1 power exception requires valid raw DriverStore W min/max/step values; no settings were written"))?;
+    if requested_w <= max { return Ok(A380PowerRoute::DriverStore); }
+    if stored_mode != OC_MODE_ADVANCED {
+        return Err(A380PowerRefusal::new(Waiver,
+            "Advanced OC Mode is required for A380 power above the raw V2 ceiling; no settings were written"));
+    }
+    if !waiver_accepted {
+        return Err(A380PowerRefusal::new(Waiver,
+            "The A380 overclocking waiver is required for V1 power above the raw V2 ceiling; no settings were written"));
+    }
+    if unique_identity == Some(false) {
+        return Err(A380PowerRefusal::new(Identity,
+            "The A380 physical GPU identity is missing or ambiguous; no settings were written"));
+    }
+    let ceiling = a380_v1_power_ceiling(range).ok_or_else(|| A380PowerRefusal::new(Witness,
+        "The A380 raw power grid has no point within the 75 W V1 policy ceiling; no settings were written"))?;
+    let grid = (requested_w - min) / step;
+    let nearest = grid.round();
+    let grid_tolerance = f64::EPSILON * 64.0 * grid.abs().max(1.0);
+    if !grid.is_finite() || (grid - nearest).abs() > grid_tolerance {
+        return Err(A380PowerRefusal::new(Ceiling,
+            "The requested A380 power limit is not on the raw DriverStore min/step grid; no settings were written"));
+    }
+    let watts_tolerance = f64::EPSILON * 64.0 * requested_w.abs().max(1.0);
+    if requested_w > ceiling + watts_tolerance {
+        return Err(A380PowerRefusal::new(Ceiling,
+            format!("The requested A380 power limit exceeds the validated V1 policy ceiling of {ceiling} W; no settings were written")));
+    }
+    Ok(A380PowerRoute::LegacyV1 { ceiling_w: ceiling })
+}
+
 fn number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|value| value.is_finite())
 }
@@ -75,10 +202,16 @@ pub fn device_gate_thresholds(key: Option<LimitsKey<'_>>, advanced: bool, ranges
     let live_power_max = ranges
         .filter(|ranges| units(Some(ranges), "powerLimitW").as_deref() == Some("W"))
         .and_then(|ranges| ranges.get("powerLimitW")?.get("max").and_then(number));
+    let tl = limits.temp_limit_c.and_then(|limit| limit.max).unwrap_or(default_tl);
+    if advanced && key.is_some_and(|key| super::device_limits::is_a380_pci(key.pci_device_id)) {
+        let power_range = ranges.and_then(|ranges| ranges.get("powerLimitW"));
+        let ceiling = power_range.and_then(a380_v1_power_ceiling)
+            .or(live_power_max).unwrap_or(0.0);
+        return (ceiling, tl);
+    }
     let pl = limits.power_limit_w.and_then(|limit| limit.max)
         .or(live_power_max)
         .unwrap_or(default_pl);
-    let tl = limits.temp_limit_c.and_then(|limit| limit.max).unwrap_or(default_tl);
     (pl, tl)
 }
 
@@ -268,14 +401,22 @@ pub fn extended_ranges_for(caps: &Value) -> Value {
     let mut out = ranges.clone();
     if let Some(power) = out.get_mut("powerLimitW") {
         if power.get("units").and_then(Value::as_str) == Some("W") {
+            let pci_device_id = caps.get("pciDeviceId").and_then(Value::as_str);
             let advanced = limits_of(Some(LimitsKey {
-                pci_device_id: caps.get("pciDeviceId").and_then(Value::as_str),
+                pci_device_id,
                 aib_vendor: caps.get("aibVendor").and_then(Value::as_str),
             }), true);
             let live = power.get("max").and_then(number);
-            let max = advanced.power_limit_w.and_then(|limit| limit.max)
-                .or_else(|| advanced.listed.then_some(live).flatten())
-                .unwrap_or(EXTENDED_PL_MAX_W);
+            let max = if super::device_limits::is_a380_pci(pci_device_id) {
+                caps.get("driverRanges").and_then(|ranges| ranges.get("powerLimitW"))
+                    .and_then(a380_v1_power_ceiling)
+                    .or(live)
+                    .unwrap_or(0.0)
+            } else {
+                advanced.power_limit_w.and_then(|limit| limit.max)
+                    .or_else(|| advanced.listed.then_some(live).flatten())
+                    .unwrap_or(EXTENDED_PL_MAX_W)
+            };
             if let Some(map) = power.as_object_mut() { map.insert("max".into(), json!(max)); }
         }
     }
@@ -422,6 +563,92 @@ mod tests {
         let mut changed = raw.clone();
         changed["powerLimitW"]["max"] = json!(246);
         assert!(!profile_driver_witness_still_matches(&settings, &raw, &changed));
+    }
+
+    #[test]
+    fn a380_v1_exception_requires_advanced_waiver_unique_identity_and_valid_raw_grid() {
+        let raw = json!({"units":"W","min":21,"max":43,"step":1,"default":31});
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 43.0).unwrap(),
+            A380PowerRoute::DriverStore);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 44.0).unwrap(),
+            A380PowerRoute::LegacyV1 { ceiling_w: 75.0 });
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, None, Some(&raw), 50.0).unwrap(),
+            A380PowerRoute::LegacyV1 { ceiling_w: 75.0 },
+            "a plan that cannot yet prove V1 handle uniqueness defers that proof to the setter boundary");
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 75.0).unwrap(),
+            A380PowerRoute::LegacyV1 { ceiling_w: 75.0 });
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 76.0).unwrap_err().kind,
+            A380PowerRefusalKind::Ceiling);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "stock", true, Some(true), Some(&raw), 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Waiver);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", false, Some(true), Some(&raw), 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Waiver);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(false), Some(&raw), 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Identity);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), None, 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Witness);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true),
+            Some(&json!({"units":"%","min":21,"max":43,"step":1})), 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Witness);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true),
+            Some(&json!({"units":"W","min":21,"max":43,"step":0})), 44.0).unwrap_err().kind,
+            A380PowerRefusalKind::Witness);
+        assert_eq!(a380_power_exception_route(Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 44.5).unwrap_err().kind,
+            A380PowerRefusalKind::Ceiling);
+        assert_eq!(a380_power_exception_route(Some("0x000056a6"), "advanced", true, Some(true), Some(&raw), 44.0).unwrap(),
+            A380PowerRoute::NotApplicable, "A310 and other devices keep the existing route");
+        assert_eq!(a380_power_exception_route(Some("56a5"), "advanced", true, Some(true), Some(&raw), 44.0).unwrap(),
+            A380PowerRoute::LegacyV1 { ceiling_w: 75.0 },
+            "the PCI id is normalized the same way as every device row");
+
+        let mut stale_min = raw.clone();
+        stale_min["min"] = json!(22);
+        assert!(!a380_power_witness_still_matches(&raw, &stale_min),
+            "a changed min invalidates the setter-time witness");
+        let mut stale_step = raw.clone();
+        stale_step["step"] = json!(2);
+        assert!(!a380_power_witness_still_matches(&raw, &stale_step),
+            "a changed step invalidates the setter-time witness");
+    }
+
+    #[test]
+    fn a380_raw_max_routes_v2_below_or_equal_and_bounds_the_v1_exception_at_policy_ceiling() {
+        let raw = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":1,"default":31}});
+        let policy_caps = json!({
+            "pciDeviceId":"0x000056a5",
+            "ranges":{"powerLimitW":{"units":"W","min":21,"max":43,"step":1,"default":31}},
+            "driverRanges":{"powerLimitW":{"units":"W","min":21,"max":43,"step":1,"default":31}}
+        });
+        let shaped = extended_ranges_for(&policy_caps);
+        assert_eq!(shaped["powerLimitW"]["max"], 75.0,
+            "policy may extend past raw V2 max but never beyond the anchored <=75W grid");
+
+        let (normal, exceptional) = split_profile_by_driver_witness(&json!({"powerLimitW":43}), Some(&raw), false).unwrap();
+        assert_eq!(normal, json!({"powerLimitW":43}));
+        assert_eq!(exceptional, json!({}));
+        let (normal, exceptional) = split_profile_by_driver_witness(&json!({"powerLimitW":75}), Some(&raw), false).unwrap();
+        assert_eq!(normal, json!({}));
+        assert_eq!(exceptional, json!({"powerLimitW":75}));
+
+        let refusal = oc_mode_refusal(OC_MODE_ADVANCED, &json!({"powerLimitW":76}), Some(&shaped), Some(a380()));
+        assert!(refusal.is_some_and(|refusal| refusal.controls == ["powerLimitW"]),
+            "the next out-of-policy value must be rejected before either writer");
+        assert_eq!(oc_mode_refusal(OC_MODE_ADVANCED, &json!({"powerLimitW":75}), Some(&shaped), Some(a380())), None);
+    }
+
+    fn a380() -> LimitsKey<'static> {
+        LimitsKey { pci_device_id: Some("0x000056a5"), aib_vendor: None }
+    }
+
+    #[test]
+    fn a380_setter_witness_rejects_changed_power_grid_even_when_max_is_unchanged() {
+        let before = json!({"units":"W","min":21,"max":43,"step":1});
+        let mut min_changed = before.clone();
+        min_changed["min"] = json!(22);
+        let mut step_changed = before.clone();
+        step_changed["step"] = json!(2);
+        assert!(!a380_power_witness_still_matches(&before, &min_changed));
+        assert!(!a380_power_witness_still_matches(&before, &step_changed));
     }
 
     fn a750() -> LimitsKey<'static> {

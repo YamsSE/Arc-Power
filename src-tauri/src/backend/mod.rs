@@ -65,6 +65,7 @@ pub mod vendor_telemetry;
 pub mod sysman_power;
 pub mod sysman_voltage;
 pub mod sysman;
+pub(crate) mod pci_state_query;
 pub mod vf_apply;
 pub mod vf_curve;
 pub mod window_state;

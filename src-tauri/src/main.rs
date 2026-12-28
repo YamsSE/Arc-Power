@@ -5096,6 +5096,27 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }).await.map_err(|error| error.to_string())?;
         if let Some(result) = native { return result; }
     }
+    if channel == "pcie:check-link" {
+        // Explicit one-shot read-only PCIe state check. The blocking pool
+        // waits off the async runtime thread; the driver call itself runs on
+        // a fresh dedicated OS thread inside pci_state_query. It is never
+        // wired through tuning admission, a write guard or an apply worker.
+        let store = broker.native_store.clone();
+        let build_kind = broker.build_kind;
+        let mock_mode = broker.mock_mode;
+        let task_channel = channel.clone();
+        let task_args = args.clone();
+        let native = tauri::async_runtime::spawn_blocking(move || {
+            arc_power_tauri::backend::services::invoke(&task_channel, &task_args,
+                arc_power_tauri::backend::services::ServiceContext {
+                    build_kind, mock_mode, store: &store,
+                })
+        }).await.map_err(|error| error.to_string())?;
+        return match native {
+            Some(result) => result,
+            None => Err("pcie:check-link is unavailable".into()),
+        };
+    }
     if !broker.mock_mode && channel == "sysinfo:get" {
         // The first CIM collection can take seconds (and now has a hard 10 s
         // process deadline). Keep it off the async runtime workers so other

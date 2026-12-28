@@ -353,6 +353,13 @@ fn invoke_inner<'a>(
             let elevated = process_is_elevated();
             encode_json(&json!({"elevated":elevated,"workerApply":!elevated}))
         })()),
+        // Explicit one-shot read-only PCIe state check. It is never part of
+        // sysinfo:get and runs only when the renderer sends this channel.
+        "pcie:check-link" => Some((|| {
+            let request = single_json_payload(channel, args)?;
+            encode_json(&super::pci_state_query::check_link(
+                &request, super::pci_state_query::QUERY_TIMEOUT))
+        })()),
         "sysinfo:get" if !context.mock_mode => Some((|| {
             no_payload(channel, args)?;
             encode_json(&super::native_sysinfo::collect(Some(context.store)))
@@ -1354,16 +1361,77 @@ fn invoke_inner<'a>(
             // state so that value is never captured into a profile or sent by
             // the next apply.
             let pre_frequency_offset = snapshot.frequency_offset.filter(|value| value.is_finite());
+            let fresh_driver_ranges = super::gpu_capabilities::raw_limit_ranges(&snapshot);
             if profile_apply && !super::apply_gates::profile_driver_witness_still_matches(
-                &settings, profile_driver_ranges.as_ref().unwrap_or(&Value::Null),
-                &super::gpu_capabilities::raw_limit_ranges(&snapshot),
+                &settings, profile_driver_ranges.as_ref().unwrap_or(&Value::Null), &fresh_driver_ranges,
             ) {
                 let _ = igcl.close();
                 return Some(Err("DriverStore limits changed during profile preflight; no settings were written".into()));
             }
+            let mut a380_v1_power = false;
+            let mut a380_power_before_range: Option<Value> = None;
+            let mut a380_full_address: Option<super::igcl_read_only::FullPciAddress> = None;
+            if expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5 {
+                if let Some(requested_w) = settings.get("powerLimitW").and_then(Value::as_f64) {
+                    let before_range = profile_driver_ranges.as_ref()
+                        .and_then(|ranges| ranges.get("powerLimitW"));
+                    let fresh_range = fresh_driver_ranges.get("powerLimitW");
+                    let (Some(before_range), Some(fresh_range)) = (before_range, fresh_range) else {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "A380 power apply requires a same-device raw DriverStore W range; no settings were written.",
+                            "driver-witness-unavailable");
+                    };
+                    if !super::apply_gates::a380_power_witness_still_matches(before_range, fresh_range) {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "A380 raw DriverStore units/min/max/step changed during preflight; no settings were written.",
+                            "stale-target");
+                    }
+                    let pci_device_id = format!("0x{:08x}", expected_identity.device);
+                    match super::apply_gates::a380_power_exception_route(
+                        Some(&pci_device_id), &stored_mode, waiver, None, Some(before_range), requested_w,
+                    ) {
+                        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { .. }) => {
+                            let full_address = match igcl.pci_address(raw_index) {
+                                Ok(address) if address.matches_apply_identity(&expected_identity) => address,
+                                Ok(_) => {
+                                    let _ = igcl.close();
+                                    return a380_power_preflight_reply(&path, &expected_identity,
+                                        "ctlPciGetProperties did not match the selected A380 ApplyIdentity; no settings were written.",
+                                        "stale-target");
+                                }
+                                Err(error) => {
+                                    let _ = igcl.close();
+                                    return a380_power_preflight_reply(&path, &expected_identity,
+                                        format!("A380 full-domain PCI identity is unavailable: {error}; no settings were written."),
+                                        "pci-identity-unavailable");
+                                }
+                            };
+                            a380_v1_power = true;
+                            a380_power_before_range = Some(before_range.clone());
+                            a380_full_address = Some(full_address);
+                        }
+                        Ok(super::apply_gates::A380PowerRoute::DriverStore) => {}
+                        Ok(super::apply_gates::A380PowerRoute::NotApplicable) => {
+                            let _ = igcl.close();
+                            return a380_power_preflight_reply(&path, &expected_identity,
+                                "The A380 V1 power route could not bind its PCI identity; no settings were written.",
+                                "stale-target");
+                        }
+                        Err(error) => {
+                            let _ = igcl.close();
+                            let code = error.error_code();
+                            return a380_power_preflight_reply(
+                                &path, &expected_identity, error.message, code,
+                            );
+                        }
+                    }
+                }
+            }
             let units = super::gpu_apply::ScalarUnits::from_oc(&snapshot.oc);
             let mut legacy_targets: Vec<(&'static str, f64)> = Vec::new();
-            let split_legacy = if profile_apply {
+            let mut split_legacy = if profile_apply {
                 match super::apply_gates::split_profile_by_driver_witness(
                     &settings, profile_driver_ranges.as_ref(), sysman_power_requested,
                 ) {
@@ -1375,15 +1443,27 @@ fn invoke_inner<'a>(
                     &settings, ranges, Some(&mode), sysman_power_requested, Some(limits),
                 ).1
             };
+            if a380_v1_power {
+                if let (Some(map), Some(value)) = (split_legacy.as_object_mut(), settings.get("powerLimitW")) {
+                    map.insert("powerLimitW".into(), value.clone());
+                }
+            }
             for key in ["powerLimitW", "tempLimitC"] {
                 if let Some(value) = split_legacy.get(key).and_then(Value::as_f64) {
                     legacy_targets.push((if key == "powerLimitW" { "powerLimitW" } else { "tempLimitC" }, value));
                 }
             }
             let target_names = legacy_targets.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-            if !panther_lake
-                && !super::apply_gates::unsupported_legacy_targets(&target_names, &caps).is_empty() {
+            let unsupported_legacy = super::apply_gates::unsupported_legacy_targets(&target_names, &caps);
+            if !panther_lake && !unsupported_legacy.is_empty() {
                 let _ = igcl.close();
+                if a380_v1_power && unsupported_legacy.contains(&"powerLimitW") {
+                    let message = "The A380 V1 power exception is unavailable on this driver; the power limit was not applied.";
+                    let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
+                    return Some(encode_json(&json!({"result":{"ok":false,"perControl":{
+                        "powerLimitW":{"ok":false,"errorCode":"unsupported","message":message}
+                    }},"state":state})));
+                }
                 return None;
             }
             // PTL legacy targets are held below without loading the legacy
@@ -1392,10 +1472,46 @@ fn invoke_inner<'a>(
             // them, and the synthetic held verdict is emitted at the legacy
             // apply point.
             let legacy_context = if panther_lake || legacy_targets.is_empty() { None } else {
-                let legacy_path = match super::legacy_igcl::locate_dll() { Some(path) => path, None => return None };
-                let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) { Ok(legacy) => legacy, Err(_) => return None };
-                let (index, pci_fallback) = match legacy.unique_index_for_identity(&expected_identity) {
-                    Ok(index) => index,
+                let legacy_path = match super::legacy_igcl::locate_dll() {
+                    Some(path) => path,
+                    None if a380_v1_power => {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "The bundled V1 runtime is unavailable for the A380 power exception; no power setter was called.", "unsupported");
+                    }
+                    None => return None,
+                };
+                let mut legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) {
+                    Ok(legacy) => legacy,
+                    Err(_) if a380_v1_power => {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "The bundled V1 runtime could not verify the A380 target; no power setter was called.", "unsupported");
+                    }
+                    Err(_) => return None,
+                };
+                // The A380 exception never authorizes a legacy handle from a
+                // PCI-only, ordinal, name, LUID or single-device assumption:
+                // every enumerated V1 handle must answer ctlPciGetProperties
+                // and exactly one must match the already proved V2 target.
+                // This runs BEFORE the legacy waiver and every legacy write.
+                let (index, pci_fallback) = match bind_legacy_preflight(
+                    a380_v1_power.then(|| a380_full_address
+                        .expect("A380 V1 exception has a V2 full-domain witness")),
+                    &expected_identity,
+                    &mut legacy,
+                    |legacy| legacy.complete_observations(),
+                    |legacy| legacy.unique_index_for_identity(&expected_identity),
+                ) {
+                    Ok(bound) => bound,
+                    Err(error) if a380_v1_power => {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(
+                            &path, &expected_identity,
+                            format!("A380 V1 full-domain identity proof failed: {error}; no settings were written."),
+                            "stale-target",
+                        );
+                    }
                     Err(error) => return Some(Err(error)),
                 };
                 if pci_fallback {
@@ -1551,28 +1667,30 @@ fn invoke_inner<'a>(
                     }
                 }
             }
+            let mut a380_power_applied: Option<f64> = None;
             if let Some((mut legacy, legacy_index)) = legacy_context {
-                let mut legacy_result = json!({"ok": true, "perControl": {}});
-                for (key, value) in legacy_targets {
-                    let result = if key == "powerLimitW" {
-                        gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS)
-                    } else {
-                        let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
-                            min: super::legacy_igcl::EXTENDED_TL_MIN_C,
-                            max: super::legacy_igcl::EXTENDED_TL_MAX_C,
-                            step: 1.0,
-                        });
-                        if leased_temperature { *attempted_temperature = Some(target); }
-                        let result = gated_legacy_extended_apply(&mut legacy, key, legacy_index, target, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS);
-                        if result.get("ok") == Some(&Value::Bool(true)) {
-                            remember_accepted_temperature(&expected_identity.device_key, target);
-                        }
-                        result
+                let dispatch = {
+                    let mut io = NativeLegacyTargetIo {
+                        legacy: &mut legacy,
+                        expected: &expected_identity,
+                        full: a380_full_address,
+                        stored_mode: &stored_mode,
+                        waiver,
+                        before_range: a380_power_before_range.as_ref(),
+                        dll_path: &path,
+                        device_id,
+                        store: context.store,
+                        a380_exception: a380_v1_power,
+                        leased_temperature,
+                        attempted_temperature: &mut *attempted_temperature,
                     };
-                    if result.get("ok") != Some(&Value::Bool(true)) { legacy_result["ok"] = json!(false); }
-                    legacy_result["perControl"][key] = result;
-                }
-                merge_per_control(&mut applied, &legacy_result);
+                    dispatch_legacy_targets(
+                        &mut io, legacy_index, &legacy_targets,
+                        a380_v1_power.then_some("powerLimitW"),
+                    )
+                };
+                a380_power_applied = dispatch.exception_power_applied;
+                merge_per_control(&mut applied, &dispatch.result);
             } else if panther_lake && !legacy_targets.is_empty() {
                 // D-PTL: split/profile routing generated legacy W/C targets
                 // the scalar/Sysman gates do not own. Hold each with the
@@ -1739,6 +1857,9 @@ fn invoke_inner<'a>(
                 state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok();
             }
             if let (Some(state), Some(watts)) = (state.as_mut(), sysman_power_applied) {
+                if state.is_object() { state["powerLimitW"] = json!(watts); }
+            }
+            if let (Some(state), Some(watts)) = (state.as_mut(), a380_power_applied) {
                 if state.is_object() { state["powerLimitW"] = json!(watts); }
             }
             if negative_voltage {
@@ -5276,6 +5397,27 @@ fn gated_sysman_voltage_clear(
     super::sysman_voltage::clear_voltage_offset(backend, waiver)
 }
 
+fn a380_power_refusal(message: impl Into<String>, error_code: &str) -> Value {
+    json!({
+        "ok": false, "errorCode": error_code, "stage": "preflight", "readBackEqual": false,
+        "message": message.into(),
+    })
+}
+
+fn a380_power_preflight_reply(
+    dll_path: &std::path::Path,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    message: impl Into<String>,
+    error_code: &str,
+) -> Option<Result<Value, String>> {
+    let state = super::gpu_capabilities::current_settings_for_identity(dll_path, identity)
+        .ok().unwrap_or(Value::Null);
+    Some(encode_json(&json!({
+        "result":{"ok":false,"perControl":{"powerLimitW":a380_power_refusal(message,error_code)}},
+        "state":state,
+    })))
+}
+
 fn gated_legacy_extended_apply(
     backend: &mut dyn super::legacy_igcl::LegacyBackend,
     key: &str,
@@ -5290,6 +5432,245 @@ fn gated_legacy_extended_apply(
     } else {
         super::legacy_igcl::apply_extended_temp(backend, index, value, delayed_verify_ms)
     }
+}
+
+/// The production legacy loop IO: one real LegacyIgcl handle, rebound by the
+/// dispatcher when the A380 exception re-enumerates it.
+struct NativeLegacyTargetIo<'a> {
+    legacy: &'a mut super::legacy_igcl::LegacyIgcl,
+    expected: &'a super::gpu_apply_identity::ApplyIdentity,
+    full: Option<super::igcl_read_only::FullPciAddress>,
+    stored_mode: &'a str,
+    waiver: bool,
+    before_range: Option<&'a Value>,
+    dll_path: &'a std::path::Path,
+    device_id: u64,
+    store: &'a NativeStore,
+    a380_exception: bool,
+    leased_temperature: bool,
+    attempted_temperature: &'a mut Option<f64>,
+}
+
+impl LegacyTargetIo for NativeLegacyTargetIo<'_> {
+    fn refresh_exact(&mut self) -> Result<usize, String> {
+        let full = self.full.expect("A380 V1 exception has a full-domain V2 witness");
+        self.legacy.refresh_unique_full_identity(self.expected, full)
+    }
+
+    fn waiver(&mut self, index: usize) -> Result<(), String> {
+        self.legacy.apply_waiver(index)
+    }
+
+    fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value {
+        if key == "powerLimitW" && self.a380_exception {
+            let full = self.full.expect("A380 V1 exception has a full-domain V2 witness");
+            let before_range = self.before_range.expect("A380 V1 power has its raw DriverStore witness");
+            apply_a380_exception_power_with(
+                self.legacy, self.expected, &full, self.stored_mode, self.waiver, Some(true),
+                before_range, value,
+                |_| {
+                    validate_apply_target(self.dll_path, self.device_id, self.expected)?;
+                    let fresh_identity = refusal_cache_identity_for_device_id(self.dll_path, self.device_id)?;
+                    let (mut fresh_igcl, v2_index, _) =
+                        super::gpu_capabilities::open_for_identity(self.dll_path, self.expected)?;
+                    let snapshot = match fresh_igcl.controls_snapshot(v2_index) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => { let _ = fresh_igcl.close(); return Err(error.to_string()); }
+                    };
+                    let fresh_full = fresh_igcl.pci_address(v2_index);
+                    let fresh_range = super::gpu_capabilities::raw_limit_ranges(&snapshot)
+                        .get("powerLimitW").cloned();
+                    let _ = fresh_igcl.close();
+                    let fresh_full = fresh_full
+                        .map_err(|error| format!("fresh A380 full PCI identity is unavailable: {error}"))?;
+                    let fresh_range = fresh_range
+                        .ok_or_else(|| "fresh A380 DriverStore power range is unavailable".to_owned())?;
+                    let (fresh_mode, fresh_waiver) = native_mode_waiver_for_key(
+                        self.store, &fresh_identity.device_key,
+                    ).ok_or_else(|| "fresh A380 mode/waiver state is unavailable".to_owned())?;
+                    Ok((fresh_identity, fresh_full, index, fresh_range, true, fresh_mode, fresh_waiver))
+                },
+            )
+        } else if key == "tempLimitC" {
+            let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
+                min: super::legacy_igcl::EXTENDED_TL_MIN_C,
+                max: super::legacy_igcl::EXTENDED_TL_MAX_C,
+                step: 1.0,
+            });
+            if self.leased_temperature { *self.attempted_temperature = Some(target); }
+            let result = gated_legacy_extended_apply(
+                self.legacy, key, index, target, false, super::legacy_igcl::DELAYED_VERIFY_MS,
+            );
+            if result.get("ok") == Some(&Value::Bool(true)) {
+                remember_accepted_temperature(&self.expected.device_key, target);
+            }
+            result
+        } else {
+            gated_legacy_extended_apply(
+                self.legacy, key, index, value, false, super::legacy_igcl::DELAYED_VERIFY_MS,
+            )
+        }
+    }
+}
+
+/// One legacy apply's control loop. The adapter handle can move when the A380
+/// exception re-enumerates, so every later write must take the rebound index.
+pub(crate) trait LegacyTargetIo {
+    /// Re-enumerate and prove the exact full-domain identity; Ok(current index).
+    fn refresh_exact(&mut self) -> Result<usize, String>;
+    /// Re-establish the waiver on the current handle.
+    fn waiver(&mut self, index: usize) -> Result<(), String>;
+    /// One control write on the proven handle.
+    fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value;
+}
+
+/// The legacy loop's observable result.
+pub(crate) struct LegacyDispatch {
+    pub(crate) result: Value,
+    pub(crate) exception_power_applied: Option<f64>,
+    pub(crate) current_index: usize,
+}
+
+/// Run every legacy control against one handle that the A380 exception may rebind
+/// once. exception_control names the one control allowed above the raw V2
+/// maximum. A failed refresh or waiver refuses that control and every later one;
+/// there is no retry, no second refresh and no delegation.
+pub(crate) fn dispatch_legacy_targets(
+    io: &mut dyn LegacyTargetIo,
+    initial_index: usize,
+    targets: &[(&'static str, f64)],
+    exception_control: Option<&'static str>,
+) -> LegacyDispatch {
+    let mut current_index = initial_index;
+    let mut target_valid = true;
+    let mut result = json!({"ok": true, "perControl": {}});
+    let mut exception_power_applied = None;
+    for (key, value) in targets {
+        let (key, value) = (*key, *value);
+        if !target_valid {
+            result["ok"] = json!(false);
+            result["perControl"][key] = a380_power_refusal(
+                "The A380 V1 target could not be revalidated; this control was not written.",
+                "stale-target",
+            );
+            continue;
+        }
+        if exception_control == Some(key) {
+            match io.refresh_exact() {
+                Err(error) => {
+                    target_valid = false;
+                    result["ok"] = json!(false);
+                    result["perControl"][key] = a380_power_refusal(
+                        format!("A380 V1 full-domain identity refresh failed: {error}; no power setter was called."),
+                        "stale-target",
+                    );
+                    continue;
+                }
+                Ok(index) if index != current_index => {
+                    // The re-enumeration moved the target: the waiver applied
+                    // earlier may belong to another handle.
+                    if let Err(error) = io.waiver(index) {
+                        target_valid = false;
+                        result["ok"] = json!(false);
+                        result["perControl"][key] = a380_power_refusal(
+                            format!("A380 V1 waiver could not be re-established on the current target: {error}; no power setter was called."),
+                            "stale-target",
+                        );
+                        continue;
+                    }
+                    current_index = index;
+                }
+                Ok(_) => {}
+            }
+        }
+        let verdict = io.write(current_index, key, value);
+        if verdict.get("ok") == Some(&Value::Bool(true)) {
+            if exception_control == Some(key) {
+                exception_power_applied = verdict.get("readBackValue").and_then(Value::as_f64);
+            }
+        } else {
+            result["ok"] = json!(false);
+        }
+        result["perControl"][key] = verdict;
+    }
+    LegacyDispatch { result, exception_power_applied, current_index }
+}
+
+/// Bind the legacy setter index before any legacy waiver or write.
+///
+/// The A380 exception takes the full-domain proof: complete legacy enumeration
+/// plus one ctlPciGetProperties query per handle, uniquely matching the already
+/// proved V2 target. Every other apply keeps the historical exact-or-unique-PCI
+/// selection unchanged. Diagnostics stay categorical: the resolver messages name
+/// the failed proof, never raw ids, LUIDs or the inventory.
+fn bind_legacy_preflight<T>(
+    a380_full: Option<super::igcl_read_only::FullPciAddress>,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    legacy: &mut T,
+    enumerate_full: impl FnOnce(&mut T) -> Result<Vec<super::legacy_igcl::LegacyPciObservation>, String>,
+    historical: impl FnOnce(&T) -> Result<(usize, bool), String>,
+) -> Result<(usize, bool), String> {
+    let Some(full) = a380_full else { return historical(legacy); };
+    let observations = enumerate_full(legacy)?;
+    super::legacy_igcl::select_legacy_full_identity(&observations, true, identity, full)
+        .map(|index| (index, false))
+}
+
+/// Fakeable service seam for the single A380 V1 power exception. The first
+/// policy check happens before revalidation or any setter; the fresh proof
+/// returns the current physical identity, V1 index, raw V2 range and exact-
+/// BDF uniqueness result immediately before the before-image and setter.
+fn apply_a380_exception_power_with(
+    backend: &mut dyn super::legacy_igcl::LegacyBackend,
+    expected: &super::gpu_apply_identity::ApplyIdentity,
+    expected_full: &super::igcl_read_only::FullPciAddress,
+    stored_mode: &str,
+    waiver_accepted: bool,
+    initial_identity_unique: Option<bool>,
+    before_range: &Value,
+    requested_w: f64,
+    revalidate: impl FnOnce(&super::gpu_apply_identity::ApplyIdentity)
+        -> Result<(super::gpu_apply_identity::ApplyIdentity, super::igcl_read_only::FullPciAddress, usize, Value, bool, String, bool), String>,
+) -> Value {
+    let pci_device_id = format!("0x{:08x}", expected.device);
+    let refusal = |error: String, code: &str| json!({
+        "ok": false, "errorCode": code, "stage": "preflight", "readBackEqual": false,
+        "message": error,
+    });
+    let initial_route = match super::apply_gates::a380_power_exception_route(
+        Some(&pci_device_id), stored_mode, waiver_accepted,
+        initial_identity_unique, Some(before_range), requested_w,
+    ) {
+        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { ceiling_w }) => ceiling_w,
+        Ok(_) => return refusal("The A380 request is not an eligible V1 power exception.".into(), "out-of-range"),
+        Err(error) => { let code = error.error_code(); return refusal(error.message, code); }
+    };
+    let (fresh_identity, fresh_full, fresh_index, fresh_range, fresh_unique, fresh_mode, fresh_waiver) = match revalidate(expected) {
+        Ok(proof) => proof,
+        Err(error) => return refusal(format!("A380 target revalidation failed: {error}; no power setter was called."), "stale-target"),
+    };
+    if fresh_mode != stored_mode || fresh_waiver != waiver_accepted {
+        return refusal("Persisted A380 Advanced/waiver authorization changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    if let Err(error) = super::gpu_apply_identity::ensure_same_target(expected, &fresh_identity) {
+        return refusal(format!("A380 target identity changed before the V1 setter: {error}; no power setter was called."), "stale-target");
+    }
+    if fresh_full != *expected_full || !fresh_full.matches_apply_identity(&fresh_identity) {
+        return refusal("The A380 full PCI domain/BDF proof changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    if !fresh_unique || !super::apply_gates::a380_power_witness_still_matches(before_range, &fresh_range) {
+        return refusal("The A380 physical identity or raw DriverStore min/max/step witness changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    match super::apply_gates::a380_power_exception_route(
+        Some(&pci_device_id), &fresh_mode, fresh_waiver, Some(fresh_unique),
+        Some(&fresh_range), requested_w,
+    ) {
+        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { ceiling_w })
+            if (ceiling_w - initial_route).abs() <= f64::EPSILON * 64.0 * ceiling_w.abs().max(1.0) => {},
+        Ok(_) => return refusal("The refreshed A380 power witness no longer selects the approved V1 exception; no power setter was called.".into(), "stale-target"),
+        Err(error) => return refusal(error.message, "stale-target"),
+    }
+    super::legacy_igcl::apply_a380_exception_power(backend, fresh_index, requested_w)
 }
 
 fn sysman_voltage_apply(
@@ -5942,6 +6323,262 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(applied["ok"], json!(true));
         assert_eq!(b580.sets, 1);
         assert_eq!(b580.power_w, 250.0);
+    }
+
+    #[test]
+    fn a380_preflight_proves_the_full_domain_handle_before_any_waiver_or_setter() {
+        use super::super::{igcl_read_only::FullPciAddress, legacy_igcl::LegacyPciObservation};
+        #[derive(Default)]
+        struct FakePreflight { full_queries: usize, historical_calls: std::cell::Cell<usize> }
+        let identity = super::super::gpu_apply_identity::identity_from_row(&json!({
+            "deviceKey":"pci:0x00008086:0x000056a5@9:0.0",
+            "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+            "bdf":{"bus":9,"device":0,"function":0},
+        })).unwrap();
+        let full = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        let observation = |bus: u32, domain: u32, address: Option<FullPciAddress>| LegacyPciObservation {
+            pci_vendor_id: 0x8086, pci_device_id: 0x56a5,
+            address: address.or_else(|| FullPciAddress::from_fields(domain, bus, 0, 0).ok()),
+            luid: None,
+        };
+        // Tester shape: historical V1 rows carry a zero BDF, so the old
+        // selector answers the PCI-only fallback (index 0). The complete
+        // full-domain enumeration still proves the bus-9 handle at index 1.
+        let mut session = FakePreflight::default();
+        let (index, pci_fallback) = bind_legacy_preflight(
+            Some(full), &identity, &mut session,
+            |session| { session.full_queries += 1; Ok(vec![
+                observation(3, 0x1234, None), observation(9, 0x1234, None),
+            ]) },
+            |session| { session.historical_calls.set(session.historical_calls.get() + 1); Ok((0, true)) },
+        ).unwrap();
+        assert_eq!((index, pci_fallback), (1, false),
+            "the proven full-domain index, never the PCI-only index");
+        assert_eq!(session.full_queries, 1);
+        assert_eq!(session.historical_calls.get(), 0,
+            "the PCI-only selector must not run for any A380 V1 exception");
+
+        // The proven index is what the waiver and the one-shot writer use.
+        struct FakeLegacy { power_w: f64, gets: usize, sets: usize, index: usize, set_values: Vec<f64> }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.index = index; self.set_values.push(milliwatts);
+                self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, index: usize) -> Result<f64, u32> {
+                self.gets += 1; self.index = index; Ok(self.power_w)
+            }
+            fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+        }
+        let raw = json!({"units":"W","min":21,"max":43,"step":1,"default":31});
+        for (requested, milliwatts) in [(53.0, 53_000.0), (50.0, 50_000.0), (75.0, 75_000.0)] {
+            let mut backend = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+            let result = apply_a380_exception_power_with(
+                &mut backend, &identity, &full, "advanced", true, Some(true), &raw, requested,
+                |_| Ok((identity.clone(), full, index, raw.clone(), true, "advanced".to_owned(), true)),
+            );
+            assert_eq!(result["ok"], true, "{requested} W: {result}");
+            assert_eq!(backend.sets, 1, "{requested} W: exactly one V1 setter");
+            assert_eq!(backend.gets, 2, "{requested} W: before-image plus same-target read-back");
+            assert_eq!(backend.index, index, "{requested} W: the proven index is the setter target");
+            assert_eq!(backend.set_values, [milliwatts]);
+        }
+        assert_eq!(super::super::apply_gates::a380_power_exception_route(
+            Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 43.0).unwrap(),
+            super::super::apply_gates::A380PowerRoute::DriverStore,
+            "at or below raw V2 max stays on the normal V2 path");
+        for requested in [44.5, 76.0] {
+            assert!(super::super::apply_gates::a380_power_exception_route(
+                Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), requested).is_err(),
+                "{requested} W is outside the approved grid/ceiling");
+        }
+
+        // Negative preflight shapes: no handle is bound and no setter runs.
+        let mut refused = FakePreflight::default();
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Err("ctlPciGetProperties is unavailable".into()),
+            |_| { panic!("historical selector must not run") }).is_err());
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Ok(vec![observation(9, 0x1234, None), observation(9, 0x5678, None)]),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "two exact BDF matches across domains are ambiguous");
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Ok(vec![observation(3, 0x1234, None)]),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "no exact match is refused");
+        let mut missing_domain = vec![observation(9, 0x1234, None)];
+        missing_domain[0].address = None;
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            move |_| Ok(missing_domain),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "a missing domain is never filled in");
+
+        // Non-A380 applies keep the historical selector byte-identically.
+        let mut ordinary = FakePreflight::default();
+        assert_eq!(bind_legacy_preflight(None, &identity, &mut ordinary,
+            |_| panic!("full enumeration only runs for the A380 exception"),
+            |session| { session.historical_calls.set(session.historical_calls.get() + 1); Ok((2, true)) }).unwrap(),
+            (2, true));
+        assert_eq!(ordinary.historical_calls.get(), 1);
+    }
+
+    #[test]
+    fn a380_power_exception_revalidates_exact_identity_and_raw_grid_before_the_setter() {
+        struct FakeLegacy { power_w: f64, gets: usize, sets: usize, index: usize, set_values: Vec<f64> }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.index = index; self.set_values.push(milliwatts);
+                self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, index: usize) -> Result<f64, u32> {
+                self.gets += 1; self.index = index; Ok(self.power_w)
+            }
+            fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+        }
+        let row = json!({
+            "deviceKey":"pci:0x00008086:0x000056a5@9:0.0",
+            "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+            "bdf":{"bus":9,"device":0,"function":0},
+        });
+        let expected = super::super::gpu_apply_identity::identity_from_row(&row).unwrap();
+        let full = super::super::igcl_read_only::FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        let raw = json!({"units":"W","min":21,"max":43,"step":1,"default":31});
+        let mut backend = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+        let result = apply_a380_exception_power_with(
+            &mut backend, &expected, &full, "advanced", true, Some(true), &raw, 50.0,
+            |identity| Ok((identity.clone(), full, 4, raw.clone(), true, "advanced".to_owned(), true)),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["readBackValue"], 50.0);
+        assert_eq!(backend.sets, 1, "exactly one V1 power setter");
+        assert_eq!(backend.gets, 2, "before-image and independent same-target read-back");
+        assert_eq!(backend.index, 4, "the fresh unique V1 index is used for both reads and the setter");
+        assert_eq!(backend.set_values, [50_000.0], "the exact 50 W request reaches the setter in mW once");
+
+        for (mode, waiver, unique, fresh_identity, fresh_full, fresh_range, fresh_unique, fresh_mode, fresh_waiver) in [
+            ("stock", true, true, expected.clone(), full, raw.clone(), true, "stock".to_owned(), true),
+            ("advanced", false, true, expected.clone(), full, raw.clone(), true, "advanced".to_owned(), false),
+            ("advanced", true, false, expected.clone(), full, raw.clone(), false, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), super::super::igcl_read_only::FullPciAddress::from_fields(0x5678, 3, 0, 0).unwrap(), raw.clone(), true, "advanced".to_owned(), true),
+            ("advanced", true, true, super::super::gpu_apply_identity::identity_from_row(&json!({
+                "deviceKey":"pci:0x00008086:0x000056a5@4:0.0",
+                "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+                "bdf":{"bus":4,"device":0,"function":0},
+            })).unwrap(), full, raw.clone(), true, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), full, json!({"units":"W","min":22,"max":43,"step":1,"default":31}), true, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), full, json!({"units":"W","min":21,"max":43,"step":2,"default":31}), true, "advanced".to_owned(), true),
+        ] {
+            let mut refused = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+            let result = apply_a380_exception_power_with(
+                &mut refused, &expected, &full, mode, waiver, Some(unique), &raw, 50.0,
+                |_| Ok((fresh_identity, fresh_full, 4, fresh_range, fresh_unique, fresh_mode, fresh_waiver)),
+            );
+            assert_eq!(result["ok"], false, "mode={mode} waiver={waiver} unique={unique}");
+            assert_eq!(refused.sets, 0, "all stale/unauthorized plans fail before a V1 power setter");
+            assert!(refused.set_values.is_empty());
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeLegacyLoop {
+        log: Vec<String>,
+        refresh: Vec<Result<usize, String>>,
+        waiver: Vec<Result<(), String>>,
+        writes: Vec<(usize, &'static str, f64)>,
+        fail_write: Option<&'static str>,
+    }
+    impl LegacyTargetIo for FakeLegacyLoop {
+        fn refresh_exact(&mut self) -> Result<usize, String> {
+            self.log.push("refresh".into());
+            self.refresh.remove(0)
+        }
+        fn waiver(&mut self, index: usize) -> Result<(), String> {
+            self.log.push(format!("waiver:{index}"));
+            self.waiver.remove(0)
+        }
+        fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value {
+            self.log.push(format!("write:{index}:{key}"));
+            self.writes.push((index, key, value));
+            if self.fail_write == Some(key) {
+                json!({"ok": false, "stateMayHaveChanged": true})
+            } else {
+                json!({"ok": true, "readBackEqual": true, "readBackValue": value})
+            }
+        }
+    }
+
+    const A380_TARGETS: [(&str, f64); 2] = [("powerLimitW", 50.0), ("tempLimitC", 100.0)];
+
+    #[test]
+    fn an_unchanged_legacy_index_skips_the_redundant_waiver() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(2)], ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "write:2:powerLimitW", "write:2:tempLimitC"]);
+        assert_eq!(dispatch.exception_power_applied, Some(50.0));
+        assert_eq!(dispatch.result["ok"], true);
+        assert_eq!(dispatch.current_index, 2);
+    }
+
+    #[test]
+    fn a_reordered_legacy_target_reapplies_the_waiver_then_writes_every_later_control_there() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Ok(())], ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "waiver:5", "write:5:powerLimitW", "write:5:tempLimitC"],
+            "one waiver on the rebound handle precedes the exception; the sibling follows it");
+        assert_eq!(dispatch.current_index, 5);
+        assert_eq!(fake.log.iter().filter(|entry| *entry == "refresh").count(), 1,
+            "the exception re-enumerates exactly once, with no retry");
+        assert_eq!(fake.log.iter().filter(|entry| entry.starts_with("waiver")).count(), 1);
+    }
+
+    #[test]
+    fn a_failed_refresh_or_waiver_prevents_the_exception_and_every_later_sibling_write() {
+        for fake in [
+            FakeLegacyLoop { refresh: vec![Err("the adapter set changed".into())], ..FakeLegacyLoop::default() },
+            FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Err("the waiver was refused".into())], ..FakeLegacyLoop::default() },
+        ] {
+            let mut fake = fake;
+            let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+            assert!(fake.writes.is_empty(), "no stale or partial legacy write: {:?}", fake.writes);
+            assert_eq!(dispatch.result["ok"], false);
+            assert_eq!(dispatch.result["perControl"]["powerLimitW"]["errorCode"], "stale-target");
+            assert_eq!(dispatch.result["perControl"]["tempLimitC"]["errorCode"], "stale-target",
+                "the sibling is refused, never delegated or written");
+            assert_eq!(dispatch.exception_power_applied, None);
+            assert_eq!(fake.log.iter().filter(|entry| entry.starts_with("write")).count(), 0);
+        }
+    }
+
+    #[test]
+    fn an_uncertain_exception_write_does_not_retry_but_a_proven_handle_still_serves_the_sibling() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Ok(())],
+            fail_write: Some("powerLimitW"), ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "waiver:5", "write:5:powerLimitW", "write:5:tempLimitC"]);
+        assert_eq!(dispatch.result["ok"], false);
+        assert_eq!(dispatch.result["perControl"]["powerLimitW"]["stateMayHaveChanged"], true);
+        assert_eq!(dispatch.exception_power_applied, None);
+        assert_eq!(fake.writes.iter().filter(|(_, key, _)| *key == "powerLimitW").count(), 1,
+            "the exception setter is never retried");
+    }
+
+    #[test]
+    fn the_a380_legacy_loop_uses_the_dispatch_seam() {
+        const SOURCE: &str = include_str!("services.rs");
+        let start = SOURCE.find("let mut a380_power_applied").expect("A380 apply arm");
+        let end = SOURCE[start..].find("if has_lock && !lock_first").expect("apply arm end") + start;
+        let arm = &SOURCE[start..end];
+        assert!(arm.contains("dispatch_legacy_targets("),
+            "the production loop runs through the testable dispatcher");
+        assert!(arm.contains("a380_v1_power.then_some(\"powerLimitW\")"));
+        let impl_start = SOURCE.find("impl LegacyTargetIo for NativeLegacyTargetIo").expect("production IO");
+        let impl_end = SOURCE[impl_start..].find("\n}\n").expect("impl end") + impl_start;
+        let implementation = &SOURCE[impl_start..impl_end];
+        assert!(implementation.contains("refresh_unique_full_identity"));
+        assert!(implementation.contains("self.legacy.apply_waiver(index)"));
+        assert!(implementation.contains("apply_a380_exception_power_with("));
     }
 
     #[test]

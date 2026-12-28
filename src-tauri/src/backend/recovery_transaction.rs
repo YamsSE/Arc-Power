@@ -1522,6 +1522,14 @@ mod tests {
         /// The same flag the gate sets while it owns the reset write fence:
         /// the hardware must not observe the gate owner's own fence as busy.
         write_fence: Arc<AtomicBool>,
+        /// The state a whole-device reset leaves behind (default stock).
+        post_reset: Option<Value>,
+        /// A failing guarded patch after the reset.
+        patch_error: Option<String>,
+        /// Whether the read-only witness reports a controllable fan.
+        fan_supported: bool,
+        /// What the guarded patch leaves behind (default: stock with fan auto).
+        patch_state: Option<Value>,
     }
 
     impl FakeHardware {
@@ -1539,7 +1547,20 @@ mod tests {
                 wait_idle_calls: AtomicUsize::new(0),
                 stock_proven_calls: AtomicUsize::new(0),
                 write_fence: Arc::new(AtomicBool::new(false)),
+                post_reset: None,
+                patch_error: None,
+                fan_supported: false,
+                patch_state: None,
             }
+        }
+
+        fn a770(state: Value) -> Self {
+            let mut hardware = Self::new(state);
+            hardware.rows = vec![a770_row()];
+            hardware.key = a770_key();
+            hardware.fan_supported = true;
+            hardware.post_reset = Some(json!({"powerLimitW": 100.0, "fanMode": "curve"}));
+            hardware
         }
 
         fn with_write_fence(mut self, fence: Arc<AtomicBool>) -> Self {
@@ -1559,10 +1580,15 @@ mod tests {
         fn witness(&self) -> RecoveryWitness {
             let mut controls = BTreeMap::new();
             controls.insert("powerLimitW", ControlRead::Supported { default: Some(100.0) });
+            controls.insert("fan", if self.fan_supported {
+                ControlRead::Supported { default: Some(0.0) }
+            } else {
+                ControlRead::Unsupported
+            });
             RecoveryWitness {
                 device_key: self.key.clone(),
                 controls,
-                fan: FanSupport::Unsupported,
+                fan: if self.fan_supported { FanSupport::Supported } else { FanSupport::Unsupported },
                 vf: VfDefault::Unsupported,
                 oc_supported: false,
             }
@@ -1591,7 +1617,7 @@ mod tests {
             self.held_resets.fetch_add(1, Ordering::SeqCst);
             match *self.reset.lock().unwrap() {
                 ResetBehaviour::Reset => {
-                    *self.state.lock().unwrap() = stock_state();
+                    *self.state.lock().unwrap() = self.post_reset.clone().unwrap_or_else(stock_state);
                     Ok(DriverReset::Reset)
                 }
                 ResetBehaviour::Unavailable => Ok(DriverReset::Unavailable),
@@ -1605,8 +1631,13 @@ mod tests {
         fn patch_reset_with_gates(&self, _t: &RecoveryTarget, _settings: &Value, _held: HeldWriteGates) -> Result<Value, String> {
             self.note("patch");
             self.held_patches.fetch_add(1, Ordering::SeqCst);
-            *self.state.lock().unwrap() = stock_state();
-            Ok(stock_state())
+            if let Some(error) = &self.patch_error { return Err(error.clone()); }
+            // A controlled fan is restored to auto by the guarded patch; the
+            // other controls land on the driver's stock scalar defaults.
+            let patched = self.patch_state.clone()
+                .unwrap_or_else(|| json!({"powerLimitW": 100.0, "fanMode": "auto"}));
+            *self.state.lock().unwrap() = patched.clone();
+            Ok(patched)
         }
         fn wait_idle(&self, _deadline: Duration) -> bool {
             self.wait_idle_calls.fetch_add(1, Ordering::SeqCst);
@@ -1947,6 +1978,61 @@ mod tests {
         let calls = hardware.calls();
         assert!(!calls.contains(&"evidence") && !calls.contains(&"read-state"), "{calls:?}");
         assert!(journal.clears().is_empty());
+    }
+
+    fn a770_key() -> String { "pci:0x00008086:0x000056a0@3:0.0".into() }
+
+    fn a770_row() -> Value {
+        json!({"id":1,"name":"Intel Arc A770 Graphics","deviceKey":a770_key(),
+            "pciVendorId":"0x00008086","pciDeviceId":"0x000056a0",
+            "bdf":{"bus":3,"device":0,"function":0},"luid":"0x00000001:0x00000009"})
+    }
+
+    fn a770_request() -> RecoveryRequest {
+        let target = {a770_row()};
+        let resolved = RecoveryTarget::resolve_in(&[target], &a770_key()).unwrap();
+        RecoveryRequest { kind: RecoveryKind::Reset, expected_active_profile_id: None,
+            expected_target: json!({"deviceKey": resolved.device_key(),
+                "physicalTarget": resolved.physical_target()}) }
+    }
+
+    #[test]
+    fn a770_fan_patch_failure_keeps_the_journal_and_deactivates_no_profile() {
+        let mut hardware = FakeHardware::a770(tuned_state());
+        hardware.patch_error = Some("the driver refused the fan write".into());
+        let (journal, log) = FakeJournal::new(PendingJournal::None);
+        let settings = empty_settings();
+        let gates = FakeGates::new(log);
+        let reply = run_with(&hardware, &journal, &settings, &gates, &a770_request());
+        assert_eq!(reply.status, RecoveryStatus::Failed, "{reply:?}");
+        assert_eq!(reply.code, Some(RecoveryCode::RestoreFailed));
+        assert!(!reply.read_back_proven);
+        assert!(reply.message.contains("guarded fan Auto patch failed"), "{}", reply.message);
+        assert!(reply.message.contains("partly reset"), "{}", reply.message);
+        assert_eq!(hardware.held_patches.load(Ordering::SeqCst), 1, "at most one fan patch");
+        assert_eq!(hardware.held_resets.load(Ordering::SeqCst), 1, "no retry or rollback reset");
+        assert!(settings.saves().is_empty(), "no profile deactivation after an unproven stock");
+        assert!(settings.published().is_empty());
+        assert!(reply.steps.get("profile").is_none(),
+            "the profile step must never run: {}", reply.steps);
+    }
+
+    #[test]
+    fn a770_fan_patch_unproven_readback_is_not_stock_and_has_no_profile_step() {
+        let mut hardware = FakeHardware::a770(tuned_state());
+        // The patch succeeds but leaves the fan on curve: the independent
+        // read-back must reject it.
+        hardware.patch_state = Some(json!({"powerLimitW": 100.0, "fanMode": "curve"}));
+        let (journal, log) = FakeJournal::new(PendingJournal::None);
+        let settings = empty_settings();
+        let gates = FakeGates::new(log);
+        let reply = run_with(&hardware, &journal, &settings, &gates, &a770_request());
+        assert_eq!(reply.status, RecoveryStatus::Failed, "{reply:?}");
+        assert!(reply.message.contains("did not prove full stock"), "{}", reply.message);
+        assert!(reply.message.contains("partly reset"), "{}", reply.message);
+        assert_eq!(hardware.held_patches.load(Ordering::SeqCst), 1);
+        assert!(settings.saves().is_empty());
+        assert!(reply.steps.get("profile").is_none(), "{}", reply.steps);
     }
 
     #[test]

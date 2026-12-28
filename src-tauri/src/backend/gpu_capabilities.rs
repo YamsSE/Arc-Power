@@ -355,9 +355,25 @@ fn persist_fan_probe(device: &Value, result: FanProbe) {
     let _ = std::fs::write(path, payload.to_string());
 }
 
-fn finalize_ranges_with_witness(ranges: &mut Map<String, Value>, limits: &DeviceLimits, advanced: bool) -> Map<String, Value> {
+fn finalize_ranges_with_witness(
+    ranges: &mut Map<String, Value>,
+    limits: &DeviceLimits,
+    advanced: bool,
+    pci_device_id: Option<&str>,
+) -> Map<String, Value> {
     let witness = ranges.clone();
     apply_device_limits(ranges, limits, advanced);
+    // The A380 advanced UI policy may extend beyond the raw V2 maximum only
+    // when the same raw W range supplies a valid min/step grid. The raw
+    // driverRanges witness remains untouched and still selects V2 versus V1.
+    if advanced && super::device_limits::is_a380_pci(pci_device_id) {
+        if let Some(ceiling) = witness.get("powerLimitW")
+            .and_then(super::apply_gates::a380_v1_power_ceiling) {
+            if let Some(power) = ranges.get_mut("powerLimitW") {
+                power["max"] = json!(ceiling);
+            }
+        }
+    }
     witness
 }
 
@@ -401,7 +417,7 @@ pub(crate) fn map_capabilities(snapshot: &ControlSnapshot, device: &Value, oc_mo
     );
     let advanced = oc_mode == "advanced";
     let limits = device_limits_of(device["pciDeviceId"].as_str(), aib_vendor, advanced);
-    let driver_ranges = finalize_ranges_with_witness(&mut ranges, &limits, advanced);
+    let driver_ranges = finalize_ranges_with_witness(&mut ranges, &limits, advanced, device["pciDeviceId"].as_str());
     let legacy = if limits.listed { Some(super::legacy_igcl::capability()) } else { None };
     let extended_controls = legacy.map(|(power, temp)| json!({"powerLimitW": power, "tempLimitC": temp}));
     let extended_ranges = advanced && legacy.is_some_and(|(power, temp)| power || temp);
@@ -777,7 +793,7 @@ mod tests {
         let mut ranges = Map::new();
         ranges.insert("powerLimitW".into(), json!({"min":50,"max":247.4,"step":1,"units":"W","default":200}));
         ranges.insert("tempLimitC".into(), json!({"min":50,"max":90,"step":1,"units":"C"}));
-        let raw = finalize_ranges_with_witness(&mut ranges, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true);
+        let raw = finalize_ranges_with_witness(&mut ranges, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true, Some("0x000056a0"));
         // The witness keeps exactly what the driver reported.
         assert_eq!(raw["powerLimitW"]["max"], 247.4);
         assert_eq!(raw["tempLimitC"]["max"], 90);
@@ -788,6 +804,25 @@ mod tests {
         assert!(ranges["powerLimitW"]["default"].as_f64().unwrap() <= 247.4);
         // Thermal keeps the table's advanced shape (hardware-proven 115 C).
         assert_eq!(ranges["tempLimitC"]["max"], 115.0);
+    }
+
+    #[test]
+    fn a380_advanced_power_policy_uses_the_raw_min_step_grid_up_to_75w() {
+        let mut ranges = Map::new();
+        ranges.insert("powerLimitW".into(), json!({"min":21,"max":43,"step":1,"default":31,"units":"W"}));
+        ranges.insert("tempLimitC".into(), json!({"min":40,"max":90,"step":1,"default":66,"units":"C"}));
+        let driver_ranges = finalize_ranges_with_witness(
+            &mut ranges,
+            &device_limits_of(Some("0x000056a5"), None, true),
+            true,
+            Some("0x000056a5"),
+        );
+        assert_eq!(driver_ranges["powerLimitW"], json!({"min":21,"max":43,"step":1,"default":31,"units":"W"}),
+            "raw driver witness is preserved verbatim");
+        assert_eq!(ranges["powerLimitW"]["max"], 75.0,
+            "policy ceiling follows min + floor((75-min)/step)*step, not the raw V2 max");
+        assert_eq!(ranges["powerLimitW"]["default"], 31.0,
+            "the driver default remains the profile/UI default");
     }
 
     #[test]

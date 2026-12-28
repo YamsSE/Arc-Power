@@ -1,0 +1,339 @@
+{
+  "request": {
+    "device": {
+      "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+      "deviceKeys": [
+        "pnp:PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+      ],
+      "pciVendorId": "0x00008086",
+      "pciDeviceId": "0x0000e20b",
+      "bdf": {
+        "bus": 3,
+        "device": 0,
+        "function": 0
+      },
+      "driverVersion": "32.0.101.9263",
+      "osController": {
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "driverVersion": "32.0.101.9263"
+      }
+    },
+    "generation": 7
+  },
+  "cases": [
+    {
+      "name": "ok",
+      "reply": {
+        "v": 1,
+        "kind": "ok",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "current": {
+          "gen": 4,
+          "width": 8
+        },
+        "max": {
+          "gen": 4,
+          "width": 16
+        },
+        "status": "good",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "ok",
+        "primary": "Intel driver: PCIe 4.0 x8 current.",
+        "linkText": "PCIe 4.0 x8",
+        "detailFragment": "Maximum PCIe 4.0 x16 (capability, not the current link). One-shot snapshot captured 2023-11-14T22:13:20.000Z; the link can downtrain at idle and is not monitored."
+      }
+    },
+    {
+      "name": "ok-gen1x1-corroborated",
+      "reply": {
+        "v": 1,
+        "kind": "ok",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "current": {
+          "gen": 1,
+          "width": 1
+        },
+        "max": {
+          "gen": 4,
+          "width": 16
+        },
+        "status": "good",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "ok",
+        "primary": "Intel driver: PCIe 1.0 x1 current (snapshot; may be idle or downtrained).",
+        "linkText": "PCIe 1.0 x1",
+        "detailFragment": "Maximum PCIe 4.0 x16 (capability, not the current link)."
+      }
+    },
+    {
+      "name": "ok-no-max",
+      "reply": {
+        "v": 1,
+        "kind": "ok",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "current": {
+          "gen": 4,
+          "width": 8
+        },
+        "max": null,
+        "status": "good",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "ok",
+        "primary": "Intel driver: PCIe 4.0 x8 current.",
+        "linkText": "PCIe 4.0 x8",
+        "detailFragment": "Maximum not reported. One-shot snapshot captured 2023-11-14T22:13:20.000Z; the link can downtrain at idle and is not monitored."
+      }
+    },
+    {
+      "name": "ok-equal-max",
+      "reply": {
+        "v": 1,
+        "kind": "ok",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "current": {
+          "gen": 4,
+          "width": 8
+        },
+        "max": {
+          "gen": 4,
+          "width": 8
+        },
+        "status": "good",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "ok",
+        "primary": "Intel driver: PCIe 4.0 x8 current.",
+        "linkText": "PCIe 4.0 x8",
+        "detailFragment": "Maximum PCIe 4.0 x8 (same as current; capability, not the current link)."
+      }
+    },
+    {
+      "name": "max-only",
+      "reply": {
+        "v": 1,
+        "kind": "max-only",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "max": {
+          "gen": 4,
+          "width": 16
+        },
+        "reason": "current-unknown",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "max-only",
+        "primary": "Intel driver: current link not reported - maximum PCIe 4.0 x16.",
+        "linkText": null,
+        "detailFragment": "The maximum is a capability, not the current link. One-shot snapshot captured 2023-11-14T22:13:20.000Z; not monitored."
+      }
+    },
+    {
+      "name": "status-link-error",
+      "reply": {
+        "v": 1,
+        "kind": "status",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "status": "link-error",
+        "max": {
+          "gen": 4,
+          "width": 16
+        },
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "status",
+        "primary": "Intel driver: PCIe link status: link error - current link not reported.",
+        "linkText": null,
+        "detailFragment": "Maximum PCIe 4.0 x16 (capability, not the current link). One-shot snapshot captured 2023-11-14T22:13:20.000Z; not monitored."
+      }
+    },
+    {
+      "name": "unknown-uncorroborated",
+      "reply": {
+        "v": 1,
+        "kind": "unknown",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "reason": "uncorroborated-gen1x1",
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "unknown",
+        "primary": "Intel driver: the reported PCIe Gen1 x1 link was not corroborated and was not shown.",
+        "linkText": null,
+        "detailFragment": "One-shot snapshot captured 2023-11-14T22:13:20.000Z; not monitored."
+      }
+    },
+    {
+      "name": "unsupported-mock",
+      "reply": {
+        "v": 1,
+        "kind": "unsupported",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": null,
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "reason": "missing-symbol",
+        "source": "mock",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "unsupported",
+        "primary": "Mock Intel driver: The Intel driver did not report PCIe link state for this GPU. The OS snapshot beside the GPU name is unchanged.",
+        "linkText": null,
+        "detailFragment": "Mock fixture; not a real driver read."
+      }
+    },
+    {
+      "name": "error-timeout",
+      "reply": {
+        "v": 1,
+        "kind": "error",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": null,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "reason": "timeout",
+        "stillRunning": true,
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "error",
+        "primary": "The Intel driver did not answer in time. The one-time read may still be running; it was not cancelled, and no second read was started by this check.",
+        "linkText": null,
+        "detailFragment": "Still running; not cancelled."
+      }
+    },
+    {
+      "name": "error-busy",
+      "reply": {
+        "v": 1,
+        "kind": "error",
+        "target": {
+          "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+          "bdf": {
+            "domain": 0,
+            "bus": 3,
+            "device": 0,
+            "function": 0
+          },
+          "driverVersion": "32.0.101.9263",
+          "generation": 7
+        },
+        "reason": "busy",
+        "stillRunning": true,
+        "source": "sysman",
+        "snapshot": true,
+        "capturedAt": 1700000000000
+      },
+      "expected": {
+        "kind": "error",
+        "primary": "Another PCIe link check is still running; no second driver read was started.",
+        "linkText": null,
+        "detailFragment": "Still running; not cancelled."
+      }
+    }
+  ]
+}

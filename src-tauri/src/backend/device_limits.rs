@@ -84,6 +84,12 @@ pub fn is_panther_lake_pci(pci_vendor_id: Option<&str>, pci_device_id: Option<&s
     vendor.is_empty() || vendor == "8086"
 }
 
+/// True for the A380 (DG2 PCI device 0x56a5), normalized through the same
+/// PCI-id parsing every other device row uses.
+pub fn is_a380_pci(pci_device_id: Option<&str>) -> bool {
+    normalize_pci_id(pci_device_id) == "56a5"
+}
+
 /// True for a DG2/Alchemist adapter (the A-series): PCI device id 0x56xx.
 /// Mirrors isAlchemistDeviceId in src/renderer/pure/device-limits.ts so an
 /// UNLISTED DG2/mobile/Pro row still keeps the -200 mV Alchemist floor while

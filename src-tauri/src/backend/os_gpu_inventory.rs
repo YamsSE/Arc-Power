@@ -404,6 +404,276 @@ pub fn registry_memory(vendor_id: u16, device_id: u16, subsys: Option<&str>) -> 
 #[cfg(not(windows))]
 pub fn registry_memory(_vendor_id: u16, _device_id: u16, _subsys: Option<&str>) -> Option<u64> { None }
 
+/// Negotiated PCIe link of one display devnode, read from OS device
+/// properties only. Current and maximum are structurally separate fields so
+/// no caller can present the maximum as the negotiated link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PcieLink {
+    pub current_speed: u8,
+    pub current_width: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_speed: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u8>,
+}
+
+const PCIE_LINK_WIDTHS: [u32; 7] = [1, 2, 4, 8, 12, 16, 32];
+
+/// Where a reported link was observed. Only the endpoint is the GPU's own
+/// negotiated link; an ancestor is a labelled fallback, never proof of the
+/// GPU-to-slot link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PcieNodeKind { Endpoint, Parent }
+
+impl PcieNodeKind {
+    pub(crate) fn source(self) -> &'static str {
+        match self {
+            Self::Endpoint => "endpoint",
+            // Ancestors are not classified as bridge/root: the walk only proves
+            // same-device ancestry, so the label stays the neutral "parent".
+            Self::Parent => "parent",
+        }
+    }
+}
+
+/// One bounded node of the same-device ancestry, nearest first. A node never
+/// carries data from another device: the walk starts at the endpoint devnode
+/// and follows CM_Get_Parent only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PcieNodeEvidence {
+    pub(crate) depth: u8,
+    pub(crate) kind: PcieNodeKind,
+    pub(crate) current_speed: Option<u32>,
+    pub(crate) current_width: Option<u32>,
+    pub(crate) max_speed: Option<u32>,
+    pub(crate) max_width: Option<u32>,
+    pub(crate) malformed: bool,
+}
+
+/// The selected link plus an honest attribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PcieSelection {
+    pub(crate) link: PcieLink,
+    pub(crate) source: PcieNodeKind,
+    pub(crate) reason: Option<&'static str>,
+}
+
+impl PcieSelection {
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self.link).unwrap_or_default();
+        value["source"] = serde_json::json!(self.source.source());
+        value["endpoint"] = serde_json::json!(self.source == PcieNodeKind::Endpoint);
+        value
+    }
+}
+
+/// Select the most trustworthy negotiated link from the bounded ancestry.
+///
+/// The endpoint wins whenever it reports a plausible, non-Gen1x1 link. An
+/// unconfirmed Gen1 x1 endpoint never takes precedence over a wider ancestor
+/// (Arc endpoints can report a bogus Gen1x1). An ancestor is reported with its
+/// own source label because it is NOT necessarily the GPU-to-slot link. A
+/// maximum alone is never presented as current.
+pub(crate) fn select_pcie_link(nodes: &[PcieNodeEvidence]) -> Option<PcieSelection> {
+    let mut fallback: Option<PcieSelection> = None;
+    let mut reason = "no-pci-link";
+    for node in nodes {
+        if node.malformed {
+            reason = "invalid-type-or-size";
+            continue;
+        }
+        let (Some(speed), Some(width)) = (node.current_speed, node.current_width) else {
+            if node.max_speed.is_some() && node.max_width.is_some() { reason = "max-only"; }
+            continue;
+        };
+        let Some(link) = valid_pcie_link(speed, width,
+            node.max_speed.unwrap_or(0), node.max_width.unwrap_or(0)) else {
+            reason = "max-only";
+            continue;
+        };
+        let wide = link.current_speed > 1 || link.current_width > 1;
+        let selection = PcieSelection { link, source: node.kind, reason: None };
+        if node.kind == PcieNodeKind::Endpoint {
+            if wide { return Some(selection); }
+            // Uncorroborated 1x1: keep only if no ancestor can do better.
+            reason = "uncorroborated-gen1x1";
+            fallback = Some(PcieSelection { reason: Some("uncorroborated-gen1x1"), ..selection });
+            continue;
+        }
+        if wide && fallback.as_ref().is_none_or(|kept| kept.source == PcieNodeKind::Endpoint) {
+            return Some(selection);
+        }
+    }
+    fallback.map(|mut selection| {
+        selection.reason = Some(reason);
+        selection
+    })
+}
+
+
+fn valid_pcie_speed(speed: u32) -> bool { (1..=6).contains(&speed) }
+fn valid_pcie_width(width: u32) -> bool { PCIE_LINK_WIDTHS.contains(&width) }
+
+/// Validate the four OS property values. Current speed/width are required;
+/// the maximum is optional and is dropped - never substituted - when it is
+/// invalid or inconsistent with the current link.
+pub(crate) fn valid_pcie_link(current_speed: u32, current_width: u32, max_speed: u32, max_width: u32) -> Option<PcieLink> {
+    if !valid_pcie_speed(current_speed) || !valid_pcie_width(current_width) { return None; }
+    let max = (valid_pcie_speed(max_speed) && valid_pcie_width(max_width)
+        && (max_speed > current_speed || (max_speed == current_speed && max_width >= current_width)))
+        .then_some((max_speed as u8, max_width as u8));
+    // A raw 1.0 x1 current link is also the unpopulated property block. Keep
+    // it only when a validated higher maximum corroborates a real link.
+    if (current_speed, current_width) == (1, 1)
+        && !max.is_some_and(|(speed, width)| speed > 1 || width > 1) {
+        return None;
+    }
+    Some(PcieLink {
+        current_speed: current_speed as u8,
+        current_width: current_width as u8,
+        max_speed: max.map(|(speed, _)| speed),
+        max_width: max.map(|(_, width)| width),
+    })
+}
+
+/// Decode one DEVPROP_TYPE_UINT32 property reply. Exactly four bytes of the
+/// declared type are required; anything else is a failed read.
+fn decode_uint32_property(expected_type: u32, kind: u32, required: u32, actual: u32, bytes: [u8; 4]) -> Option<u32> {
+    (kind == expected_type && required == 4 && actual == 4).then(|| u32::from_le_bytes(bytes))
+}
+
+/// One adapter's PCIe evidence: a selected link (never max-as-current) or a
+/// neutral category explaining why none was usable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PcieAdapterEvidence {
+    pub(crate) selection: Option<PcieSelection>,
+    pub(crate) reason: &'static str,
+}
+
+/// Bounded same-device ancestry walk with the ConfigMgr calls injected, so the
+/// topology rules are unit-tested without a real devnode provider. The walk
+/// starts at the endpoint devnode, follows parents only, stops at a non-PCI
+/// boundary or a loop, and never reads a global device list.
+pub(crate) fn collect_pcie_nodes_with(
+    endpoint: u32,
+    mut read: impl FnMut(u32, u32) -> Result<Option<u32>, ()>,
+    mut parent_of: impl FnMut(u32) -> Option<u32>,
+) -> (Vec<PcieNodeEvidence>, &'static str) {
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(endpoint);
+    let mut dev_inst = endpoint;
+    for depth in 0..=8u8 {
+        let value = |read: Result<Option<u32>, ()>| read.ok().flatten();
+        let speed = read(dev_inst, 9);
+        let width = read(dev_inst, 10);
+        let max_speed = read(dev_inst, 11);
+        let max_width = read(dev_inst, 12);
+        let malformed = [speed, width, max_speed, max_width].iter().any(|value| value == &Err(()));
+        let node = PcieNodeEvidence {
+            depth,
+            kind: if depth == 0 { PcieNodeKind::Endpoint } else { PcieNodeKind::Parent },
+            current_speed: value(speed),
+            current_width: value(width),
+            max_speed: value(max_speed),
+            max_width: value(max_width),
+            malformed,
+        };
+        let has_surface = node.current_speed.is_some() || node.max_speed.is_some() || node.malformed;
+        if depth > 0 && !has_surface { return (nodes, "non-pci-boundary"); }
+        nodes.push(node);
+        if depth == 8 { return (nodes, "traversal-limit"); }
+        match parent_of(dev_inst) {
+            None => return (nodes, "complete"),
+            Some(parent) if !seen.insert(parent) => return (nodes, "loop-detected"),
+            Some(parent) => dev_inst = parent,
+        }
+    }
+    (nodes, "traversal-limit")
+}
+
+/// Read the PCIe link properties of every present real display devnode.
+/// Read-only, unelevated ConfigMgr/SetupAPI: no driver handle, IOCTL or setter
+/// is used. A PNP identity seen more than once gets no entry; every other
+/// adapter keeps its own evidence.
+#[cfg(windows)]
+pub(crate) fn pcie_links() -> std::collections::HashMap<String, PcieAdapterEvidence> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    use std::ptr;
+    let mut links = std::collections::HashMap::new();
+    let handle = unsafe { SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, ptr::null(), ptr::null_mut(), DIGCF_PRESENT) };
+    if handle == -1 { return links; }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut rows: Vec<(String, Option<PcieSelection>, &'static str)> = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(handle, index, &mut info) } == 0 { break; }
+        index += 1;
+        let Some(pnp) = instance_id(handle, &info) else { continue; };
+        let Some(name) = registry_string(handle, &info, SPDRP_DEVICEDESC) else { continue; };
+        if !real_controller(&name, &pnp) { continue; }
+        let key = normalize_pnp(&pnp).to_ascii_uppercase();
+        *counts.entry(key.clone()).or_default() += 1;
+        let (nodes, walk_reason) = collect_pcie_nodes_with(
+            info.DevInst,
+            read_config_manager_pci_u32,
+            |dev_inst| {
+                let mut parent = 0u32;
+                (unsafe { CM_Get_Parent(&mut parent, dev_inst, 0) } == 0 && parent != 0)
+                    .then_some(parent)
+            },
+        );
+        rows.push((key, select_pcie_link(&nodes), walk_reason));
+    }
+    unsafe { SetupDiDestroyDeviceInfoList(handle); }
+    for (key, selection, walk_reason) in rows {
+        if counts.get(&key) == Some(&1) {
+            let reason = selection.as_ref().and_then(|selection| selection.reason).unwrap_or(walk_reason);
+            links.insert(key, PcieAdapterEvidence { selection, reason });
+        }
+    }
+    links
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pcie_links() -> std::collections::HashMap<String, PcieAdapterEvidence> {
+    std::collections::HashMap::new()
+}
+
+/// One uint32 PCI device property of a devnode. A missing property is None; a
+/// present property of the wrong type or size is malformed.
+#[cfg(windows)]
+fn read_config_manager_pci_u32(dev_inst: u32, pid: u32) -> Result<Option<u32>, ()> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW;
+    let mut property_type = 0u32;
+    let mut size = 4u32;
+    let mut buffer = [0u8; 4];
+    let status = unsafe {
+        CM_Get_DevNode_PropertyW(dev_inst, &PCI_DEVICE_PROPERTY(pid), &mut property_type,
+            buffer.as_mut_ptr(), &mut size, 0)
+    };
+    if status != 0 { return Ok(None); }
+    if property_type != DEVPROP_TYPE_UINT32 || size != 4 { return Err(()); }
+    Ok(Some(u32::from_le_bytes(buffer)))
+}
+
+#[cfg(windows)]
+const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007;
+
+#[cfg(windows)]
+const fn PCI_DEVICE_PROPERTY(pid: u32) -> windows_sys::Win32::Foundation::DEVPROPKEY {
+    windows_sys::Win32::Foundation::DEVPROPKEY {
+        fmtid: windows_sys::core::GUID {
+            data1: 0x3ab22e31, data2: 0x8264, data3: 0x4b4e,
+            data4: [0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62],
+        },
+        pid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +732,109 @@ mod tests {
         assert!(pnp_matches_pci("PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000", 0x8086, 0xe20b));
         assert!(!pnp_matches_pci("PCI\\VEN_1002&DEV_E20B", 0x8086, 0xe20b));
     }
+    fn node(depth: u8, kind: PcieNodeKind, current: Option<(u32, u32)>, max: Option<(u32, u32)>, malformed: bool) -> PcieNodeEvidence {
+        PcieNodeEvidence { depth, kind,
+            current_speed: current.map(|value| value.0), current_width: current.map(|value| value.1),
+            max_speed: max.map(|value| value.0), max_width: max.map(|value| value.1), malformed }
+    }
+
+    #[test]
+    fn a_gen1x1_endpoint_yields_to_a_wider_attributable_ancestor() {
+        let nodes = [
+            node(0, PcieNodeKind::Endpoint, Some((1, 1)), Some((1, 1)), false),
+            node(1, PcieNodeKind::Parent, Some((4, 8)), Some((4, 16)), false),
+        ];
+        let selection = select_pcie_link(&nodes).unwrap();
+        assert_eq!((selection.link.current_speed, selection.link.current_width), (4, 8));
+        assert_eq!(selection.source, PcieNodeKind::Parent);
+        assert_eq!(selection.source.source(), "parent");
+        assert_eq!((selection.link.max_speed, selection.link.max_width), (Some(4), Some(16)));
+        // A plausible endpoint is never replaced by an ancestor.
+        let endpoint_wins = select_pcie_link(&[
+            node(0, PcieNodeKind::Endpoint, Some((3, 16)), Some((4, 16)), false),
+            node(1, PcieNodeKind::Parent, Some((5, 16)), Some((5, 16)), false),
+        ]).unwrap();
+        assert_eq!((endpoint_wins.link.current_speed, endpoint_wins.source), (3, PcieNodeKind::Endpoint));
+        // Absent endpoint, valid ancestor: labelled fallback.
+        let ancestor_only = select_pcie_link(&[
+            node(0, PcieNodeKind::Endpoint, None, None, false),
+            node(1, PcieNodeKind::Parent, Some((4, 16)), Some((4, 16)), false),
+        ]).unwrap();
+        assert_eq!((ancestor_only.link.current_speed, ancestor_only.source), (4, PcieNodeKind::Parent));
+    }
+
+    #[test]
+    fn a_maximum_alone_is_never_reported_as_current() {
+        assert_eq!(select_pcie_link(&[node(0, PcieNodeKind::Endpoint, None, Some((4, 16)), false)]), None);
+        assert_eq!(select_pcie_link(&[node(0, PcieNodeKind::Endpoint, Some((1, 1)), Some((4, 16)), false)])
+            .unwrap().reason, Some("uncorroborated-gen1x1"));
+        assert_eq!(select_pcie_link(&[node(0, PcieNodeKind::Endpoint, None, None, true)]), None);
+    }
+
+    #[test]
+    fn the_ancestry_walk_is_bounded_same_device_and_stops_at_boundaries() {
+        let mut reads = std::collections::HashMap::new();
+        reads.insert((2u32, 9u32), Ok(Some(4u32)));
+        reads.insert((2u32, 10u32), Ok(Some(8u32)));
+        reads.insert((3u32, 9u32), Ok(Some(4u32)));
+        reads.insert((3u32, 10u32), Ok(Some(8u32)));
+        let read = |dev: u32, pid: u32| reads.get(&(dev, pid)).cloned().unwrap_or(Ok(None));
+        let (nodes, reason) = collect_pcie_nodes_with(2, read, |dev| Some(dev + 1));
+        assert_eq!(reason, "non-pci-boundary", "an ancestor with no PCI surface ends the walk");
+        assert_eq!(nodes.len(), 2, "endpoint plus the one usable parent");
+        assert_eq!(nodes[0].kind, PcieNodeKind::Endpoint);
+        let (nodes, reason) = collect_pcie_nodes_with(2, read, |_| None);
+        assert_eq!((nodes.len(), reason), (1, "complete"));
+        let (_, reason) = collect_pcie_nodes_with(2, |_, _| Ok(Some(4)), |dev| Some(if dev == 2 { 3 } else { 2 }));
+        assert_eq!(reason, "loop-detected", "a parent cycle is never followed forever");
+        let (nodes, reason) = collect_pcie_nodes_with(2, |_, _| Ok(Some(4)), |dev| Some(dev + 1));
+        assert_eq!((nodes.len(), reason), (9, "traversal-limit"), "the chain is capped at 8 ancestors");
+    }
+
+    #[test]
+    fn pcie_link_validates_speed_generation_and_width_boundaries() {
+        for speed in 1..=6u32 {
+            let link = valid_pcie_link(speed, 16, speed, 16).expect("generation is valid");
+            assert_eq!((link.current_speed as u32, link.current_width as u32), (speed, 16));
+        }
+        for width in [1u32, 2, 4, 8, 12, 16, 32] {
+            assert_eq!(valid_pcie_link(4, width, 4, width).map(|link| link.current_width as u32), Some(width));
+        }
+        for (speed, width) in [(0u32, 16u32), (7, 16), (4, 0), (4, 3), (4, 5), (4, 64)] {
+            assert_eq!(valid_pcie_link(speed, width, 6, 32), None, "{speed}/{width}");
+        }
+    }
+
+    #[test]
+    fn pcie_link_keeps_current_and_max_separate_and_drops_inconsistent_max() {
+        let separate = valid_pcie_link(4, 8, 4, 16).unwrap();
+        assert_eq!((separate.current_speed, separate.current_width), (4, 8));
+        assert_eq!((separate.max_speed, separate.max_width), (Some(4), Some(16)));
+        let upgraded = valid_pcie_link(3, 8, 4, 16).unwrap();
+        assert_eq!((upgraded.current_speed, upgraded.current_width), (3, 8), "max is never the current link");
+        assert_eq!(valid_pcie_link(1, 1, 1, 1), None, "the unpopulated all-default block is not a link");
+        assert_eq!(valid_pcie_link(1, 1, 0, 0), None, "1.0 x1 without a corroborating maximum is unknown");
+        let corroborated = valid_pcie_link(1, 1, 4, 16).unwrap();
+        assert_eq!((corroborated.current_speed, corroborated.current_width, corroborated.max_speed), (1, 1, Some(4)),
+            "a plausible 1.0 x1 link is kept only when a higher validated maximum corroborates it");
+        let invalid_max = valid_pcie_link(4, 8, 0, 0).unwrap();
+        assert_eq!((invalid_max.max_speed, invalid_max.max_width), (None, None));
+        let lower_max = valid_pcie_link(5, 16, 4, 16).unwrap();
+        assert_eq!(lower_max.max_speed, None, "an inconsistent maximum is dropped, not shown");
+        let narrower_max = valid_pcie_link(4, 16, 4, 8).unwrap();
+        assert_eq!(narrower_max.max_width, None);
+        assert_eq!(valid_pcie_link(4, 8, 4, 8).unwrap().max_width, Some(8));
+    }
+
+    #[test]
+    fn pcie_uint32_property_requires_the_declared_type_and_exact_four_bytes() {
+        const UINT32: u32 = 0x0000_0007;
+        assert_eq!(decode_uint32_property(UINT32, UINT32, 4, 4, 0x0008_0410u32.to_le_bytes()), Some(0x0008_0410));
+        assert_eq!(decode_uint32_property(UINT32, 0x0000_0012, 4, 4, [1, 0, 0, 0]), None);
+        assert_eq!(decode_uint32_property(UINT32, UINT32, 8, 8, [1, 0, 0, 0]), None);
+        assert_eq!(decode_uint32_property(UINT32, UINT32, 4, 2, [1, 0, 0, 0]), None);
+    }
+
     #[test]
     #[ignore = "live read-only SetupAPI/registry display enumeration"]
     fn live_enumeration_when_requested() {
