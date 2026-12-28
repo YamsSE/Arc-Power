@@ -10507,7 +10507,9 @@ html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar
    through the existing theme and --pulse-metric-color tokens. */
 html #app .dashboard-pulse-grid {
   display: grid;
-  grid-template-columns: minmax(190px, 29%) minmax(0, 1fr);
+  /* Side layout only runs above the 880px container breakpoint, where 29%
+     of the panel is >= ~170px and stays readable without a 190px floor. */
+  grid-template-columns: 29% minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
   align-content: start;
@@ -10602,7 +10604,7 @@ html #app .dashboard-pulse-rail-value {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-html #app .dashboard-pulse-rail-value.text-unknown { color: var(--text-dim); }
+html #app .dashboard-pulse-rail-value.text-unknown { color: var(--text-muted); }
 html #app .dashboard-pulse-rail-unit { color: var(--text-muted); font: 500 11px var(--mono); }
 html #app .dashboard-pulse-metric {
   grid-column: 2;
@@ -10623,8 +10625,11 @@ html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 110px; }
   html #app .dashboard-pulse-rail-button { transition: none; }
 }
 /* Narrow lanes: the rail moves above the selected graph as a 2x2 grid so the
-   four values stay reachable without starving the graph of width. */
-@container (max-width: 620px) {
+   four values stay reachable without starving the graph of width. The 880px
+   threshold measures the lane; below it the HUD's visual column makes the
+   graph column too narrow for a side rail (classic 980px and dark/light
+   690-740px both stack here). */
+@container (max-width: 880px) {
   html #app .dashboard-pulse-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
@@ -10654,4 +10659,16 @@ html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 110px; }
     padding: 2px 0 0;
   }
   html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 84px; }
+}
+/* Very narrow lanes: one readable column of rail buttons instead of two
+   sub-120px columns. */
+@container (max-width: 280px) {
+  html #app .dashboard-pulse-rail { grid-template-columns: minmax(0, 1fr); }
+}
+/* Tiny panes (the classic sidebar leaves a 100px lane at a 360px window):
+   trim panel padding so the single-column rail and graph use the lane. */
+@container (max-width: 180px) {
+  html #app .dashboard-pulse-grid { padding: 6px; gap: 8px; }
+  html #app .dashboard-pulse-rail-button { padding: 5px 6px; }
+  html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 72px; }
 }

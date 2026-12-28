@@ -908,7 +908,6 @@ function pulseLaneElement(
     lane.selectedMetric = metric.id;
     railButtons.forEach((button, buttonIndex) => button.setAttribute('aria-pressed', String(buttonIndex === index)));
     pulseCards.forEach((card, cardIndex) => { card.hidden = cardIndex !== index; });
-    window.dispatchEvent(new Event('resize'));
   }
   const railButtons = DASHBOARD_PULSE.map((metric, index) => {
     const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;

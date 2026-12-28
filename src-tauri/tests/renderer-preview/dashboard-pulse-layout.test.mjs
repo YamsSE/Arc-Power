@@ -12,6 +12,9 @@ import { CdpClient } from '../webview2/cdp.mjs';
 // Real renderer, fixture backend, headless Edge: not WebView2 or hardware.
 const THEMES = ['classic', 'dark', 'midnight', 'light', 'red', 'yellow'];
 const METRICS = ['gpu-util', 'temperature', 'power', 'vram'];
+// Native Tauri minimum is 980x640; 720/690 cover narrow side-by-side lanes,
+// 360 covers the stacked narrow card (and classic's pre-existing sidebar squeeze).
+const WIDTHS = [1600, 1280, 980, 740, 720, 690, 360];
 
 const READ_STATE = `(() => {
   const rect = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -36,6 +39,7 @@ const READ_STATE = `(() => {
   };
   const contrast = (fg, bg) => { const a = luminance(fg); const b = luminance(bg); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
   const composite = (fg, bg) => ({ r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
+  const lane = document.querySelector('.dashboard-pulse-lane');
   const grid = document.querySelector('.dashboard-pulse-grid');
   const rail = grid.querySelector('.dashboard-pulse-rail');
   const card = document.querySelector('.dashboard-pulse-card');
@@ -48,6 +52,10 @@ const READ_STATE = `(() => {
     if (!bg || bg.a === 0) return panelBg;
     return bg.a >= 1 ? bg : composite(bg, panelBg);
   };
+  const innerWidth = (() => {
+    const r = grid.getBoundingClientRect();
+    return r.width - parseFloat(gridStyle.paddingLeft) - parseFloat(gridStyle.paddingRight) - parseFloat(gridStyle.borderLeftWidth) - parseFloat(gridStyle.borderRightWidth);
+  })();
   const buttonState = buttons.map((button) => {
     const style = getComputedStyle(button);
     const metric = button.dataset.pulseMetric;
@@ -55,10 +63,11 @@ const READ_STATE = `(() => {
     const line = metricEl?.querySelector('.dashboard-sparkline path:not(.dashboard-sparkline-baseline):not(.dashboard-sparkline-area)');
     const dot = button.querySelector('.dashboard-pulse-rail-dot');
     const label = button.querySelector('.dashboard-pulse-rail-label');
+    const measure = button.querySelector('.dashboard-pulse-rail-measure');
     const value = button.querySelector('.dashboard-pulse-rail-value');
     const unit = button.querySelector('.dashboard-pulse-rail-unit');
     const bg = effectiveBg(button);
-    const transitions = style.transitionDuration.split(',').map((value) => parseFloat(value));
+    const transitions = style.transitionDuration.split(',').map((entry) => parseFloat(entry));
     return {
       metric,
       tag: button.tagName,
@@ -66,6 +75,8 @@ const READ_STATE = `(() => {
       pressed: button.getAttribute('aria-pressed'),
       rect: rect(button),
       minHeight: style.minHeight,
+      scrollWidth: button.scrollWidth,
+      clientWidth: button.clientWidth,
       background: style.backgroundColor,
       backgroundOpaque: bg,
       borderTopWidth: style.borderTopWidth,
@@ -78,6 +89,10 @@ const READ_STATE = `(() => {
       label: label?.textContent ?? '',
       value: value?.textContent ?? '',
       unit: unit?.textContent ?? '',
+      labelRect: label ? rect(label) : null,
+      measureRect: measure ? rect(measure) : null,
+      valueRect: value ? rect(value) : null,
+      unitRect: unit ? rect(unit) : null,
       labelColor: label ? getComputedStyle(label).color : null,
       valueColor: value ? getComputedStyle(value).color : null,
       unitColor: unit ? getComputedStyle(unit).color : null,
@@ -108,6 +123,7 @@ const READ_STATE = `(() => {
   });
   return {
     theme: document.documentElement.dataset.theme,
+    lane: rect(lane),
     grid: rect(grid),
     gridDoc: docRect(grid),
     card: rect(card),
@@ -116,6 +132,7 @@ const READ_STATE = `(() => {
       display: gridStyle.display,
       columns: gridStyle.gridTemplateColumns,
       columnGap: parseFloat(gridStyle.columnGap) || 0,
+      rowGap: parseFloat(gridStyle.rowGap) || 0,
       paddingLeft: parseFloat(gridStyle.paddingLeft),
       paddingRight: parseFloat(gridStyle.paddingRight),
       borderLeftWidth: parseFloat(gridStyle.borderLeftWidth),
@@ -123,11 +140,13 @@ const READ_STATE = `(() => {
       background: gridStyle.backgroundColor,
       borderRadius: gridStyle.borderTopLeftRadius,
     },
+    innerWidth,
     rail: {
       ...rect(rail),
       role: rail.getAttribute('role'),
       ariaLabel: rail.getAttribute('aria-label'),
       columns: getComputedStyle(rail).gridTemplateColumns.split(' ').length,
+      template: getComputedStyle(rail).gridTemplateColumns,
       borderRightWidth: getComputedStyle(rail).borderRightWidth,
       borderBottomWidth: getComputedStyle(rail).borderBottomWidth,
     },
@@ -137,6 +156,44 @@ const READ_STATE = `(() => {
     overflow: { scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth },
     reducedTransitionMax: Math.max(...buttonState.map((entry) => entry.transitionMax)),
   };
+})()`;
+
+const UNKNOWN_STATE = `(() => {
+  const parseColor = (value) => {
+    const text = (value || '').trim();
+    const rgb = /^rgba?\\(([^)]+)\\)$/.exec(text);
+    if (rgb) {
+      const parts = rgb[1].split(',').map((part) => parseFloat(part));
+      return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+    }
+    const srgb = /^color\\(srgb ([^)]+)\\)$/.exec(text);
+    if (srgb) {
+      const parts = srgb[1].replaceAll('/', ' ').split(' ').filter(Boolean).map((part) => parseFloat(part));
+      return { r: parts[0] * 255, g: parts[1] * 255, b: parts[2] * 255, a: parts.length > 3 ? parts[3] : 1 };
+    }
+    return null;
+  };
+  const luminance = (color) => {
+    const channel = (value) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+  };
+  const contrast = (fg, bg) => { const a = luminance(fg); const b = luminance(bg); return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); };
+  const composite = (fg, bg) => ({ r: fg.r * fg.a + bg.r * (1 - fg.a), g: fg.g * fg.a + bg.g * (1 - fg.a), b: fg.b * fg.a + bg.b * (1 - fg.a), a: 1 });
+  const panelBg = parseColor(getComputedStyle(document.querySelector('.dashboard-pulse-grid')).backgroundColor);
+  return [...document.querySelectorAll('.dashboard-pulse-rail-button')].map((button) => {
+    const value = button.querySelector('.dashboard-pulse-rail-value');
+    const rawBg = parseColor(getComputedStyle(button).backgroundColor);
+    const bg = !rawBg || rawBg.a === 0 ? panelBg : rawBg.a >= 1 ? rawBg : composite(rawBg, panelBg);
+    const color = parseColor(getComputedStyle(value).color);
+    return {
+      metric: button.dataset.pulseMetric,
+      text: value.textContent,
+      className: value.className,
+      color: getComputedStyle(value).color,
+      background: getComputedStyle(button).backgroundColor,
+      contrast: contrast(color, bg),
+    };
+  });
 })()`;
 
 test('Live Monitoring Option I keeps a four-button rail beside one selected graph across themes and viewports', { timeout: 180000 }, async () => {
@@ -160,6 +217,16 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
       powerW: 33.3,
       gpuMemUsedBytes: 4.5 * (1024 ** 3),
     };
+    const unknownSample = {
+      ...baseSample,
+      t: baseSample.t + 120000,
+      gpuUtilPct: null,
+      utilPct: null,
+      tempC: null,
+      powerW: null,
+      gpuMemUsedBytes: null,
+    };
+    const restoreSample = { ...liveSample, t: baseSample.t + 180000 };
     await stagePreview({ stageDir: stage, repoRoot: REPO_ROOT, dataset });
     server = await startPreviewServer(stage);
     child = launchHeadlessEdge({ edgePath: locateEdge().exe, profileDir: profile, windowSize: { width: 1600, height: 900 } }).child;
@@ -223,41 +290,40 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
     assert.equal(initial.gridStyle.columns.split(' ').length, 2);
     assert.equal(initial.gridStyle.columnGap, 14);
     assert.equal(initial.rail.borderRightWidth, '1px');
-    const wideInner = initial.grid.width - initial.gridStyle.paddingLeft - initial.gridStyle.paddingRight - initial.gridStyle.borderLeftWidth - initial.gridStyle.borderRightWidth;
-    assert.ok(initial.rail.width / wideInner >= 0.26 && initial.rail.width / wideInner <= 0.31, 'rail is about 29% of the panel');
+    const wideInner = initial.innerWidth;
+    assert.ok(initial.rail.width / wideInner >= 0.28 && initial.rail.width / wideInner <= 0.30, 'rail is 29% of the panel inner width');
     const initialGraph = initial.cards[0].surface;
     const initialGraphContainer = initial.cards[0].rect;
-    assert.ok(initialGraphContainer.width / wideInner >= 0.69, 'graph container takes about 70% of the panel: ' + (initialGraphContainer.width / wideInner).toFixed(3));
-    assert.ok(initialGraph.width / wideInner >= 0.65, 'graph surface fills the container: ' + (initialGraph.width / wideInner).toFixed(3));
+    const expectedContainerShare = 1 - initial.rail.width / wideInner - initial.gridStyle.columnGap / wideInner;
+    assert.ok(Math.abs(initialGraphContainer.width / wideInner - expectedContainerShare) < 0.01, 'graph container is the 1fr remainder');
     assert.ok(initialGraph.width > initial.rail.width * 2, 'graph is more than twice the rail width');
 
     // 2. Clicking another rail item switches the single visible graph and aria state.
+    // No global resize is dispatched: the SVG uses a fixed viewBox and scales.
     const interaction = await cdp.evaluate(`(async () => {
       const raf = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
       const buttons = [...document.querySelectorAll('.dashboard-pulse-rail-button')];
       const cards = [...document.querySelectorAll('.dashboard-pulse-metric')];
-      let resizes = 0;
-      const onResize = () => { resizes += 1; };
-      window.addEventListener('resize', onResize);
       const press = async (index) => {
-        const before = resizes;
         buttons[index].click();
         await raf();
-        const surface = cards[index].querySelector('.dashboard-sparkline-surface').getBoundingClientRect();
+        const card = cards[index];
+        const surface = card.querySelector('.dashboard-sparkline-surface').getBoundingClientRect();
+        const range = card.querySelector('.dashboard-sparkline-range');
         return {
           index,
-          metric: cards[index].dataset.pulseMetric,
+          metric: card.dataset.pulseMetric,
           pressed: buttons.map((button) => button.getAttribute('aria-pressed')),
-          visible: cards.filter((card) => !card.hidden && getComputedStyle(card).display !== 'none' && card.getBoundingClientRect().width > 0).map((card) => card.dataset.pulseMetric),
-          hiddenStates: cards.map((card) => card.hidden),
-          resizeDelta: resizes - before,
+          visible: cards.filter((entry) => !entry.hidden && getComputedStyle(entry).display !== 'none' && entry.getBoundingClientRect().width > 0).map((entry) => entry.dataset.pulseMetric),
+          hiddenStates: cards.map((entry) => entry.hidden),
           graph: { width: surface.width, height: surface.height },
-          label: cards[index].querySelector('.dashboard-pulse-label')?.textContent ?? '',
+          label: card.querySelector('.dashboard-pulse-label')?.textContent ?? '',
+          rangeText: range?.innerText ?? '',
+          graphAria: card.querySelector('.dashboard-sparkline-surface')?.getAttribute('aria-label') ?? '',
         };
       };
       const sequence = [];
       for (const index of [2, 3, 1, 0]) sequence.push(await press(index));
-      window.removeEventListener('resize', onResize);
       return sequence;
     })()`);
     const expectedSequence = [
@@ -273,8 +339,10 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
       assert.deepEqual(step.visible, [expected.metric]);
       assert.deepEqual(step.hiddenStates, METRICS.map((metric) => metric !== expected.metric));
       assert.deepEqual(step.pressed, METRICS.map((_, index) => String(index === expected.index)));
-      assert.ok(step.resizeDelta >= 1, 'selecting a metric dispatches resize');
       assert.ok(step.graph.width > 380 && step.graph.height >= 100, JSON.stringify(step));
+      assert.match(step.rangeText, /Min/, expected.metric + ' range shows Min after switch');
+      assert.match(step.rangeText, /Max/, expected.metric + ' range shows Max after switch');
+      assert.ok(step.graphAria.endsWith(expected.label + ' plot'), expected.metric + ' graph aria updates after switch: ' + step.graphAria);
     }
 
     // 3. Keyboard activation (Enter + Space) and focus-visible ring.
@@ -331,8 +399,8 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
     // 5. Themes and viewports: token colours, selected/unselected styling, contrast, geometry.
     const captureDir = process.env.ARC_PULSE_CAPTURE_DIR;
     if (captureDir) await fs.mkdir(captureDir, { recursive: true });
-    for (const width of [1600, 1280, 360]) {
-      const height = width === 360 ? 800 : 900;
+    for (const width of WIDTHS) {
+      const height = width <= 480 ? 800 : 900;
       await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
       for (const theme of THEMES) {
         await cdp.evaluate(`(async () => {
@@ -340,7 +408,6 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
           document.querySelector('.dashboard-pulse-rail-button[data-pulse-metric="gpu-util"]').click();
           if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
           document.querySelector('.dashboard-pulse-card').scrollIntoView({ block: 'start' });
-          window.dispatchEvent(new Event('resize'));
           await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
           return true;
         })()`);
@@ -357,16 +424,28 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
         assert.equal(actual.reducedTransitionMax, 0);
         const visible = actual.cards.find((card) => card.metric === 'gpu-util');
         assert.ok(visible.surface && visible.surface.width > 0 && visible.surface.height > 0, JSON.stringify({ theme, width, visible }));
+        const inner = actual.innerWidth;
         for (const [index, button] of actual.buttons.entries()) {
           const card = actual.cards[index];
+          const label = theme + ' ' + width + ' ' + button.metric;
           assert.ok(button.label.length > 0 && button.value.length > 0);
-          assert.equal(button.value, card.value, theme + ' ' + width + ' rail value matches metric value');
-          assert.ok(parseFloat(button.minHeight) >= 44);
-          assert.ok(button.rect.height >= 44);
-          assert.equal(button.dotColor, button.metricStroke, theme + ' ' + width + ' ' + button.metric + ' dot matches chart colour');
-          assert.ok(button.labelContrast >= 4.5, theme + ' ' + width + ' label contrast ' + button.labelContrast.toFixed(2));
-          assert.ok(button.valueContrast >= 4.5, theme + ' ' + width + ' value contrast ' + button.valueContrast.toFixed(2));
-          assert.ok(button.unitContrast >= 4.5, theme + ' ' + width + ' unit contrast ' + button.unitContrast.toFixed(2));
+          assert.equal(button.value, card.value, label + ' rail value matches metric value');
+          assert.ok(parseFloat(button.minHeight) >= 44, label + ' min-height');
+          assert.ok(button.rect.height >= 44, label + ' rendered height');
+          assert.ok(button.rect.width >= 64, label + ' button width ' + button.rect.width.toFixed(1));
+          if (inner >= 250) assert.ok(button.rect.width >= 120, label + ' readable button width ' + button.rect.width.toFixed(1));
+          assert.ok(button.scrollWidth <= button.clientWidth + 1, label + ' button content does not overflow');
+          for (const key of ['labelRect', 'measureRect', 'valueRect', 'unitRect']) {
+            const box = button[key];
+            assert.ok(box, label + ' ' + key + ' exists');
+            assert.ok(box.left >= button.rect.left - 0.5 && box.right <= button.rect.right + 0.5 && box.top >= button.rect.top - 0.5 && box.bottom <= button.rect.bottom + 0.5, label + ' ' + key + ' stays inside button: ' + JSON.stringify({ box, button: button.rect }));
+          }
+          assert.ok(button.labelRect.width >= 24, label + ' label track not collapsed: ' + button.labelRect.width.toFixed(1));
+          assert.ok(button.measureRect.width >= 20, label + ' value track not collapsed: ' + button.measureRect.width.toFixed(1));
+          assert.equal(button.dotColor, button.metricStroke, label + ' dot matches chart colour');
+          assert.ok(button.labelContrast >= 4.5, label + ' label contrast ' + button.labelContrast.toFixed(2));
+          assert.ok(button.valueContrast >= 4.5, label + ' value contrast ' + button.valueContrast.toFixed(2));
+          assert.ok(button.unitContrast >= 4.5, label + ' unit contrast ' + button.unitContrast.toFixed(2));
           assert.equal(button.transitionMax, 0);
           if (index === 0) {
             assert.equal(button.pressed, 'true');
@@ -387,28 +466,37 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
           }
         }
         assert.equal(actual.buttons[0].backgroundOpaque.a, 1);
-        const inner = actual.grid.width - actual.gridStyle.paddingLeft - actual.gridStyle.paddingRight - actual.gridStyle.borderLeftWidth - actual.gridStyle.borderRightWidth;
-        if (width >= 1280) {
+        const columns = actual.gridStyle.columns.split(' ');
+        const railShare = actual.rail.width / inner;
+        const containerShare = visible.rect.width / inner;
+        const surfaceShare = visible.surface.width / inner;
+        if (columns.length === 2) {
+          // Side layout: rail stays 29% and the graph gets the 1fr remainder.
           assert.equal(actual.gridStyle.display, 'grid');
-          assert.equal(actual.gridStyle.columns.split(' ').length, 2);
           assert.equal(actual.gridStyle.columnGap, 14);
           assert.equal(actual.rail.borderRightWidth, '1px');
-          assert.ok(actual.rail.width / inner >= 0.25 && actual.rail.width / inner <= 0.32, theme + ' rail share ' + (actual.rail.width / inner).toFixed(3));
-          const graphRatio = visible.surface.width / inner;
-          const containerRatio = visible.rect.width / inner;
-          assert.ok(containerRatio >= 0.68, theme + ' graph container share ' + containerRatio.toFixed(3));
-          assert.ok(graphRatio >= 0.65, theme + ' graph surface share ' + graphRatio.toFixed(3));
-          assert.ok(visible.surface.width > actual.rail.width * 2);
+          assert.ok(railShare >= 0.28 && railShare <= 0.30, theme + ' ' + width + ' side rail share ' + railShare.toFixed(4));
+          assert.ok(visible.surface.width >= actual.rail.width, theme + ' ' + width + ' graph never narrower than rail');
+          assert.ok(Math.abs(containerShare - (1 - railShare - actual.gridStyle.columnGap / inner)) < 0.01, theme + ' ' + width + ' container derived share ' + containerShare.toFixed(4));
+          assert.ok(containerShare >= 0.65, theme + ' ' + width + ' container share ' + containerShare.toFixed(4));
+          assert.ok(surfaceShare >= 0.60, theme + ' ' + width + ' surface share ' + surfaceShare.toFixed(4));
+          if (width >= 1280) {
+            assert.ok(containerShare >= 0.67, theme + ' ' + width + ' container share ' + containerShare.toFixed(4));
+            assert.ok(surfaceShare >= 0.63, theme + ' ' + width + ' surface share ' + surfaceShare.toFixed(4));
+          }
           assert.ok(visible.rect.left >= actual.rail.right + actual.gridStyle.columnGap - 1);
-          assert.ok(visible.surface.height >= 100, theme + ' graph height ' + visible.surface.height);
+          assert.ok(visible.surface.height >= 100, theme + ' ' + width + ' graph height ' + visible.surface.height);
         } else {
+          // Stacked layout: rail above the graph, both spanning the grid content.
+          assert.equal(columns.length, 1, theme + ' ' + width + ' narrow layout stacks rail above graph');
           assert.equal(actual.gridStyle.display, 'grid');
-          assert.equal(actual.gridStyle.columns.split(' ').length, 1, 'narrow fallback stacks rail above graph');
-          assert.equal(actual.rail.columns, 2, 'narrow rail is a 2x2 grid');
           assert.equal(actual.rail.borderBottomWidth, '1px');
-          assert.ok(visible.rect.top >= actual.rail.bottom - 1, 'narrow metric sits below the rail');
-          assert.ok(visible.surface.width > inner * 0.85, theme + ' narrow graph width ' + visible.surface.width + '/' + inner);
-          assert.ok(visible.surface.height >= 80, theme + ' narrow graph height ' + visible.surface.height);
+          assert.ok(Math.abs(actual.rail.width - inner) <= 1, theme + ' ' + width + ' stacked rail spans grid content');
+          assert.equal(actual.rail.columns, inner < 250 ? 1 : 2, theme + ' ' + width + ' rail columns ' + actual.rail.columns + ' inner ' + inner.toFixed(1));
+          assert.ok(visible.rect.top >= actual.rail.bottom - 1, theme + ' ' + width + ' metric sits below the rail');
+          assert.ok(visible.surface.width >= inner - 1, theme + ' ' + width + ' stacked graph fills content ' + visible.surface.width + '/' + inner);
+          assert.ok(visible.surface.width >= Math.min(180, inner) - 1, theme + ' ' + width + ' graph meets floor ' + visible.surface.width);
+          assert.ok(visible.surface.height >= 70, theme + ' ' + width + ' narrow graph height ' + visible.surface.height);
         }
         if (captureDir) {
           const viewport = (await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false })).data;
@@ -432,18 +520,51 @@ test('Live Monitoring Option I keeps a four-button rail beside one selected grap
         }
       }
     }
+
+    // 6. Unknown-state rail values keep >=4.5:1 contrast in every theme (O2).
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+    const unknownResults = [];
+    for (const theme of THEMES) {
+      await cdp.evaluate(`(async () => {
+        document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+        document.querySelector('.dashboard-pulse-rail-button[data-pulse-metric="gpu-util"]').click();
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+        window.__arcPowerPreview.emit('telemetry:sample', ${JSON.stringify(unknownSample)});
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+        return true;
+      })()`);
+      const unknown = await cdp.evaluate(UNKNOWN_STATE);
+      assert.equal(unknown.length, 4);
+      for (const entry of unknown) {
+        assert.equal(entry.text, '-', theme + ' unknown rail value ' + entry.metric);
+        assert.match(entry.className, /\btext-unknown\b/, theme + ' unknown class ' + entry.metric);
+        assert.ok(entry.contrast >= 4.5, theme + ' unknown ' + entry.metric + ' contrast ' + entry.contrast.toFixed(2));
+      }
+      unknownResults.push({ theme, values: unknown });
+      await cdp.evaluate(`(async () => {
+        window.__arcPowerPreview.emit('telemetry:sample', ${JSON.stringify(restoreSample)});
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+        return true;
+      })()`);
+    }
+
     assert.deepEqual(consoleErrors, [], 'no renderer console errors');
     assert.deepEqual(logErrors, [], 'no CSP or browser log errors');
     if (captureDir) {
       const css = await fs.readFile(path.join(REPO_ROOT, 'src/renderer/styles.css'));
       await fs.writeFile(path.join(captureDir, 'measurements.json'), JSON.stringify({
         label: 'Headless Edge mock fixture, not WebView2, native app, or hardware',
+        repoRoot: REPO_ROOT,
         cssSha256: createHash('sha256').update(css).digest('hex'),
-        fixtureNote: 'Preview-only synthetic powerW=21.7 then emitted live sample powerW=33.3; renderer selects one GPU lane even when badge reports multiple GPUs.',
+        fixtureNote: 'Preview-only synthetic powerW=21.7 then emitted live sample powerW=33.3 and an unknown-state sample; renderer selects one GPU lane even when badge reports multiple GPUs.',
+        widths: WIDTHS,
+        themes: THEMES,
         initial,
         interaction,
         keyboard: { afterEnter, afterSpace },
         live,
+        unknown: unknownResults,
         results,
       }, null, 2) + '\n');
     }
