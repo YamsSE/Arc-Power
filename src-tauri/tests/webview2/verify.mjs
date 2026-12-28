@@ -19,6 +19,7 @@
 //   --keep            Keep the isolated mock root after the run
 //   --self-check      Validate CLI/suite definitions without launching the host
 //   --help            Show this help
+//   scroll-restoration is opt-in and is excluded from --suites all
 //
 // The launcher requests mock mode and isolates the initial data directories.
 // This does not establish CDP endpoint ownership or prove all mock actions safe.
@@ -35,6 +36,8 @@ import { SUITES } from './suites.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..', '..');
 const DEFAULT_SUITES = ['dashboard', 'tuning', 'monitoring', 'profiles'];
+// Explicit --suites scroll-restoration still selects it. 'all' must not.
+const EXCLUDED_FROM_ALL = new Set(['scroll-restoration']);
 
 function usage() {
   return readFileSync(fileURLToPath(import.meta.url), 'utf8')
@@ -64,7 +67,9 @@ function parseArgs(argv) {
       case '--port': options.port = Number(next()); break;
       case '--suites': {
         const value = next();
-        options.suites = value === 'all' ? Object.keys(SUITES) : value.split(',').map((name) => name.trim()).filter(Boolean);
+        options.suites = value === 'all'
+          ? Object.keys(SUITES).filter((name) => !EXCLUDED_FROM_ALL.has(name))
+          : value.split(',').map((name) => name.trim()).filter(Boolean);
         break;
       }
       case '--evidence': options.evidence = next(); break;

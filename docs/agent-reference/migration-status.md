@@ -30,6 +30,12 @@
   `profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import`:
   15-control settings sanitizer, profile/id/name identity, createdAt
   preservation, transfer envelope/plan, and compensating three-sidecar import.
+  The native file-dialog transfer channels `profiles-export-file` and
+  `profiles-import-file` (`profile_transfer_channels.rs`,
+  `profile_transfer_files.rs`, `dialogs.rs`) accept no renderer path or
+  payload, issue save/open paths from native dialogs, and are wired through
+  the 188-invoke generated bridge contract, preload bridge and Profiles
+  export/import buttons.
   `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 37
   keys are native; only unknown keys and values the tagged codec cannot reduce
   to plain JSON still delegate. Successful non-mock native saves push
@@ -110,55 +116,41 @@
   link is not necessarily the GPU-to-slot link. A maximum alone is never
   shown as current, and a node with no PCI surface ends the walk (loops and
   the depth cap are reported as neutral categories).
-  The Dashboard renders the current link inline beside the GPU name
-  (`@ PCIe 4.0 x8`) with the CPU-frequency accent styling, and the tooltip
-  carries the verified maximum plus the idle-downtrain caveat. The shown
-  current value is the last sysinfo snapshot, not an instantaneous link, and
-  nothing polls the hardware periodically for it. No driver
-  handle, IOCTL, setter or live probe is used, and no ReBAR or threshold
-  verdict is derived from it. Fake-tested only; no live-device acceptance.
+  The Dashboard inline display prefers the validated OS system-info snapshot
+  and shows only the detected current PCIe generation and width inline beside
+  the GPU name (`@ PCIe 4.0 x8` for Gen1-5 and `@ PCIe 6.0 x{width}` for
+  Gen6) with the CPU-frequency accent styling. When the OS snapshot has no
+  validated link, it falls back to the one-shot Intel-driver reply's current
+  `{gen,width}` link (`@ PCIe 3.0 x8`). The OS-snapshot tooltip shows only the current
+  link, source attribution for an ancestor link, and the idle-downtrain caveat:
+  `Current: PCIe 4.0 x8. Last system-info snapshot; the link may downtrain at
+  idle and is not polled live.` An ancestor adds ` reported by {source}
+  (ancestor link may differ from the GPU endpoint)` before the final period.
+  A driver-sourced tooltip states the source and link status honestly (for
+  example `Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot
+  snapshot; not polled live.`). A `link-error` reply never produces an inline
+  or tooltip link. When neither source has a link or the reply has no current
+  link, the row falls back to `@ PCIe -` with a neutral reason. Nothing polls
+  or refreshes either value periodically. No ReBAR or
+  threshold verdict is derived from it. Fake-tested only; no live-device acceptance.
   The selected payload is canonical nested `pcie.reason` (never a sibling
   top-level `pcieReason`); the renderer reads the canonical shape first and
   tolerates the deprecated top-level form only for version skew. The shared
   `src-tauri/src/backend/fixtures/pcie-controller-shapes.json` fixture pins
-  both sides through real-shape tests.
-- The Dashboard also offers an explicit one-shot read-only Intel-driver PCIe
-  state check (`pcie:check-link`), gated to Intel discrete adapters with a
-  canonical device key, PNP identity and nonzero BDF. The user's explicit
-  click is the only consent and the only trigger: it never runs on
-  mount/refresh/focus/hover/device-switch, a timer, at boot, or from a test,
-  and is not part of `sysinfo:get`. Each request resolves one unique OS PNP
-  adapter and then one unique Sysman PCI device at the full physical address:
-  an explicitly supplied domain must match the full domain/bus/device/function,
-  otherwise exactly one device across all domains must match and its reported
-  domain becomes the reply target (domain 0 is never assumed); duplicates,
-  zero and unreadable BDF fail closed. It then spawns one fresh
-  named OS thread that owns a PCI-only Sysman session and performs at most one
-  `zesDevicePciGetState`. The pinned official ABI is the 48-byte Windows x64
-  `zes_pci_state_t` (stype 0x17, pNext@8, status@16, qualityIssues@20,
-  stabilityIssues@24, speed@32; gen/width@32/36; maxBandwidth@40 ignored);
-  status/flags/speed values are validated and missing export maps to
-  unsupported. The caller waits at most 3 s; on timeout it reports
-  `stillRunning: true`, detaches the worker without joining or cancelling,
-  and a later explicit request starts a fresh worker. It holds no tuning
-  write admission or write guard and never touches takeover/retest/boot/
-  recovery/apply queues. The response carries source, capture time and the
-  one-shot snapshot truth; the UI shows one-shot wording, never live or
-  real-time, clears failed/stale values, and never polls. The trigger is a
-  named 24x24 button (28x28 hit target) rendered only for an eligible
-  Intel-discrete card; one persistent polite status region and a full-width
-  result row sit below the GPU identity row. Loading keeps focus with
-  `aria-disabled` (never the `disabled` attribute), Dismiss/Escape return focus
-  to the trigger, and per-device state is cleared on dismiss, on a
-  device/driver-identity change and on Dashboard teardown - a result never
-  transfers to another card and a late reply never reopens a dismissed row.
-  The maximum is only ever a separately labelled capability. A hung driver call
-  may overlap a concurrent reset/write: that residual risk is documented, not
-  hidden; zero concurrency would require a separate killable helper process,
-  which this change does not claim. Fake-only tests exercise the ABI, identity,
-  worker timeout/detach/fresh-worker and renderer copy; the B580 driver's
-  support for `zesDevicePciGetState` remains unverified and no live call or
-  acceptance is claimed.
+  both sides through real-shape tests; the old renderer check UI model and
+  its `pcie-check-replies.json` fixture are removed.
+- The declared `pcie:check-link` bridge channel and its native backend are
+  used once automatically per app session: on the first Dashboard render
+  with an eligible discrete Intel GPU row (Intel 0x8086, non-integrated,
+  deviceKey, normalized PNP id, nonzero BDF), the renderer invokes the
+  existing channel exactly once behind a module-level session flag. There is
+  no button and no `.pcie-check-*` chrome; remounts, re-renders and
+  navigation never re-call it and nothing polls. The read is one-shot,
+  read-only and unadmitted with the fixed 3 s bound (188 invokes / 23 events;
+  the two profile-transfer file channels are the additional invokes). The
+  backend stays read-only and unadmitted as
+  documented in `docs/tuning-safety-model.md`; no hardware probe or live call
+  is made by this task.
 - The tray right-click surface is a host-owned borderless WebView
   (`tray-menu` role) with the Active Profile chevron flyout, roving-tabindex
   keyboard model, `role=menu`/`menuitem`/`menuitemcheckbox` semantics (several

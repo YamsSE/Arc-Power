@@ -475,40 +475,63 @@ impl PcieSelection {
 /// (Arc endpoints can report a bogus Gen1x1). An ancestor is reported with its
 /// own source label because it is NOT necessarily the GPU-to-slot link. A
 /// maximum alone is never presented as current.
-pub(crate) fn select_pcie_link(nodes: &[PcieNodeEvidence]) -> Option<PcieSelection> {
+///
+/// Returns the selection and the node-level reason explaining why no
+/// confirmed link was kept. `None` means no node carried a reason of its own
+/// and the caller should use the ancestry walk's category instead.
+fn select_pcie_link_with_reason(nodes: &[PcieNodeEvidence]) -> (Option<PcieSelection>, Option<&'static str>) {
     let mut fallback: Option<PcieSelection> = None;
-    let mut reason = "no-pci-link";
+    let mut reason: Option<&'static str> = None;
     for node in nodes {
         if node.malformed {
-            reason = "invalid-type-or-size";
+            reason = Some("invalid-type-or-size");
             continue;
         }
         let (Some(speed), Some(width)) = (node.current_speed, node.current_width) else {
-            if node.max_speed.is_some() && node.max_width.is_some() { reason = "max-only"; }
+            if node.max_speed.is_some() && node.max_width.is_some() { reason = Some("max-only"); }
             continue;
         };
         let Some(link) = valid_pcie_link(speed, width,
             node.max_speed.unwrap_or(0), node.max_width.unwrap_or(0)) else {
-            reason = "max-only";
+            // The raw Gen1 x1 block is never a confirmed link, but it is an
+            // uncorroborated reading - not a missing current link or a walk
+            // boundary. Other unusable current values stay max-only only
+            // when a maximum was actually reported.
+            if (speed, width) == (1, 1) {
+                reason = Some("uncorroborated-gen1x1");
+            } else if node.max_speed.is_some() && node.max_width.is_some() {
+                reason = Some("max-only");
+            }
             continue;
         };
         let wide = link.current_speed > 1 || link.current_width > 1;
         let selection = PcieSelection { link, source: node.kind, reason: None };
         if node.kind == PcieNodeKind::Endpoint {
-            if wide { return Some(selection); }
+            if wide { return (Some(selection), None); }
             // Uncorroborated 1x1: keep only if no ancestor can do better.
-            reason = "uncorroborated-gen1x1";
+            reason = Some("uncorroborated-gen1x1");
             fallback = Some(PcieSelection { reason: Some("uncorroborated-gen1x1"), ..selection });
             continue;
         }
         if wide && fallback.as_ref().is_none_or(|kept| kept.source == PcieNodeKind::Endpoint) {
-            return Some(selection);
+            return (Some(selection), None);
         }
     }
-    fallback.map(|mut selection| {
-        selection.reason = Some(reason);
-        selection
-    })
+    (fallback, reason)
+}
+
+/// Build one adapter's evidence from its bounded walk. A node-level reason
+/// (raw uncorroborated Gen1 x1, max-only, invalid type/size) is more specific
+/// than where the ancestor walk stopped, so it wins over the walk category
+/// when no confirmed link was selected. A confirmed selection keeps the walk
+/// category for diagnostics; the payload is the selection itself.
+fn pcie_adapter_evidence(nodes: &[PcieNodeEvidence], walk_reason: &'static str) -> PcieAdapterEvidence {
+    let (selection, node_reason) = select_pcie_link_with_reason(nodes);
+    let reason = match &selection {
+        Some(selection) => selection.reason.unwrap_or(walk_reason),
+        None => node_reason.unwrap_or(walk_reason),
+    };
+    PcieAdapterEvidence { selection, reason }
 }
 
 
@@ -605,7 +628,7 @@ pub(crate) fn pcie_links() -> std::collections::HashMap<String, PcieAdapterEvide
     let handle = unsafe { SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, ptr::null(), ptr::null_mut(), DIGCF_PRESENT) };
     if handle == -1 { return links; }
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut rows: Vec<(String, Option<PcieSelection>, &'static str)> = Vec::new();
+    let mut rows: Vec<(String, PcieAdapterEvidence)> = Vec::new();
     let mut index = 0u32;
     loop {
         let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
@@ -626,13 +649,12 @@ pub(crate) fn pcie_links() -> std::collections::HashMap<String, PcieAdapterEvide
                     .then_some(parent)
             },
         );
-        rows.push((key, select_pcie_link(&nodes), walk_reason));
+        rows.push((key, pcie_adapter_evidence(&nodes, walk_reason)));
     }
     unsafe { SetupDiDestroyDeviceInfoList(handle); }
-    for (key, selection, walk_reason) in rows {
+    for (key, evidence) in rows {
         if counts.get(&key) == Some(&1) {
-            let reason = selection.as_ref().and_then(|selection| selection.reason).unwrap_or(walk_reason);
-            links.insert(key, PcieAdapterEvidence { selection, reason });
+            links.insert(key, evidence);
         }
     }
     links
@@ -732,6 +754,10 @@ mod tests {
         assert!(pnp_matches_pci("PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000", 0x8086, 0xe20b));
         assert!(!pnp_matches_pci("PCI\\VEN_1002&DEV_E20B", 0x8086, 0xe20b));
     }
+    fn select_pcie_link(nodes: &[PcieNodeEvidence]) -> Option<PcieSelection> {
+        select_pcie_link_with_reason(nodes).0
+    }
+
     fn node(depth: u8, kind: PcieNodeKind, current: Option<(u32, u32)>, max: Option<(u32, u32)>, malformed: bool) -> PcieNodeEvidence {
         PcieNodeEvidence { depth, kind,
             current_speed: current.map(|value| value.0), current_width: current.map(|value| value.1),
@@ -769,6 +795,13 @@ mod tests {
         assert_eq!(select_pcie_link(&[node(0, PcieNodeKind::Endpoint, Some((1, 1)), Some((4, 16)), false)])
             .unwrap().reason, Some("uncorroborated-gen1x1"));
         assert_eq!(select_pcie_link(&[node(0, PcieNodeKind::Endpoint, None, None, true)]), None);
+        // The raw all-default 1x1 block is not a link either; its reason is
+        // the uncorroborated Gen1 x1 reading, never max-only or a walk stop.
+        let raw = node(0, PcieNodeKind::Endpoint, Some((1, 1)), Some((1, 1)), false);
+        assert_eq!(select_pcie_link(&[raw]), None);
+        assert_eq!(select_pcie_link_with_reason(&[raw]), (None, Some("uncorroborated-gen1x1")));
+        let raw_without_max = node(0, PcieNodeKind::Endpoint, Some((1, 1)), None, false);
+        assert_eq!(select_pcie_link_with_reason(&[raw_without_max]), (None, Some("uncorroborated-gen1x1")));
     }
 
     #[test]
@@ -789,6 +822,64 @@ mod tests {
         assert_eq!(reason, "loop-detected", "a parent cycle is never followed forever");
         let (nodes, reason) = collect_pcie_nodes_with(2, |_, _| Ok(Some(4)), |dev| Some(dev + 1));
         assert_eq!((nodes.len(), reason), (9, "traversal-limit"), "the chain is capped at 8 ancestors");
+    }
+
+    #[test]
+    fn a_raw_gen1x1_endpoint_with_an_empty_parent_reports_uncorroborated_gen1x1() {
+        // The live B580 shape: the present endpoint reports the raw 1x1
+        // block (current and maximum) and the immediate parent switch port
+        // reports no PCI link properties, ending the walk at a boundary.
+        let mut reads = std::collections::HashMap::new();
+        for pid in 9..=12u32 { reads.insert((1u32, pid), Ok(Some(1u32))); }
+        let read = |dev: u32, pid: u32| reads.get(&(dev, pid)).cloned().unwrap_or(Ok(None));
+        let (nodes, walk_reason) = collect_pcie_nodes_with(1, read, |dev| (dev == 1).then_some(2));
+        assert_eq!(walk_reason, "non-pci-boundary", "the empty parent ends the walk");
+        assert_eq!(nodes.len(), 1, "the empty parent is not part of the evidence");
+        assert_eq!(select_pcie_link(&nodes), None, "a raw 1x1 block is never a confirmed link");
+        let evidence = pcie_adapter_evidence(&nodes, walk_reason);
+        assert_eq!(evidence.selection, None);
+        assert_eq!(evidence.reason, "uncorroborated-gen1x1");
+        assert_ne!(evidence.reason, "non-pci-boundary");
+    }
+
+    #[test]
+    fn an_endpoint_link_is_used_even_when_the_parent_reports_no_pci_link() {
+        let mut reads = std::collections::HashMap::new();
+        for (pid, value) in [(9u32, 4u32), (10, 8), (11, 4), (12, 16)] {
+            reads.insert((1u32, pid), Ok(Some(value)));
+        }
+        let read = |dev: u32, pid: u32| reads.get(&(dev, pid)).cloned().unwrap_or(Ok(None));
+        let (nodes, walk_reason) = collect_pcie_nodes_with(1, read, |dev| (dev == 1).then_some(2));
+        assert_eq!(walk_reason, "non-pci-boundary");
+        let evidence = pcie_adapter_evidence(&nodes, walk_reason);
+        let selection = evidence.selection.expect("the endpoint link is selected");
+        assert_eq!(selection.reason, None);
+        assert_eq!(selection.source, PcieNodeKind::Endpoint);
+        assert_eq!(selection.source.source(), "endpoint");
+        assert_eq!((selection.link.current_speed, selection.link.current_width), (4, 8));
+        assert_eq!((selection.link.max_speed, selection.link.max_width), (Some(4), Some(16)));
+    }
+
+    #[test]
+    fn a_node_level_reason_wins_over_the_walk_boundary_when_no_link_is_selected() {
+        // max-only endpoint + empty parent: current is never borrowed from max.
+        let mut reads = std::collections::HashMap::new();
+        reads.insert((1u32, 11u32), Ok(Some(4u32)));
+        reads.insert((1u32, 12u32), Ok(Some(16u32)));
+        let read = |dev: u32, pid: u32| reads.get(&(dev, pid)).cloned().unwrap_or(Ok(None));
+        let (nodes, walk_reason) = collect_pcie_nodes_with(1, read, |dev| (dev == 1).then_some(2));
+        assert_eq!(walk_reason, "non-pci-boundary");
+        let evidence = pcie_adapter_evidence(&nodes, walk_reason);
+        assert_eq!(evidence.selection, None, "a maximum is never presented as current");
+        assert_eq!(evidence.reason, "max-only");
+        // A malformed endpoint property + empty parent stays invalid, not a boundary.
+        let (nodes, walk_reason) = collect_pcie_nodes_with(1, |dev, pid| {
+            if dev == 1 && pid == 9 { Err(()) } else { Ok(None) }
+        }, |dev| (dev == 1).then_some(2));
+        assert_eq!(walk_reason, "non-pci-boundary");
+        let evidence = pcie_adapter_evidence(&nodes, walk_reason);
+        assert_eq!(evidence.selection, None);
+        assert_eq!(evidence.reason, "invalid-type-or-size");
     }
 
     #[test]
@@ -833,6 +924,14 @@ mod tests {
         assert_eq!(decode_uint32_property(UINT32, 0x0000_0012, 4, 4, [1, 0, 0, 0]), None);
         assert_eq!(decode_uint32_property(UINT32, UINT32, 8, 8, [1, 0, 0, 0]), None);
         assert_eq!(decode_uint32_property(UINT32, UINT32, 4, 2, [1, 0, 0, 0]), None);
+    }
+
+    #[test]
+    #[ignore = "live read-only SetupAPI/ConfigMgr PCIe link enumeration"]
+    fn live_pcie_links_when_requested() {
+        for (key, evidence) in pcie_links() {
+            eprintln!("{key}: selection={:?} reason={}", evidence.selection, evidence.reason);
+        }
     }
 
     #[test]

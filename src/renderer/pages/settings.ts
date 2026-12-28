@@ -54,6 +54,12 @@ function maintenanceActionClass(action: MaintenanceAction): string {
   return 'maintenance-action';
 }
 
+function maintenanceRowClass(action: MaintenanceAction): string {
+  if (action === 'reset-with-drivers') return 'maintenance-row maintenance-row-danger';
+  if (action === 'reset') return 'maintenance-row maintenance-row-warn';
+  return 'maintenance-row';
+}
+
 /** 1.0.4 Themes: the display label per theme id (the swatch buttons). */
 const THEME_LABELS: Record<Theme, string> = {
   classic: 'Arc Classic',
@@ -291,37 +297,24 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       }),
     ]);
 
-    // Maintenance: one consequence table shared with the confirm dialog
-    // (pure/maintenance-consequence.ts). Each action button keeps its
-    // data-action name (clear-cache-restart for the cache clear) so the
-    // ui-verify pin and the pending-disable query keep working.
+    // Consequences are shared with the existing confirmation dialog.
     const maintenanceCard = el('section', { class: 'card settings-card maintenance-card arc-surface-card' }, [
       el('h2', { class: 'card-title', text: 'Maintenance' }),
-      el('div', { class: 'maintenance-table-wrap' }, [
-        el('p', { class: 'card-note maintenance-intro', text: 'Restarts Arc Power after any action.' }),
-        el('table', { class: 'maintenance-table' }, [
-          el('thead', {}, [
-            el('tr', {}, [
-              el('th', { scope: 'col', text: 'Action' }),
-              el('th', { scope: 'col', text: 'Deletes' }),
-              el('th', { scope: 'col', text: 'Keeps' }),
-              el('th', { scope: 'col', text: 'Restarts' }),
-            ]),
-          ]),
-          el('tbody', {}, MAINTENANCE_CONSEQUENCES.map((consequence) => el('tr', {}, [
-            el('td', {}, [el('button', {
-              type: 'button',
-              class: maintenanceActionClass(consequence.action),
-              dataset: { action: consequence.action === 'clear-cache' ? 'clear-cache-restart' : consequence.action },
-              disabled: maintenancePending,
-              onclick: () => void onMaintenanceAction(consequence.action),
-            }, [el('span', { text: consequence.label })])]),
-            el('td', { text: consequence.deletes }),
-            el('td', { text: consequence.keeps }),
-            el('td', { text: consequence.restarts ? 'Yes' : 'No' }),
-          ]))),
+      el('ol', { class: 'maintenance-list' }, MAINTENANCE_CONSEQUENCES.map((consequence) => el('li', { class: maintenanceRowClass(consequence.action) }, [
+        el('div', { class: 'maintenance-copy' }, [
+          el('span', { class: 'maintenance-name', text: consequence.label }),
+          el('p', { class: 'maintenance-summary', id: `maintenance-summary-${consequence.action}`, text: consequence.cardSummary }),
         ]),
-      ]),
+        el('button', {
+          type: 'button',
+          class: maintenanceActionClass(consequence.action),
+          dataset: { action: consequence.action === 'clear-cache' ? 'clear-cache-restart' : consequence.action },
+          'aria-label': consequence.label,
+          'aria-describedby': `maintenance-summary-${consequence.action}`,
+          disabled: maintenancePending,
+          onclick: () => void onMaintenanceAction(consequence.action),
+        }, [el('span', { text: consequence.buttonLabel })]),
+      ]))),
     ]);
 
     // 1.0.1 Themes: the Theme card - one swatch per theme

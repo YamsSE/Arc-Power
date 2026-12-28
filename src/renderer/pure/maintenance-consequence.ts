@@ -1,6 +1,6 @@
 // Arc Power - Maintenance action consequences (pure, DOM-free).
 //
-// One source for the Settings Maintenance table and its confirm dialog. Every
+// One source for the Settings Maintenance card and its confirm dialog. Every
 // fact below comes from the lifecycle code that performs the action:
 //   - src-tauri/src/main.rs:594 maintenance_and_relaunch(): every action
 //     quiesces the services, relaunches Arc Power and exits, so ALL THREE
@@ -23,8 +23,12 @@ export type MaintenanceAction = 'clear-cache' | 'reset' | 'reset-with-drivers';
 
 export interface MaintenanceConsequence {
   action: MaintenanceAction;
-  /** Action button text and confirm-dialog title. */
+  /** Confirm-dialog title and accessible name. Visible button text is buttonLabel. */
   label: string;
+  /** Short visible button text. Confirm title stays label. */
+  buttonLabel: string;
+  /** One visible card sentence. Confirm body stays maintenanceConsequenceSummary(). */
+  cardSummary: string;
   /** What the action removes. */
   deletes: string;
   /** What survives the action. */
@@ -43,6 +47,8 @@ const CONSEQUENCES: Readonly<Record<MaintenanceAction, MaintenanceConsequence>> 
   'clear-cache': Object.freeze({
     action: 'clear-cache',
     label: 'Clear Cache',
+    buttonLabel: 'Clear',
+    cardSummary: 'Removes cache. Keeps profiles, settings, downloads, clips. Relaunches.',
     deletes: 'Cache',
     keeps: 'Profiles, settings, driver downloads, clips',
     restarts: true,
@@ -50,6 +56,8 @@ const CONSEQUENCES: Readonly<Record<MaintenanceAction, MaintenanceConsequence>> 
   reset: Object.freeze({
     action: 'reset',
     label: 'Stock Reset',
+    buttonLabel: 'Reset',
+    cardSummary: 'Removes cache, settings, profiles. Keeps downloads, clips, quarantine. Relaunches.',
     deletes: 'Cache, settings, profiles',
     keeps: 'Driver downloads, clips, quarantined tunings',
     restarts: true,
@@ -57,13 +65,15 @@ const CONSEQUENCES: Readonly<Record<MaintenanceAction, MaintenanceConsequence>> 
   'reset-with-drivers': Object.freeze({
     action: 'reset-with-drivers',
     label: 'Full Reset',
+    buttonLabel: 'Full Reset',
+    cardSummary: 'Removes cache, settings, profiles, downloads. Keeps clips, quarantine. Relaunches.',
     deletes: 'Cache, settings, profiles, driver downloads',
     keeps: 'Clips, quarantined tunings',
     restarts: true,
   }),
 });
 
-/** The table rows, in display order. */
+/** The card rows, in display order. */
 export const MAINTENANCE_CONSEQUENCES: readonly MaintenanceConsequence[] = Object.freeze(
   MAINTENANCE_ACTIONS.map((action) => CONSEQUENCES[action]),
 );

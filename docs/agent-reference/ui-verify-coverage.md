@@ -62,6 +62,28 @@ single-use offer. Production ignores the fixture file.
 
 22 CDP steps replace the agreed subset of the legacy default flow.
 
+## Opt-in: `scroll-restoration`
+
+Not one of the 4 agreed CDP suites and not part of the 22 CDP steps.
+`--suites all` does not select it. Pass `--suites scroll-restoration`.
+
+| CDP suite | Steps |
+| --- | --- |
+| `scroll-restoration` | 4: `cross-page-reset`, `same-page-restore`, `hash-back-forward`, `input-cancel` |
+
+```powershell
+node src-tauri/tests/webview2/verify.mjs --self-check --suites scroll-restoration
+node src-tauri/tests/webview2/verify.mjs --suites scroll-restoration --timeout 45000
+```
+
+`execution: not_run`. The real command needs a separate approval, a mock
+executable, and matched after-captures. Do not substitute a headless preview.
+
+The suite measures `#page` only after forcing 1280x820. It does not read or
+write CSS. A page with no scroll range (`maxTop <= 0`) throws with the measured
+numbers; it is not skipped, clamped, or resized. A red step on a later
+authorized run is a product defect for a separate spec, not a suite edit.
+
 ## Retired legacy runners
 
 | Legacy entry | Status | Reason |

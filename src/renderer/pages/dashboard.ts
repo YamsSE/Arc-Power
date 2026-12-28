@@ -27,15 +27,19 @@ import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../compo
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { GameCatalogEntry, GameSession, TelemetrySample } from '../types.ts';
+import type { GameCatalogEntry, GameSession, PcieCheckReply, PcieCheckRequest, TelemetrySample } from '../types.ts';
 import { formatSessionEnded, formatSessionSummary, resolveSessionGame, selectLastSession } from '../pure/game-session.ts';
 import { gameArtworkModel } from '../pure/game-artwork.ts';
 import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/telemetry-visuals.ts';
 import { dashboardSharedStartIndex, dashboardSparklinePaths, dashboardTelemetryPointAt } from '../pure/dashboard-telemetry-graph.ts';
 import type { DashboardSparklineSummary } from '../pure/dashboard-telemetry-graph.ts';
 import { rgbIconVisibleFor } from '../pure/rgb-support.ts';
-import { formatPcieLink, pcieLinkLookupForIdentity, pcieLinkTooltip, pcieUnknownText, type PcieLookup } from '../pure/pcie-link.ts';
-import { PcieCheckState, formatPcieCheckReply, invalidPcieCheckView, pcieCheckEligible, type PcieCheckDeviceSource, type PcieCheckView } from '../pure/pcie-check.ts';
+import {
+  formatPcieDriverLink, formatPcieLink, normalizePcieDriverReply, pcieDriverEligible,
+  pcieDriverLinkFromReply, pcieDriverLinkTooltip, pcieDriverRequestForDevice,
+  pcieLinkLookupForIdentity, pcieLinkTooltip, pcieUnknownText,
+  type PcieDriverLink, type PcieLookup,
+} from '../pure/pcie-link.ts';
 
 /** M4-D2 (§6): the "Cores / clock" bundled row's LIVE half - the current
  *  CPU frequency from the telemetry tick, ALWAYS in GHz with 1 decimal
@@ -78,185 +82,64 @@ function clearIntelDriverNotices(): void {
 }
 const loadIntelDriverCheck = createIntelDriverCheckLoader(() => api.intelDriverUpdateCheck());
 
-const PCIE_CHECK_LABEL = 'Check PCIe link with the Intel driver (one-time read)';
-const PCIE_CHECK_LOADING = 'Checking PCIe link with the Intel driver…';
-const pcieCheckState = new PcieCheckState();
-let pcieCheckContainer: HTMLElement | null = null;
-let pcieCheckContext: PageContext | null = null;
+// One-shot Intel-driver PCIe fallback. Exactly ONE automatic invoke per app
+// session (this module-level flag survives Dashboard remounts), no button,
+// no timers and no polling. The OS snapshot keeps priority; the driver reply
+// is only shown when the OS snapshot has no validated link.
+type PcieDriverSession = {
+  attempted: boolean;
+  deviceKey: string | null;
+  link: PcieDriverLink | null;
+};
+const pcieDriverSession: PcieDriverSession = { attempted: false, deviceKey: null, link: null };
+let pcieDriverContainer: HTMLElement | null = null;
+let pcieDriverContext: PageContext | null = null;
 
-function pcieCheckKey(device: PcieCheckDeviceSource | null | undefined): string | null {
-  return typeof device?.deviceKey === 'string' && device.deviceKey ? device.deviceKey : null;
-}
-
-function pcieCheckCurrentDevice(ctx: PageContext, key: string): PcieCheckDeviceSource | null {
-  const state = ctx.store.get();
-  const device = state.devices.find((entry) => entry.deviceKey === key);
-  if (device) return device;
-  const osGpu = state.osGpu as PcieCheckDeviceSource | null;
-  return osGpu && osGpu.deviceKey === key ? osGpu : null;
-}
-
-function pcieCheckNodes(container: HTMLElement, key: string): {
-  launches: HTMLElement[]; rows: HTMLElement[]; results: HTMLElement[]; dismisses: HTMLElement[]; statuses: HTMLElement[];
-} {
-  const match = (selector: string, field: string): HTMLElement[] =>
-    [...container.querySelectorAll<HTMLElement>(selector)]
-      .filter((node) => (node.dataset as Record<string, string | undefined>)[field] === key);
-  return {
-    launches: match('[data-pcie-check-launch]', 'pcieCheckLaunch'),
-    rows: match('[data-pcie-check-row]', 'pcieCheckRow'),
-    results: match('[data-pcie-check-result]', 'pcieCheckResult'),
-    dismisses: match('[data-pcie-check-dismiss]', 'pcieCheckDismiss'),
-    statuses: match('[data-pcie-check-status]', 'pcieCheckStatus'),
-  };
-}
-
-function dismissPcieCheck(key: string): void {
-  pcieCheckState.dismiss(key);
-  refreshPcieCheckDom(key);
-  const container = pcieCheckContainer;
-  if (!container) return;
-  pcieCheckNodes(container, key).launches[0]?.focus();
-}
-
-function buildPcieCheckView(view: PcieCheckView): HTMLElement[] {
-  const primary = el('p', { class: 'pcie-check-primary' }, [
-    el('span', { text: view.primaryBefore }),
-    ...(view.linkText ? [el('span', { class: 'pcie-check-link', text: view.linkText })] : []),
-    ...(view.primaryAfter ? [el('span', { text: view.primaryAfter })] : []),
-  ]);
-  const detail = el('p', { class: 'pcie-check-detail', text: view.detail });
-  return [primary, detail];
-}
-
-function applyPcieCheckDom(container: HTMLElement, key: string): void {
-  const entry = pcieCheckState.get(key);
-  const nodes = pcieCheckNodes(container, key);
-  const loading = entry?.phase === 'loading';
-  for (const launch of nodes.launches) {
-    if (loading) launch.setAttribute('aria-disabled', 'true');
-    else launch.removeAttribute('aria-disabled');
-    launch.classList.toggle('is-loading', loading);
-  }
-  for (const status of nodes.statuses) {
-    status.textContent = '';
-    status.removeAttribute('aria-busy');
-  }
-  for (const result of nodes.results) result.replaceChildren();
-  for (const dismiss of nodes.dismisses) dismiss.hidden = true;
-  for (const row of nodes.rows) row.hidden = !entry;
-  if (!entry) return;
-  if (entry.phase === 'loading') {
-    for (const result of nodes.results) {
-      result.replaceChildren(
-        el('span', { class: 'pcie-check-spinner', 'aria-hidden': 'true' }),
-        el('span', { text: PCIE_CHECK_LOADING }),
-      );
-    }
-    for (const status of nodes.statuses) {
-      status.textContent = PCIE_CHECK_LOADING;
-      status.setAttribute('aria-busy', 'true');
-    }
+function maybeStartPcieDriverCheck(devices: AppState['devices']): void {
+  if (pcieDriverSession.attempted) return;
+  for (const device of devices) {
+    if (!pcieDriverEligible(device)) continue;
+    const request = pcieDriverRequestForDevice(device, 1);
+    if (!request) continue;
+    pcieDriverSession.attempted = true;
+    pcieDriverSession.deviceKey = request.deviceKey;
+    void runPcieDriverCheck(request);
     return;
   }
-  const view = entry.invalid || !entry.reply
-    ? invalidPcieCheckView(entry.reply?.source === 'mock' ? 'mock' : 'sysman')
-    : formatPcieCheckReply(entry.reply);
-  for (const result of nodes.results) result.replaceChildren(...buildPcieCheckView(view));
-  for (const dismiss of nodes.dismisses) dismiss.hidden = false;
-  for (const status of nodes.statuses) status.textContent = view.announcement;
 }
 
-function refreshPcieCheckDom(onlyKey?: string): void {
-  const container = pcieCheckContainer;
-  if (!container) return;
-  const keys = new Set<string>();
-  for (const node of container.querySelectorAll<HTMLElement>('[data-pcie-check-launch]')) {
-    const key = node.dataset.pcieCheckLaunch;
-    if (key) keys.add(key);
-  }
-  for (const key of keys) {
-    if (onlyKey && key !== onlyKey) continue;
-    applyPcieCheckDom(container, key);
-  }
-}
-
-async function runPcieCheck(device: PcieCheckDeviceSource): Promise<void> {
-  const key = pcieCheckKey(device);
-  if (!key) return;
-  // A second activation while loading is a handler no-op; the button stays
-  // focusable with aria-disabled and never uses the disabled attribute.
-  if (pcieCheckState.get(key)?.phase === 'loading') return;
-  const request = pcieCheckState.begin(device);
-  if (!request) return;
-  refreshPcieCheckDom(key);
+async function runPcieDriverCheck(request: PcieCheckRequest): Promise<void> {
   try {
-    const reply = await api.pcieCheckLink(request);
-    const current = pcieCheckContext ? pcieCheckCurrentDevice(pcieCheckContext, key) : null;
-    const outcome = pcieCheckState.apply(reply, current);
-    if (outcome.outcome === 'applied' || outcome.outcome === 'invalid' || outcome.outcome === 'stale') {
-      refreshPcieCheckDom(key);
-    }
+    const reply: PcieCheckReply = await api.pcieCheckLink(request);
+    const normalized = normalizePcieDriverReply(reply, request);
+    const link = pcieDriverLinkFromReply(normalized);
+    if (!link) return; // honest unknown display remains
+    pcieDriverSession.link = link;
+    refreshPcieDriverPill();
   } catch {
-    if (pcieCheckState.fail(key, request.generation)) refreshPcieCheckDom(key);
+    // One-shot: a failed or invalid read never retries and never fabricates.
   }
 }
 
-function pcieCheckLaunch(device: PcieCheckDeviceSource | null | undefined): HTMLElement[] {
-  if (!pcieCheckEligible(device)) return [];
-  const eligible = device as PcieCheckDeviceSource;
-  const key = pcieCheckKey(eligible);
-  if (!key) return [];
-  const icon = svgEl('svg', {
-    viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor',
-    'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
-    'aria-hidden': 'true', focusable: 'false',
-  });
-  icon.append(svgEl('path', { d: 'M9 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z' }));
-  icon.append(svgEl('path', { d: 'M9 8h6M9 12h6M9 16h3' }));
-  const button = el('button', {
-    class: 'pcie-check-launch', type: 'button', title: PCIE_CHECK_LABEL,
-    'aria-label': PCIE_CHECK_LABEL, dataset: { pcieCheckLaunch: key },
-    onClick: (event: Event) => { event.stopPropagation(); void runPcieCheck(eligible); },
-    onKeydown: (event: Event) => {
-      if ((event as KeyboardEvent).key !== 'Escape') return;
-      if (pcieCheckState.get(key)?.phase !== 'result') return;
-      event.preventDefault();
-      dismissPcieCheck(key);
-    },
-  }, [icon]);
-  return [button];
-}
-
-function pcieCheckStatusRegion(device: PcieCheckDeviceSource): HTMLElement {
-  const key = pcieCheckKey(device) ?? '';
-  return el('div', {
-    class: 'sr-only pcie-check-status', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true',
-    dataset: { pcieCheckStatus: key },
-  });
-}
-
-function pcieCheckResultRow(device: PcieCheckDeviceSource): HTMLElement {
-  const key = pcieCheckKey(device) ?? '';
-  const result = el('div', { class: 'pcie-check-result', dataset: { pcieCheckResult: key } });
-  const dismiss = el('button', {
-    class: 'pcie-check-dismiss', type: 'button', text: 'Dismiss',
-    'aria-label': 'Dismiss PCIe link result', hidden: true, dataset: { pcieCheckDismiss: key },
-    onClick: (event: Event) => { event.stopPropagation(); dismissPcieCheck(key); },
-  });
-  const row = el('div', { class: 'pcie-check-row', hidden: true, dataset: { pcieCheckRow: key } }, [result, dismiss]);
-  row.addEventListener('keydown', (event) => {
-    if ((event as KeyboardEvent).key !== 'Escape') return;
-    event.preventDefault();
-    dismissPcieCheck(key);
-  });
-  return row;
-}
-
-function pcieCheckSupplement(device: PcieCheckDeviceSource | null | undefined): HTMLElement[] {
-  if (!pcieCheckEligible(device)) return [];
-  const eligible = device as PcieCheckDeviceSource;
-  return [pcieCheckStatusRegion(eligible), pcieCheckResultRow(eligible)];
+function refreshPcieDriverPill(): void {
+  const container = pcieDriverContainer;
+  const ctx = pcieDriverContext;
+  const deviceKey = pcieDriverSession.deviceKey;
+  if (!container || !container.isConnected || !ctx || !deviceKey) return;
+  const state = ctx.store.get();
+  const device = state.devices.find((candidate) => dashboardDeviceKey(candidate) === deviceKey);
+  if (!device) return;
+  const lookup = pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers);
+  for (const card of container.querySelectorAll<HTMLElement>('.device-card[data-device-key]')) {
+    if (card.dataset.deviceKey !== deviceKey) continue;
+    const value = card.querySelector<HTMLElement>('.kv[data-label="VRAM"] .dashboard-vram-value');
+    if (!value) continue;
+    const existing = card.querySelector<HTMLElement>('.kv[data-label="VRAM"] .pcie-pill');
+    const next = pciePill(lookup, device.integrated === true, deviceKey);
+    if (existing && next) existing.replaceWith(next);
+    else if (existing) existing.remove();
+    else if (next) value.append(next);
+  }
 }
 
 type IntelDownloadStatus = { downloaded: boolean; sizeBytes: number | null };
@@ -1116,16 +999,11 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
     ]),
     el('div', { class: 'card-body kv-grid' }, [
       // ONE direct value span: the supporting-grid rule places every direct
-      // span of a .kv row in the same grid cell, so the name and its PCIe
-      // suffix must share a single wrapper instead of overlapping.
+      // span of a .kv row in the same grid cell. The GPU row is the name only;
+      // the PCIe pill lives in the VRAM row.
       el('div', { class: 'kv', 'data-label': 'GPU' }, [
-        el('span', { class: 'kv-gpu-identity' }, [
-          el('span', { class: 'kv-gpu-name', text: displayName }),
-          ...pcieNameSuffix(pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers), device.integrated === true),
-          ...pcieCheckLaunch(device),
-        ]),
+        el('span', { class: 'kv-gpu-name', text: displayName }),
       ]),
-      ...pcieCheckSupplement(device),
       ...(driverRow ? [driverRow] : []),
       el('div', { class: 'kv', 'data-label': 'Board Partner' }, [el('span', {
         class: aib ? undefined : 'text-unknown',
@@ -1145,8 +1023,8 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       })]),
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
-        el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
         el('span', { class: `chip rebar-pill rebar-pill-compact status-${rebar.level}`, text: rebar.label, title: rebar.title }),
+        pciePill(pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers), device.integrated === true, dashboardDeviceKey(device)),
       ])]),
       ...(sharedMemoryBytesOf(device, null) !== null
         ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(device, null))} GB` })])]
@@ -1155,19 +1033,40 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
   ]);
 }
 
-/** The inline PCIe suffix beside the GPU name, styled exactly like the CPU's
- *  live-frequency span (mono, accent, 650). An unread link is '-' on a
- *  discrete GPU and omitted on a proven integrated one; nothing is fabricated. */
-function pcieNameSuffix(lookup: PcieLookup, integrated: boolean): HTMLElement[] {
-  const text = formatPcieLink(lookup.link);
-  if (text) {
-    const description = pcieLinkTooltip(lookup.link) ?? text;
-    return [el('span', { class: 'kv-pcie-link', text, title: description, 'aria-label': description })];
+type PciePillModel = {
+  state: 'known' | 'unknown';
+  text: string;
+  tooltip: string;
+};
+
+/** Shared PCIe pill model for both GPU card branches and the in-place driver
+ *  refresh. Priority: a validated OS-snapshot link, then the one-shot driver
+ *  reply's current link (source only in the tooltip; maximum never shown),
+ *  then the neutral unknown pill. A proven integrated GPU omits the unknown
+ *  pill but still shows a validated known link. Nothing is fabricated. */
+function pciePillModel(lookup: PcieLookup, integrated: boolean, deviceKey: string | null = null): PciePillModel | null {
+  const osText = formatPcieLink(lookup.link);
+  if (osText) {
+    return { state: 'known', text: osText, tooltip: pcieLinkTooltip(lookup.link) ?? osText };
   }
-  // Neutral reason only: a join failure is never blamed on Windows, and no
-  // value is fabricated.
-  const unknown = pcieUnknownText(lookup.reason);
-  return integrated ? [] : [el('span', { class: 'kv-pcie-link', text: '@ PCIe -', title: unknown, 'aria-label': unknown })];
+  if (deviceKey !== null && pcieDriverSession.deviceKey === deviceKey && pcieDriverSession.link) {
+    const driverText = formatPcieDriverLink(pcieDriverSession.link);
+    if (driverText) {
+      return { state: 'known', text: driverText, tooltip: pcieDriverLinkTooltip(pcieDriverSession.link) ?? driverText };
+    }
+  }
+  return integrated ? null : { state: 'unknown', text: 'PCIe -', tooltip: pcieUnknownText(lookup.reason) };
+}
+
+function pciePill(lookup: PcieLookup, integrated: boolean, deviceKey: string | null = null): HTMLElement | null {
+  const model = pciePillModel(lookup, integrated, deviceKey);
+  if (!model) return null;
+  return el('span', {
+    class: `pcie-pill status-${model.state}`,
+    text: model.text,
+    title: model.tooltip,
+    'aria-label': model.tooltip,
+  });
 }
 
 function sharedMemoryBytesOf(
@@ -1352,15 +1251,15 @@ export const dashboardPage: Page = {
 
   render(container: HTMLElement, ctx: PageContext) {
     lastSig = currentSig(ctx);
-    pcieCheckContainer = container;
-    pcieCheckContext = ctx;
+    pcieDriverContainer = container;
+    pcieDriverContext = ctx;
     const s = ctx.store.get();
     // Dashboard is an inventory view in multi-GPU mode. Focus selection stays
     // on Tuning/Graphics; GPU cards, their numbers, the hero and the Live
     // Monitoring badge all come from ONE enumeration (pure/dashboard.ts).
     const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
     const dashboardDevices = gpuOrder.devices;
-    pcieCheckState.prune(dashboardDevices);
+    maybeStartPcieDriverCheck(dashboardDevices);
     const activeDashboardDevice = gpuOrder.selected;
     const activeDashboardKey = activeDashboardDevice ? dashboardDeviceKey(activeDashboardDevice) : null;
     const device = dashboardDevices[0] ?? null;
@@ -1498,13 +1397,8 @@ export const dashboardPage: Page = {
                 // and vendor rows, with every unavailable field honest.
                 el('div', { class: 'card-body kv-grid' }, [
                   el('div', { class: 'kv', 'data-label': 'GPU' }, [
-                    el('span', { class: 'kv-gpu-identity' }, [
-                      el('span', { class: 'kv-gpu-name', text: s.osGpu?.name ?? '-' }),
-                      ...pcieNameSuffix(pcieLinkLookupForIdentity(s.osGpu, s.sysinfo?.videoControllers), device?.integrated === true),
-                      ...pcieCheckLaunch(device),
-                    ]),
+                    el('span', { class: 'kv-gpu-name', text: s.osGpu?.name ?? '-' }),
                   ]),
-                  ...pcieCheckSupplement(device),
                   el('div', { class: 'kv', 'data-label': 'Board Partner' }, [
                     el('span', {
                       class: osAib ? undefined : 'text-unknown',
@@ -1527,8 +1421,8 @@ export const dashboardPage: Page = {
                   el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', { class: 'kv-clocks', text: dashboardGpuClocksText(firstSample) })]),
                   el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
                     el('span', { text: vramRowValue(s.vendorInfo?.vramBytes ?? s.osGpu?.vramBytes, null) }),
-                    el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
                     el('span', { class: `chip rebar-pill rebar-pill-compact status-${osRebar.level}`, text: osRebar.label, title: osRebar.title }),
+                    pciePill(pcieLinkLookupForIdentity(s.osGpu, s.sysinfo?.videoControllers), device?.integrated === true, device ? dashboardDeviceKey(device) : null),
                   ])]),
                   ...(sharedMemoryBytesOf(null, s.osGpu) !== null
                     ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(null, s.osGpu))} GB` })])]
@@ -1549,15 +1443,13 @@ export const dashboardPage: Page = {
         renderDashboardLastSessionCard(),
       ]),
     );
-    refreshPcieCheckDom();
   },
 
   leave() {
     clearIntelDriverNotices();
     clearLastSessionTimer();
-    pcieCheckState.clear();
-    pcieCheckContainer = null;
-    pcieCheckContext = null;
+    pcieDriverContainer = null;
+    pcieDriverContext = null;
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

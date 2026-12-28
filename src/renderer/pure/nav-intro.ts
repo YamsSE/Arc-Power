@@ -21,7 +21,7 @@ export interface NavIntroInput {
   hidden: boolean;
   /** The sidebar has a non-zero measured box. */
   navMeasured: boolean;
-  /** Sidebar is already at the compact (<=136 px) width. */
+  /** Sidebar is already at the compact (<=175 px) width. */
   compactSidebar?: boolean;
 }
 
