@@ -19,16 +19,20 @@ root `README.md` website link still point at the GitHub Pages host.
 
 ## Decision
 
-- Host the site as Vercel project `arc-power-website`: production deployments
-  publish `website/` from `main` with the pinned CLI
-  `npx --yes vercel@69.10.0 deploy --prod`.
+- Host the site as Vercel project `arc-power-website` with Root Directory
+  `website`: it is Git-linked to `YamsSE/Arc-Power` (production branch `main`,
+  preview deployments enabled), so pushes to `main` auto-deploy production and
+  other branches get preview deployments. Manual deploys use the pinned CLI
+  `npx --yes vercel@69.10.0 deploy --prod` from the repo/worktree root.
 - Make the apex `arcpower.xyz` the canonical host; `www.arcpower.xyz` returns
   a 308 redirect to the apex.
 - Point `og:url`, `og:image` and the `README.md` website link at the apex.
   Social previews use the stable absolute apex URLs because preview
   deployment URLs are per-deploy and may be protected or noindex.
 - Ignore local Vercel CLI link state with `.vercel/` in `.gitignore`.
-- The first cutover is CLI-only: no Vercel Git integration yet.
+- The first cutover was CLI-only; the project is now Git-linked to
+  `YamsSE/Arc-Power` (root directory `website`, production branch `main`,
+  preview deployments on).
 
 ## Alternatives Considered
 
@@ -36,8 +40,9 @@ root `README.md` website link still point at the GitHub Pages host.
   `arcpower.xyz` without a site.
 - **Both hosts without a canonical apex** - the same page stays reachable on
   two host names with no declared canonical host.
-- **Vercel Git integration or an Actions deploy workflow** - deferred; the
-  first cutover stays a manual pinned-CLI deploy.
+- **Vercel Git integration or an Actions deploy workflow** - initially
+  deferred; the Vercel Git integration is now linked (see Decision), GitHub
+  Actions is not used for deploys.
 
 ## Consequences
 
@@ -47,20 +52,30 @@ root `README.md` website link still point at the GitHub Pages host.
 - The page injects the Vercel Web Analytics and Speed Insights scripts via
   `/_vercel/*` paths; those paths are served only on Vercel, so the GitHub
   Pages copy 404s them harmlessly until `pages.yml` retires.
-- Production publishing is a manual CLI step until CI is added.
+- Production publishes automatically on pushes to `main` through the Vercel
+  Git integration; manual pinned-CLI deploys from the repo/worktree root
+  remain available.
 - `--force` domain moves require a human.
 
 ## Redeploy
 
-Start from any worktree that can check out `main` at the release to publish
-(the website directory is `website/` inside that worktree):
+The project's Root Directory is `website` and it is Git-linked to
+`YamsSE/Arc-Power`: pushes to `main` auto-deploy production and other
+branches get preview deployments.
+
+For a manual deploy, start from any worktree root (not `website/`) that can
+check out the release to publish:
 
 ```powershell
-git -C <worktree with main> switch main
-git -C <worktree with main> pull --ff-only
-npx --yes vercel@69.10.0 deploy --prod --yes --project arc-power-website --create-if-missing --cwd "<path to website dir>"
+git -C <worktree> switch main
+git -C <worktree> pull --ff-only
+npx --yes vercel@69.10.0 deploy --prod --yes --project arc-power-website --scope arc-power --cwd "<path to worktree root>"
 ```
 
-`.vercel/` link state is local to each directory and git-ignored, so a fresh
-worktree or clone is not linked; `--project arc-power-website` targets the
-project explicitly without it.
+Use `--dry` instead of `--prod --yes` to inspect the uploaded file list
+without deploying. `--cwd` must be the repo/worktree root because the
+project's Root Directory is `website`; passing the `website/` directory
+fails with `...\website\website does not exist`. `.vercel/` link state is
+local to each directory and git-ignored, so a fresh worktree or clone is not
+linked; `--project arc-power-website` targets the project explicitly without
+it.
