@@ -1,403 +1,287 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Arc Power 1.4.2 | Intel Arc GPU Control</title>
-  <meta name="description" content="Arc Power 1.4.2 for Intel Arc GPUs: Auto Tuning for B570 and B580, the Overlay Editor, and a UI refresh across the app.">
-  <meta property="og:title" content="Arc Power 1.4.2 | Intel Arc GPU Control">
-  <meta property="og:description" content="Tune and monitor Intel Arc GPUs with Arc Power 1.4.2: Auto Tuning for B570 and B580, the Overlay Editor, and one page grammar across the app.">
+  <title>Arc Power | Intel Arc GPU Control</title>
+  <meta name="description" content="Tune, monitor, record and light up your Intel Arc GPU from one clean Windows app.">
+  <meta property="og:title" content="Arc Power | Intel Arc GPU Control">
+  <meta property="og:description" content="Tune, monitor, record and light up your Intel Arc GPU from one clean Windows app.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://yamsse.github.io/Arc-Power/">
-  <meta property="og:image" content="https://yamsse.github.io/Arc-Power/assets/og.png?v=1.4.2">
+  <meta property="og:url" content="https://arcpower.xyz/">
+  <meta property="og:image" content="https://arcpower.xyz/assets/og.png?v=1.4.2">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta name="theme-color" content="#0a0d14">
+  <meta name="theme-color" content="#070A1C">
+  <link rel="canonical" href="https://arcpower.xyz/">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg?v=1.4.2">
   <link rel="alternate icon" type="image/png" href="assets/favicon.png?v=1.4.2">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css?v=1.4.2">
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 
-  <div class="bg-grid" aria-hidden="true"></div>
-  <div class="bg-glow bg-glow-a" aria-hidden="true"></div>
-  <div class="bg-glow bg-glow-b" aria-hidden="true"></div>
-
-  <!-- ============================== NAV ============================== -->
-  <nav class="nav" id="nav">
-    <a class="nav-brand" href="#top">
-      <img class="nav-logo" src="assets/ArcPowerIcon.png?v=1.4.2" alt="Arc Power logo" width="28" height="28">
-      <span class="nav-name">Arc&nbsp;Power</span>
-      <span class="nav-ver mono">1.4.2</span>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="#top" aria-label="Arc Power — home">
+      <img src="assets/ArcPowerIcon.png?v=1.4.2" width="24" height="24" alt="">
+      <span>Arc Power</span>
+      <span class="ver mono" aria-label="Version 1.4.2">1.4.2</span>
     </a>
-    <div class="nav-links" id="navLinks">
+    <nav class="links" aria-label="Sections">
       <a href="#features">Features</a>
       <a href="#gpus">Supported GPUs</a>
       <a href="#safety">Safety</a>
-      <a href="#requirements">Requirements</a>
-    </div>
-    <button class="nav-burger" id="navBurger" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="navLinks">
-      <span></span><span></span><span></span>
-    </button>
-    <div class="nav-actions">
-      <a class="btn btn-ghost" href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener" aria-label="Arc Power on GitHub">
-        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-        <span>GitHub</span>
+      <a href="https://github.com/YamsSE/Arc-Power/releases" target="_blank" rel="noopener">Changelog</a>
+    </nav>
+    <div class="bar-act">
+      <a class="icon-btn soc" href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener" aria-label="Arc Power on GitHub" title="GitHub">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
       </a>
-      <a class="btn btn-ghost" href="https://discord.gg/nXAjasHy6e" target="_blank" rel="noopener" aria-label="Join the Arc Power Discord">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M20.317 4.369a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg>
-        <span>Discord</span>
+      <a class="icon-btn soc" href="https://discord.gg/nXAjasHy6e" target="_blank" rel="noopener" aria-label="Join the Arc Power Discord" title="Discord">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.317 4.369a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg>
       </a>
-      <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener" aria-label="Download Arc Power">
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
+      <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
         <span>Download</span>
       </a>
+      <button class="icon-btn burger" id="burger" type="button" aria-label="Menu" aria-expanded="false" aria-controls="sheet">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg>
+      </button>
     </div>
-  </nav>
+  </div>
+  <div class="sheet" id="sheet" hidden>
+    <nav aria-label="Sections">
+      <a href="#features">Features</a>
+      <a href="#gpus">Supported GPUs</a>
+      <a href="#safety">Safety</a>
+      <a href="https://github.com/YamsSE/Arc-Power/releases" target="_blank" rel="noopener">Changelog</a>
+      <a href="#get">Download</a>
+    </nav>
+    <div class="soc-row">
+      <a href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://discord.gg/nXAjasHy6e" target="_blank" rel="noopener">Discord</a>
+    </div>
+  </div>
+</header>
 
-  <main id="top">
+<main id="main">
+  <section class="hero" id="top">
+    <div class="hero-copy">
+      <p class="eyebrow">Intel Arc · Windows 10 / 11 · x64</p>
+      <h1>Every Arc control,<br>in one window.</h1>
+      <p class="lede">Tune, monitor and record your Intel Arc GPU — every change read back from the driver.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary btn-lg" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
+          <span>Download 1.4.2 for Windows</span>
+        </a>
+        <a class="btn btn-quiet btn-lg" href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener">
+          <span>View source on GitHub</span>
+        </a>
+      </div>
+      <p class="meta">Free · Open source · Portable or installer · No third-party daemons</p>
+    </div>
 
-    <!-- ============================== HERO ============================== -->
-    <header class="hero">
-      <div class="hero-text">
-        <div class="hero-badge">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          Overclocking &amp; tuning for Intel Arc GPUs
-        </div>
-        <h1 class="hero-title">
-          Arc <span class="grad-text">Power</span>
-        </h1>
-        <p class="hero-sub">
-          One place to tune, monitor, and manage Intel Arc graphics. Arc Power 1.4.2 includes Auto Tuning for Arc B570 and B580 - one supervised run to a stable overclock and undervolt - and the Overlay Editor that previews layouts exactly as the in-game overlay draws them.
-        </p>
-        <div class="hero-actions">
-          <div class="hero-actions-row">
-            <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener">
-              View on GitHub
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5"/></svg>
-            </a>
-            <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
-              Download
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
-            </a>
-          </div>
-          <div class="hero-actions-row">
-            <a class="btn btn-ghost" href="https://discord.gg/nXAjasHy6e" target="_blank" rel="noopener" aria-label="Join the Arc Power Discord">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M20.317 4.369a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg>
-              Join the Discord
-            </a>
-            <a class="btn btn-ghost" href="#gpus">See supported GPUs</a>
-          </div>
-        </div>
-        <div class="hero-trust mono">
-          <span>Windows 10 / 11</span><i aria-hidden="true"></i>
-          <span>x64</span><i aria-hidden="true"></i>
-          <span>Open source</span><i aria-hidden="true"></i>
-          <span>Free</span>
-        </div>
+    <div class="shot">
+      <div class="tabs" role="tablist" aria-label="Arc Power 1.4.2 screens">
+        <button type="button" role="tab" id="tab-dashboard" aria-selected="true" aria-controls="hero-shot-panel" data-shot="dashboard">Dashboard</button>
+        <button type="button" role="tab" id="tab-tuning" aria-selected="false" aria-controls="hero-shot-panel" data-shot="tuning" tabindex="-1">Tuning</button>
+        <button type="button" role="tab" id="tab-profiles" aria-selected="false" aria-controls="hero-shot-panel" data-shot="profiles" tabindex="-1">Profiles</button>
+        <button type="button" role="tab" id="tab-overlay" aria-selected="false" aria-controls="hero-shot-panel" data-shot="overlay" tabindex="-1">Overlay</button>
       </div>
+      <figure role="tabpanel" aria-labelledby="tab-dashboard" id="hero-shot-panel">
+        <img id="hero-shot" src="assets/shots/classic-dashboard.png?v=1.4.2" width="1440" height="900" decoding="async" alt="Arc Power 1.4.2 Dashboard in the Arc Classic theme: the Live Monitoring card with GPU art on the left, a four-metric rail with GPU utilization selected, and one large GPU utilization graph on the right." fetchpriority="high">
+      </figure>
+    </div>
+  </section>
 
-      <div class="hero-card glass" aria-label="Live telemetry example">
-        <div class="card-head">
-          <div class="card-head-left">
-            <img src="assets/ArcPowerIcon.png?v=1.4.2" alt="" width="22" height="22">
-            <div>
-              <div class="card-title">Intel Arc A770</div>
-              <div class="card-sub mono">GPU 0 &middot; Alchemist</div>
-            </div>
-          </div>
-          <div class="live-chip mono"><span class="pulse-dot"></span>LIVE</div>
-        </div>
-        <div class="readouts">
-          <div class="readout">
-            <div class="readout-label mono">Core clock</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="core" data-target="2390" data-decimals="0" data-suffix="">0</span><span class="unit">MHz</span></div>
-          </div>
-          <div class="readout">
-            <div class="readout-label mono">Mem clock</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="mem" data-target="2187" data-decimals="0">0</span><span class="unit">MHz</span></div>
-          </div>
-          <div class="readout">
-            <div class="readout-label mono">Temp</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="temp" data-target="62" data-decimals="0" data-suffix="°">0</span><span class="unit">C</span></div>
-          </div>
-          <div class="readout">
-            <div class="readout-label mono">Fan</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="fan" data-target="1462" data-decimals="0">0</span><span class="unit">RPM</span></div>
-          </div>
-          <div class="readout">
-            <div class="readout-label mono">FPS</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="fps" data-target="118" data-decimals="0" data-min="62">0</span><span class="unit">fps</span></div>
-          </div>
-          <div class="readout">
-            <div class="readout-label mono">Power</div>
-            <div class="readout-val mono"><span class="js-anim" data-role="power" data-target="252" data-decimals="0">0</span><span class="unit">W</span></div>
-          </div>
-        </div>
-        <div class="power-block">
-          <div class="power-meta mono"><span>Power limit</span><span class="js-anim" data-role="pl" data-target="375" data-decimals="0">0</span><span>W</span></div>
-          <div class="power-track"><div class="power-fill" id="powerFill"></div><div class="power-marker" id="powerMarker"></div></div>
-          <div class="power-scale mono"><span id="powerMin">0</span><span id="powerMax">252</span><span class="power-ext" id="powerExt">375 W extended</span></div>
-        </div>
-        <div class="card-foot mono">
-          <span class="ok">&#10003;</span> apply read-back verified
-          <span class="ok">&#10003;</span> within device range
-        </div>
-      </div>
-    </header>
+  <section class="wrap section" id="features" aria-labelledby="features-title">
+    <div class="sec-head">
+      <p class="eyebrow">What's inside</p>
+      <h2 id="features-title">Four jobs, one utility.</h2>
+    </div>
 
-    <section class="wrap release-callout glass" aria-label="Version 1.4.2 release">
-      <div><span class="kicker mono">VERSION 1.4.2</span><h2>Auto Tuning and the Overlay Editor</h2>
-      <p>Auto Tuning finds a stable overclock and undervolt on Arc B570 and B580 in one supervised 60&nbsp;s run, and the Overlay Editor assembles and previews saved layouts with the HUD's own formatter. Dashboard, Graphics, Tuning and Overlay share one page grammar, and the 1.3.6 monitoring, localized Windows, and Unicode game-scan fixes are included.</p></div>
-      <a class="btn btn-primary" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">Latest published release</a>
-    </section>
+    <div class="group">
+      <div class="group-label">
+        <h3>New in 1.4.2</h3>
+        <p>What changed in the current release.</p>
+      </div>
+      <div class="gbody">
+      <ul class="items">
+        <li><span class="it-name">Auto Tune Result review</span><span class="it-desc">Finished runs stay unsaved, opening a Setting, Stock, Apply and Safer comparison.</span></li>
+        <li><span class="it-name">RGB lighting for the A770 Limited Edition</span><span class="it-desc">Native RGB for the A770 LE; ASRock and Acer via their app.</span></li>
+        <li><span class="it-name">Arc Classic and a new dock</span><span class="it-desc">Arc Classic is the default; Dark moves navigation to a bottom dock.</span></li>
+      </ul>
+      <figure class="gfig">
+        <img id="result-panel-shot" src="assets/shots/classic-result-panel.png?v=1.4.2" width="660" height="322" loading="lazy" decoding="async" alt="The Auto Tune Result panel in the Arc Classic theme: a table with Setting, Before test, Tested and Safer step columns for the VF curve and VRAM clock, a “Safer step not re-tested” note, and Apply tested, Apply safer step and Reset to Defaults buttons.">
+        <figcaption>Auto Tune Result — Setting, Before test, Tested, Safer step; 1.4.2 renderer preview, synthetic values.</figcaption>
+      </figure>
+      </div>
+    </div>
 
-    <!-- ============================== STATS ============================== -->
-    <section class="stats wrap" aria-label="Key numbers">
-      <div class="stat glass">
-        <div class="stat-num mono"><span class="js-count" data-target="375">0</span>W</div>
-        <div class="stat-label">Max power limit on Alchemist</div>
+    <div class="group">
+      <div class="group-label">
+        <h3>Tune</h3>
+        <p>Push clocks, power and voltage within what the GPU allows.</p>
       </div>
-      <div class="stat glass">
-        <div class="stat-num mono"><span class="js-count" data-target="3">0</span></div>
-        <div class="stat-label">GPU families - Alchemist, Battlemage &amp; Crescent Island</div>
-      </div>
-      <div class="stat glass">
-        <div class="stat-num mono"><span class="js-count" data-target="100">0</span>%</div>
-        <div class="stat-label">Applies verified by read-back</div>
-      </div>
-      <div class="stat glass">
-        <div class="stat-num mono"><span class="js-count" data-target="0">0</span></div>
-        <div class="stat-label">Third-party daemons</div>
-      </div>
-    </section>
+      <ul class="items">
+        <li><span class="it-name">Auto Tuning</span><span class="it-desc">A supervised 60-second run (B570/B580) finds a stable clock and VRAM offset.</span></li>
+        <li><span class="it-name">Tuning &amp; undervolting</span><span class="it-desc">Power limit, core offset, frequency or voltage lock; Alchemist to −200 mV.</span></li>
+        <li><span class="it-name">Extended range</span><span class="it-desc">Up to 375 W and 115 °C on Alchemist, after explicit confirmation.</span></li>
+        <li><span class="it-name">Fan control</span><span class="it-desc">Auto, curve or fixed fan with Driver, Quiet and Max presets.</span></li>
+        <li><span class="it-name">Graphics tuning</span><span class="it-desc">XeSS frame-gen override, frame sync, FPS limit and Low Latency.</span></li>
+      </ul>
+    </div>
 
-    <!-- ============================== FEATURES ============================== -->
-    <section class="wrap section" id="features">
-      <div class="section-head">
-        <span class="kicker mono">Key points</span>
-        <h2>Control, monitor, and manage<br>your Arc system</h2>
+    <div class="group">
+      <div class="group-label">
+        <h3>Watch</h3>
+        <p>Live numbers, on the dashboard or in a HUD you design.</p>
       </div>
-      <div class="feature-grid">
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 17.5a8.5 8.5 0 1 1 15.6 0"/><path d="m12 14 4.2-6"/><circle cx="12" cy="14" r="1.5"/></svg>
-          </div>
-          <h3>Auto Tuning</h3>
-          <p>On B570 and B580, one 60&nbsp;s run finds a stable overclock and undervolt - power limit, a <strong>+30&nbsp;mV</strong> offset, core in 25&nbsp;MHz steps to <strong>+175&nbsp;MHz</strong>, then VRAM in 25&nbsp;MHz steps to 2500&nbsp;MHz. Every apply is journalled and verified by read-back; an elevated packaged build is required.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-          </div>
-          <h3>Overlay Editor</h3>
-          <p>New in 1.4.0: one place for the renderer, your saved layouts and the metrics, with a live preview built from the same formatter the in-game overlay uses. Layouts are assembled from up to 12 rows of 32 stats with per-row alignment and an 8&nbsp;px grid, and anything saved before this release opens as the old six-line stack and migrates on first save. The overlay itself stays click-through and always-on-top - clocks, temperatures, FPS with 1% Low / 99% FPS percentiles, a frametime polyline, optional CPU/GPU chip labels, Celsius or Fahrenheit, and configurable hotkey, position, size, colors, background and polling rate.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17h4l2-5 3 9 3-13 2 6h4"/></svg>
-          </div>
-          <h3>Tuning &amp; undervolting</h3>
-          <p>Power limit (W), core frequency offset (MHz) or a frequency&nbsp;+&nbsp;voltage lock, plus Alchemist undervolting with a negative voltage offset bounded to <strong>-200&nbsp;mV</strong>. Controls are applied through Intel's documented APIs with read-back verification, a warranty-waiver gate and sub-second applies. Expert controls (VRAM frequency, custom VF curves) appear only when your GPU reports them.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.5 22 19 10.5h-6.5L13 2Z"/></svg>
-          </div>
-          <h3>Extended range</h3>
-          <p>On Alchemist, power limits up to <strong>375&nbsp;W</strong> and temperature limits up to <strong>115&nbsp;&deg;C</strong> - above 252&nbsp;W through the Level Zero sysman power pair (sustained + burst written together), values above the app-verified 375&nbsp;W ceiling refused honestly, never clamped. Elevation prompt + explicit confirm required.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="13" rx="2"/><path d="m10 9 5 2.5-5 2.5V9Z"/></svg>
-          </div>
-          <h3>Graphics tuning</h3>
-          <p>XeSS Frame Generation override (2x/3x/4x), frame synchronization, an FPS limit (30-300) and Low Latency (Off/On/On+Boost) - applied through Intel's documented 3D-feature API on the dedicated Graphics page, with an IGS-style Display view (scaling mode, quantization range, display info).</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path d="m9 15 6-6M9 9h6v6"/></svg>
-          </div>
-          <h3>Arc Image Sharpening</h3>
-          <p>Adjust global and per-game strength with a 0–100% slider. Launch the game from its Arc Power profile to load the bundled in-game runtime, then change strength while playing. No RTSS dependency, game-folder changes, or runtime download. Verified on a B580 with DX11 and Expedition 33 in DX12; other APIs and games remain unverified.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 8h4v4H7zM13 8h4v6h-4"/></svg>
-          </div>
-          <h3>Arc Super Resolution</h3>
-          <p>Enlarge a smaller windowed game to your display with the smoother thumbnail path and improved mouse handling. Alt-Tab restores its normal window. ASR and sharpening have separate switches and work independently or together, with global controls and Apply feedback in Advanced Overlay.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2"/><path d="M9.6 4.6A2 2 0 1 1 11 8H2"/><path d="M12.6 19.4A2 2 0 1 0 14 16H2"/></svg>
-          </div>
-          <h3>Fan control</h3>
-          <p>Auto, curve and fixed modes - Fixed verified on Alchemist - with an interactive SVG curve editor, hover/drag readouts and adaptive presets (Driver Curve / Quiet / Max) derived from the driver's own curve. Read-only on boards that don't expose control.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17 8 12l4 4 8-9"/><path d="M15 7h5v5"/></svg>
-          </div>
-          <h3>Live telemetry</h3>
-          <p>Clocks, temperatures, power from GPU energy counters, fan RPM, utilization and throttle reasons - plus native RTSS FPS and frametime values (with a DXGI fallback), VRAM usage, and a CPU card with RAM type, cache readouts and CPU power on Intel and AMD, as readouts and rolling graphs.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9v6l5-3-5-3Z"/></svg>
-          </div>
-          <h3>Recording &amp; Instant Replay</h3>
-          <p>Capture video and save replay clips with configurable encoders and CBR, VBR, CQP or ICQ rate control. A global Start / stop recording hotkey works from any window.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M5 8l7-5 7 5M5 8v13M19 8v13"/><path d="M8 21h8"/></svg>
-          </div>
-          <h3>Profiles &amp; logon apply</h3>
-          <p>Save, load, rename and delete named profiles, and apply one silently at every logon - elevated through a scheduled task on the installed build - with a safe default fallback.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></svg>
-          </div>
-          <h3>Reversible tweaks</h3>
-          <p>Registry hacks - MPO disable, HAGS and more - with one-click Enable / Disable / Revert, per-step verified writes and honest per-step reporting.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>
-          </div>
-          <h3>Multi-GPU</h3>
-          <p>Choose which Intel Arc GPU to control on systems with several. The selection persists and drives the dashboard, tuning, telemetry, waiver and boot/tray applies.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>
-          </div>
-          <h3>UI themes</h3>
-          <p>Five hand-tuned themes - Dark Steel, Midnight, Arctic Light, Red and Yellow - selectable in Settings and remembered across restarts, applied at boot.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v10m0 0 4-4m-4 4-4-4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
-          </div>
-          <h3>Installer &amp; packaging</h3>
-          <p>Shipped as a portable EXE and a proper installer. Distributed builds request administrator access so hardware-control and logon applies have the access they need.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/><path d="M7 2v4M17 2v4"/></svg>
-          </div>
-          <h3>Intel Driver Library</h3>
-          <p>Browse available Intel Arc and Arc Pro driver versions, review release details, and manage downloaded installers.</p>
-        </article>
-      </div>
-    </section>
+      <ul class="items">
+        <li><span class="it-name">Live telemetry</span><span class="it-desc">GPU art, a four-metric rail and one large graph — live.</span></li>
+        <li><span class="it-name">Overlay Editor</span><span class="it-desc">Build in-game HUD layouts from live stats, no external tools.</span></li>
+      </ul>
+    </div>
 
-    <!-- ============================== SUPPORTED GPUS ============================== -->
-    <section class="wrap section" id="gpus">
-      <div class="section-head">
-        <span class="kicker mono">Hardware</span>
-        <h2>Supported GPUs</h2>
-        <p class="section-sub">Limits, ranges, steps, and units come from the selected GPU and driver. Arc Power shows only the controls your device supports.</p>
+    <div class="group">
+      <div class="group-label">
+        <h3>Play</h3>
+        <p>Sharper, larger, lit and captured, without leaving the app.</p>
       </div>
-      <div class="gpu-table glass reveal">
-        <div class="gpu-row gpu-head mono">
-          <span>GPU</span><span>Family</span><span>Status</span>
-        </div>
-        <div class="gpu-row">
-          <span class="gpu-name"><img src="assets/ArcPowerIcon.png?v=1.4.2" alt="" width="18" height="18">Arc A3 / A5 / A7 series</span>
-          <span>Alchemist</span>
-          <span class="chip chip-ok">Verified<span class="chip-sub">- Working</span></span>
-        </div>
-        <div class="gpu-row">
-          <span class="gpu-name"><img src="assets/ArcPowerIcon.png?v=1.4.2" alt="" width="18" height="18">Arc B580 / B570</span>
-          <span>Battlemage</span>
-          <span class="chip chip-ok">Verified<span class="chip-sub">- Working</span></span>
-        </div>
-        <div class="gpu-row">
-          <span class="gpu-name"><img src="assets/ArcPowerIcon.png?v=1.4.2" alt="" width="18" height="18">Arc Pro</span>
-          <span>Alchemist, Battlemage &amp; Crescent Island</span>
-          <span class="chip chip-ok">Verified<span class="chip-sub">- Tweaks &amp; Telemetry only</span></span>
-        </div>
-        <div class="gpu-row">
-          <span class="gpu-name"><img src="assets/ArcPowerIcon.png?v=1.4.2" alt="" width="18" height="18">Arc iGPU</span>
-          <span>Alchemist, Battlemage &amp; Crescent Island</span>
-          <span class="chip chip-ok">Verified<span class="chip-sub">- Tweaks &amp; Telemetry only</span></span>
-        </div>
-      </div>
-    </section>
+      <ul class="items">
+        <li><span class="it-name">Arc Image Sharpening</span><span class="it-desc">0–100% sharpening, global or per game, with no RTSS or game edits.</span></li>
+        <li><span class="it-name">Arc Super Resolution</span><span class="it-desc">Upscale windowed games to your display, independent of sharpening.</span></li>
+        <li><span class="it-name">Recording &amp; Instant Replay</span><span class="it-desc">Record or replay clips from a hotkey, with QSV and B-frames.</span></li>
+        <li><span class="it-name">RGB lighting</span><span class="it-desc">Native RGB for the A770 LE; ASRock and Acer via their app.</span></li>
+      </ul>
+    </div>
 
-    <!-- ============================== SAFETY ============================== -->
-    <section class="wrap section" id="safety">
-      <div class="section-head">
-        <span class="kicker mono">Honesty by design</span>
-        <h2>Overclocking that respects<br>your hardware</h2>
+    <div class="group">
+      <div class="group-label">
+        <h3>Day to day</h3>
+        <p>Set it once; it stays applied.</p>
       </div>
-      <div class="safety-grid">
-        <article class="card glass reveal">
-          <div class="card-num mono">01</div>
-          <h3>Clamped ranges</h3>
-          <p>Values are bounded to the device-reported minimums and maximums in both the UI and the backend. Arc Power never overrides driver-level ceilings.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-num mono">02</div>
-          <h3>Verified read-backs</h3>
-          <p>Every apply is confirmed by reading the value back from the driver - including a delayed re-read - so a setter that "succeeds" silently never counts as applied. For custom VF curves, B580 behavior still needs successful hardware verification against IGS.</p>
-        </article>
-        <article class="card glass reveal">
-          <div class="card-num mono">03</div>
-          <h3>Honest refusals</h3>
-          <p>When the driver refuses, you get a truthful per-control error with a message you can act on - never a silent failure or a fake success state.</p>
-        </article>
-      </div>
-    </section>
+      <ul class="items">
+        <li><span class="it-name">Profiles &amp; logon apply</span><span class="it-desc">Named profiles that re-apply themselves at logon.</span></li>
+        <li><span class="it-name">Reversible tweaks</span><span class="it-desc">Tweaks such as MPO and HAGS, with one-click Enable, Disable or Revert.</span></li>
+        <li><span class="it-name">Multi-GPU</span><span class="it-desc">Pick which Arc GPU to drive on multi-GPU systems.</span></li>
+        <li><span class="it-name">Collapsible cards</span><span class="it-desc">Cards collapse and remember their state.</span></li>
+        <li><span class="it-name">UI themes</span><span class="it-desc">Six palettes — Dark adds a floating dock; preview five below.</span></li>
+        <li><span class="it-name">Intel Driver Library</span><span class="it-desc">Browse, read release notes and manage Arc driver installers.</span></li>
+              </ul>
+    </div>
+  </section>
 
-    <!-- ============================== REQUIREMENTS ============================== -->
-    <section class="wrap section" id="requirements">
-      <div class="section-head">
-        <span class="kicker mono">Before you start</span>
-        <h2>Requirements</h2>
-      </div>
-      <div class="req-grid">
-        <div class="req glass reveal">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8M12 18v3"/></svg>
-          <div><h3>Windows 10 / 11</h3><p>x64 only</p></div>
-        </div>
-        <div class="req glass reveal">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2"/><path d="m15 10 3 3-3 3M7 10l-1 2 1 2"/></svg>
-          <div><h3>Intel Arc GPU</h3><p>with the Intel graphics driver installed</p></div>
-        </div>
-      </div>
-    </section>
+  <section class="wrap section" id="gpus" aria-labelledby="gpus-title">
+    <div class="sec-head">
+      <p class="eyebrow">Hardware</p>
+      <h2 id="gpus-title">Supported GPUs</h2>
+      <p class="sec-sub">Ranges and steps follow your GPU and driver; only supported controls appear.</p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <caption>Intel Arc GPU families supported by Arc Power and the scope of what is verified on each</caption>
+        <thead><tr><th scope="col">GPU</th><th scope="col">Family</th><th scope="col">Verified scope</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Arc A3 / A5 / A7 series</th><td class="fam" data-label="Family">Alchemist</td><td data-label="Status"><span class="chip">Verified · Working</span></td></tr>
+          <tr><th scope="row">Arc B580 / B570</th><td class="fam" data-label="Family">Battlemage</td><td data-label="Status"><span class="chip">Verified · Working</span></td></tr>
+          <tr><th scope="row">Arc Pro</th><td class="fam" data-label="Family">Alchemist, Battlemage &amp; Crescent Island</td><td data-label="Status"><span class="chip partial">Verified · Tweaks &amp; telemetry only</span></td></tr>
+          <tr><th scope="row">Arc iGPU</th><td class="fam" data-label="Family">Alchemist, Battlemage &amp; Crescent Island</td><td data-label="Status"><span class="chip partial">Verified · Tweaks &amp; telemetry only</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
-  </main>
+  <section class="wrap section" id="safety" aria-labelledby="safety-title">
+    <div class="sec-head">
+      <p class="eyebrow">Safety</p>
+      <h2 id="safety-title">Overclocking that respects your hardware.</h2>
+    </div>
+    <ul class="safety-list">
+      <li><span class="n">01</span><h3>Bounded ranges</h3><p>Limits are bounded to device-reported ranges in UI and backend; ceilings are never overridden.</p></li>
+      <li><span class="n">02</span><h3>Verified read-backs</h3><p>Every apply is read back, including a delayed re-read; silent failures never count.</p></li>
+      <li><span class="n">03</span><h3>Honest refusals</h3><p>When the driver says no, you get a plain per-control error — no fake success.</p></li>
+    </ul>
+  </section>
 
-  <!-- ============================== FOOTER ============================== -->
-  <footer class="footer">
-    <div class="wrap footer-inner">
-      <div class="footer-brand">
-        <img src="assets/ArcPowerIcon.png?v=1.4.2" alt="Arc Power logo" width="36" height="36">
+  <section class="wrap" id="get" aria-labelledby="get-title">
+    <div class="get">
+      <div class="get-in">
         <div>
-          <div class="footer-name">Arc Power</div>
-          <div class="footer-tag">Overclocking &amp; tuning for Intel Arc GPUs</div>
+          <h2 id="get-title">Get Arc Power 1.4.2</h2>
+          <p>Windows 10 / 11, x64 · Intel Arc GPU with the Intel graphics driver installed</p>
+        </div>
+        <div class="get-act">
+          <a class="btn btn-primary btn-lg" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
+            <span>Download for Windows</span>
+          </a>
+          <a class="tlink" href="https://github.com/YamsSE/Arc-Power/releases" target="_blank" rel="noopener">Release notes <span aria-hidden="true">→</span></a>
         </div>
       </div>
-      <div class="footer-links">
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div class="foot-brand">
+        <a class="brand" href="#top"><img src="assets/ArcPowerIcon.png?v=1.4.2" width="24" height="24" loading="lazy" decoding="async" alt=""><span>Arc Power</span></a>
+        <p>Overclocking &amp; tuning for Intel Arc GPUs on Windows.</p>
+        <div class="themes" role="group" aria-label="Preview the app's 1.4.2 UI themes on this page">
+          <button class="sw" type="button" data-set-theme="classic" aria-pressed="true" style="--sw:#070A1C;--swa:#8EA2FF"><i></i>Arc Classic</button>
+          <button class="sw" type="button" data-set-theme="midnight" aria-pressed="false" style="--sw:#0b1020;--swa:#6fd2ff"><i></i>Midnight</button>
+          <button class="sw" type="button" data-set-theme="light" aria-pressed="false" style="--sw:#f2f4f8;--swa:#0a7cc2"><i></i>Arctic Light</button>
+          <button class="sw" type="button" data-set-theme="red" aria-pressed="false" style="--sw:#1a0d10;--swa:#ff6b6b"><i></i>Red</button>
+          <button class="sw" type="button" data-set-theme="yellow" aria-pressed="false" style="--sw:#1a1608;--swa:#ffd166"><i></i>Yellow</button>
+        </div>
+      </div>
+      <div>
+        <h3>Product</h3>
+        <a href="#features">Features</a>
+        <a href="#gpus">Supported GPUs</a>
+        <a href="#safety">Safety</a>
+        <a href="#get">Download</a>
+      </div>
+      <div>
+        <h3>Community</h3>
         <a href="https://github.com/YamsSE/Arc-Power" target="_blank" rel="noopener">GitHub repository</a>
-        <a href="https://github.com/YamsSE/Arc-Power#readme" target="_blank" rel="noopener">Documentation</a>
+        <a href="https://discord.gg/nXAjasHy6e" target="_blank" rel="noopener">Discord</a>
         <a href="https://github.com/YamsSE/Arc-Power/issues" target="_blank" rel="noopener">Report an issue</a>
+        <a href="https://ko-fi.com/arcpower" target="_blank" rel="noopener">Support on Ko-fi</a>
+      </div>
+      <div>
+        <h3>Docs</h3>
+        <a href="https://github.com/YamsSE/Arc-Power#readme" target="_blank" rel="noopener">Documentation</a>
+        <a href="https://github.com/YamsSE/Arc-Power/releases" target="_blank" rel="noopener">Releases &amp; changelog</a>
       </div>
     </div>
-    <div class="wrap footer-legal">
+    <div class="legal">
       <p>Overclocking voids warranties and can damage hardware. Arc Power respects the ranges Intel reports and never overrides driver-level ceilings; use the extended range at your own risk.</p>
-      <p>This project is not affiliated with or endorsed by Intel Corporation. Built on Intel's Graphics Control Library (IGCL), running on Tauri 2 with WebView2.</p>
+      <p>Not affiliated with or endorsed by Intel Corporation. Built on Intel's Graphics Control Library (IGCL), running on Tauri 2 with WebView2.</p>
+      <p>Interface images: Arc Power 1.4.2 renderer preview with fixture data (Option I monitoring, plus the upcoming Dashboard PCIe link pill not yet in shipped 1.4.2); the hero screenshot and Auto Tune Result panel follow the preview theme you select (Arc Classic, Midnight, Arctic Light, Red or Yellow). Auto Tune Result values are synthetic.</p>
     </div>
-  </footer>
+  </div>
+</footer>
 
-  <script src="script.js"></script>
+<a class="mbar" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
+  <span>Download for Windows</span>
+</a>
+
+<script src="script.js?v=1.4.2"></script>
+  <!-- Vercel Speed Insights -->
+  <script>
+    window.si = window.si || function () { (window.siq = window.siq || []).push(arguments); };
+  </script>
+  <script defer src="/_vercel/speed-insights/script.js"></script>
+  <!-- Vercel Web Analytics -->
+  <script>
+    window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
+  </script>
+  <script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>

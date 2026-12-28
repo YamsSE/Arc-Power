@@ -125,7 +125,7 @@ For diagnostics, enable Log to file in Settings. Telemetry logs are saved in you
 
 - [Download Arc Power](https://github.com/YamsSE/Arc-Power/releases)
 - [Feature and safety details](docs/features.md)
-- [Website](https://yamsse.github.io/Arc-Power/)
+- [Website](https://arcpower.xyz/)
 - [License](LICENSE)
 - [Third-party notices](THIRD_PARTY_NOTICES.txt)
 
