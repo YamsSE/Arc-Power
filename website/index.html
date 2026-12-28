@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Arc Power 1.4.2 | Intel Arc GPU Control</title>
-  <meta name="description" content="Arc Power 1.4.2 for Intel Arc GPUs: Auto Tuning for B570 and B580, the Overlay Editor, and a UI refresh across the app.">
-  <meta property="og:title" content="Arc Power 1.4.2 | Intel Arc GPU Control">
-  <meta property="og:description" content="Tune and monitor Intel Arc GPUs with Arc Power 1.4.2: Auto Tuning for B570 and B580, the Overlay Editor, and one page grammar across the app.">
+  <title>Arc Power | Intel Arc GPU Control</title>
+  <meta name="description" content="Tune, monitor, record and light up your Intel Arc GPU from one clean Windows app.">
+  <meta property="og:title" content="Arc Power | Intel Arc GPU Control">
+  <meta property="og:description" content="Tune, monitor, record and light up your Intel Arc GPU from one clean Windows app.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://arcpower.xyz/">
   <meta property="og:image" content="https://arcpower.xyz/assets/og.png?v=1.4.2">
@@ -69,7 +69,7 @@
     <div class="hero-copy">
       <p class="eyebrow">Intel Arc · Windows 10 / 11 · x64</p>
       <h1>Every Arc control,<br>in one window.</h1>
-      <p class="lede">Arc Power tunes, monitors and records your Intel Arc GPU — and reads every change back from the driver to confirm it applied.</p>
+      <p class="lede">Tune, monitor and record your Intel Arc GPU — every change read back from the driver.</p>
       <div class="cta-row">
         <a class="btn btn-primary btn-lg" href="https://github.com/YamsSE/Arc-Power/releases/latest" target="_blank" rel="noopener">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5V11m0 0 3.5-3.5M8 11 4.5 7.5"/><path d="M2.5 13.5h11"/></svg>
@@ -108,13 +108,13 @@
       </div>
       <div class="gbody">
       <ul class="items">
-        <li><span class="it-name">Auto Tune Result review</span><span class="it-desc">A finished run stays unsaved and opens a Setting, Stock, Apply and Safe comparison: apply the tested result, take one step safer, or dismiss.</span></li>
-        <li><span class="it-name">RGB lighting for the A770 Limited Edition</span><span class="it-desc">Native USB-HID RGB controls, profiles and startup lighting on Intel's Arc A770 LE; ASRock and Acer cards get a launch shortcut for their vendor app.</span></li>
-        <li><span class="it-name">Arc Classic and a new dock</span><span class="it-desc">Arc Classic is the new default theme with the classic sidebar; Dark moves navigation to a floating bottom dock. Cards now collapse and remember their state.</span></li>
+        <li><span class="it-name">Auto Tune Result review</span><span class="it-desc">Finished runs stay unsaved and open a Setting, Stock, Apply and Safer comparison.</span></li>
+        <li><span class="it-name">RGB lighting for the A770 Limited Edition</span><span class="it-desc">Native RGB controls on the A770 LE; ASRock and Acer get a vendor-app shortcut.</span></li>
+        <li><span class="it-name">Arc Classic and a new dock</span><span class="it-desc">Arc Classic is the new default theme; Dark moves navigation to a bottom dock.</span></li>
       </ul>
       <figure class="gfig">
         <img src="assets/shots/result-panel.png?v=1.4.2" width="660" height="322" loading="lazy" decoding="async" alt="The Auto Tune Result panel: a table with Setting, Before test, Tested and Safer step columns for the VF curve and VRAM clock, a “Safer step not re-tested” note, and Apply tested, Apply safer step and Reset to Defaults buttons.">
-        <figcaption>Auto Tune Result — Setting, Before test, Tested, Safer step. 1.4.2 renderer preview, synthetic values.</figcaption>
+        <figcaption>Auto Tune Result — Setting, Before test, Tested, Safer step; 1.4.2 renderer preview, synthetic values.</figcaption>
       </figure>
       </div>
     </div>
@@ -125,11 +125,11 @@
         <p>Push clocks, power and voltage within what the GPU allows.</p>
       </div>
       <ul class="items">
-        <li><span class="it-name">Auto Tuning</span><span class="it-desc">One supervised 60 s run on Arc B570 and B580 finds a stable clock and VRAM offset. Every apply is journalled and read back before you choose to keep it.</span></li>
-        <li><span class="it-name">Tuning &amp; undervolting</span><span class="it-desc">Power limit in watts, core offset in MHz or a frequency + voltage lock. Alchemist undervolting down to −200 mV.</span></li>
-        <li><span class="it-name">Extended range</span><span class="it-desc">On Alchemist: up to 375 W and 115 °C after an explicit confirmation. Values past the verified ceiling are refused, never clamped.</span></li>
-        <li><span class="it-name">Fan control</span><span class="it-desc">Auto, curve or fixed, with a draggable curve editor and Driver, Quiet and Max presets.</span></li>
-        <li><span class="it-name">Graphics tuning</span><span class="it-desc">XeSS Frame Generation override (2×, 3×, 4×), frame sync, an FPS limit and Low Latency on the Graphics page.</span></li>
+        <li><span class="it-name">Auto Tuning</span><span class="it-desc">A supervised 60-second run finds a stable clock and VRAM offset.</span></li>
+        <li><span class="it-name">Tuning &amp; undervolting</span><span class="it-desc">Power limit, core offset, frequency or voltage lock, down to −200 mV.</span></li>
+        <li><span class="it-name">Extended range</span><span class="it-desc">Up to 375 W and 115 °C on Alchemist, after explicit confirmation.</span></li>
+        <li><span class="it-name">Fan control</span><span class="it-desc">Auto, curve or fixed fan with Driver, Quiet and Max presets.</span></li>
+        <li><span class="it-name">Graphics tuning</span><span class="it-desc">XeSS frame-gen override, frame sync, FPS limit and Low Latency.</span></li>
       </ul>
     </div>
 
@@ -139,8 +139,8 @@
         <p>Live numbers, on the dashboard or in a HUD you design.</p>
       </div>
       <ul class="items">
-        <li><span class="it-name">Live telemetry</span><span class="it-desc">GPU art, a four-metric rail and one large graph: pick utilization, temperature, power or VRAM in the rail and the graph follows. Fan RPM, throttle reasons, FPS and a CPU card sit below.</span></li>
-        <li><span class="it-name">Overlay Editor</span><span class="it-desc">Assemble layouts from up to 12 rows of stats, previewed by the same formatter the in-game HUD draws with.</span></li>
+        <li><span class="it-name">Live telemetry</span><span class="it-desc">GPU art, a four-metric rail and one large graph — live.</span></li>
+        <li><span class="it-name">Overlay Editor</span><span class="it-desc">Build in-game HUD layouts from live stats, no external tools.</span></li>
       </ul>
     </div>
 
@@ -150,10 +150,10 @@
         <p>Sharper, larger, lit and captured, without leaving the app.</p>
       </div>
       <ul class="items">
-        <li><span class="it-name">Arc Image Sharpening</span><span class="it-desc">0–100% strength, global or per game, adjustable while you play. No RTSS and no game-folder edits.</span></li>
-        <li><span class="it-name">Arc Super Resolution</span><span class="it-desc">Enlarge a windowed game to your display, with its own switch, independent of sharpening.</span></li>
-        <li><span class="it-name">Recording &amp; Instant Replay</span><span class="it-desc">Capture video or save a replay clip with CBR, VBR, CQP or ICQ from a global hotkey; QSV adds target usage, keyframes and B-frames.</span></li>
-        <li><span class="it-name">RGB lighting</span><span class="it-desc">Native USB-HID RGB controls, profiles and startup lighting on the Arc A770 Limited Edition; ASRock and Acer cards get a vendor-app shortcut.</span></li>
+        <li><span class="it-name">Arc Image Sharpening</span><span class="it-desc">0–100% sharpening, global or per game, with no RTSS or game edits.</span></li>
+        <li><span class="it-name">Arc Super Resolution</span><span class="it-desc">Upscale windowed games to your display, independent of sharpening.</span></li>
+        <li><span class="it-name">Recording &amp; Instant Replay</span><span class="it-desc">Record or replay clips from a hotkey, with QSV and B-frames.</span></li>
+        <li><span class="it-name">RGB lighting</span><span class="it-desc">Native RGB for the A770 Limited Edition; ASRock and Acer via their app.</span></li>
       </ul>
     </div>
 
@@ -163,12 +163,12 @@
         <p>Set it once; it stays applied.</p>
       </div>
       <ul class="items">
-        <li><span class="it-name">Profiles &amp; logon apply</span><span class="it-desc">Save named profiles and apply one silently at every logon, with a safe default fallback.</span></li>
-        <li><span class="it-name">Reversible tweaks</span><span class="it-desc">Registry options such as MPO and HAGS with one-click Enable, Disable or Revert and per-step verification.</span></li>
-        <li><span class="it-name">Multi-GPU</span><span class="it-desc">Choose which Intel Arc GPU to drive on multi-GPU systems; the choice sticks across pages and boot.</span></li>
-        <li><span class="it-name">Collapsible cards</span><span class="it-desc">Monitoring, Profiles, Arc Sleep and Graphics cards collapse and remember their state while live data keeps running.</span></li>
-        <li><span class="it-name">UI themes</span><span class="it-desc">Arc Classic (default), Dark, Midnight, Light, Red and Yellow — Dark adds a floating bottom dock. Preview the palettes at the foot of this page.</span></li>
-        <li><span class="it-name">Intel Driver Library</span><span class="it-desc">Browse Intel Arc and Arc Pro driver versions, read release details and manage downloaded installers.</span></li>
+        <li><span class="it-name">Profiles &amp; logon apply</span><span class="it-desc">Named profiles that re-apply themselves at logon.</span></li>
+        <li><span class="it-name">Reversible tweaks</span><span class="it-desc">MPO and HAGS, with one-click Enable, Disable or Revert.</span></li>
+        <li><span class="it-name">Multi-GPU</span><span class="it-desc">Pick which Arc GPU to drive on multi-GPU systems.</span></li>
+        <li><span class="it-name">Collapsible cards</span><span class="it-desc">Cards collapse and remember their state.</span></li>
+        <li><span class="it-name">UI themes</span><span class="it-desc">Six palettes — Dark adds a floating dock; preview five at the foot.</span></li>
+        <li><span class="it-name">Intel Driver Library</span><span class="it-desc">Browse, read release notes and manage Arc driver installers.</span></li>
               </ul>
     </div>
   </section>
@@ -177,7 +177,7 @@
     <div class="sec-head">
       <p class="eyebrow">Hardware</p>
       <h2 id="gpus-title">Supported GPUs</h2>
-      <p class="sec-sub">Ranges, steps and units come from the selected GPU and driver. Arc Power shows only the controls your device supports.</p>
+      <p class="sec-sub">Ranges and steps follow your GPU and driver; only supported controls appear.</p>
     </div>
     <div class="table-wrap">
       <table>
@@ -199,9 +199,9 @@
       <h2 id="safety-title">Overclocking that respects your hardware.</h2>
     </div>
     <ul class="safety-list">
-      <li><span class="n">01</span><h3>Clamped ranges</h3><p>Limits are bounded to what the device reports, in the UI and in the backend. Driver ceilings are never overridden.</p></li>
-      <li><span class="n">02</span><h3>Verified read-backs</h3><p>Every apply is read back from the driver, including a delayed re-read, so a silent failure never counts as applied.</p></li>
-      <li><span class="n">03</span><h3>Honest refusals</h3><p>When the driver says no, you get a plain per-control error. No fake success states, ever.</p></li>
+      <li><span class="n">01</span><h3>Clamped ranges</h3><p>Limits are clamped to device-reported ranges in UI and backend; ceilings are never overridden.</p></li>
+      <li><span class="n">02</span><h3>Verified read-backs</h3><p>Every apply is read back, including a delayed re-read; silent failures never count.</p></li>
+      <li><span class="n">03</span><h3>Honest refusals</h3><p>When the driver says no, you get a plain per-control error — no fake success.</p></li>
     </ul>
   </section>
 
