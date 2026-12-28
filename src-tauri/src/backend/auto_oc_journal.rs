@@ -2325,6 +2325,7 @@ mod tests {
                     fan: tuning_recovery::FanSupport::Unsupported,
                     vf: tuning_recovery::VfDefault::Unsupported,
                     oc_supported: false,
+                    a380_stock_power: None,
                 },
                 state: self.stock.clone(),
             })

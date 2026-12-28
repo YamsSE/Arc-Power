@@ -18,12 +18,20 @@
   --accent-strong: #6478FF;
   --accent-rgb: 142, 162, 255;
   --accent-soft: rgba(var(--accent-rgb), 0.13);
+  --selected-bg: color-mix(in srgb, var(--accent) 14%, var(--bg-elev));
+  --selected-border: var(--accent);
+  --selected-text: var(--accent);
+  --selected-marker: var(--accent);
   --brand-highlight: #B9C4FF;
   --on-accent: #0B102A;
   --success: #34d399;
   --warn: #fbbf24;
   --error: #f87171;
   --danger: #ef4444;
+  /* D1 Dashboard PCIe link pill: fuchsia across the five dark themes. */
+  --pcie-link-fg: #E879F9;
+  --pcie-link-bg: color-mix(in srgb, #E879F9 12%, transparent);
+  --pcie-link-border: color-mix(in srgb, #E879F9 45%, var(--border));
   /* Concentric corner geometry: one base radius, every inner radius derived
      from the parent radius minus the real padding + border inset. The 6px
      floor keeps compact controls deliberately soft instead of hard-edged;
@@ -174,6 +182,10 @@
   --accent-strong: #0869b8;
   --accent-rgb: 10, 124, 194;
   --accent-soft: rgba(var(--accent-rgb), 0.1);
+  --selected-bg: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
+  --selected-border: var(--accent-strong);
+  --selected-text: var(--accent-strong);
+  --selected-marker: var(--accent-strong);
   --brand-highlight: #054a85;
   --on-accent: #ffffff;
   --success: #0f766e;
@@ -184,6 +196,9 @@
   --control-bg: #dce2ea;
   --chrome-bg: #ffffff;
   --chrome-titlebar-bg: #ffffff;
+  --pcie-link-fg: #A21CAF;
+  --pcie-link-bg: color-mix(in srgb, #A21CAF 10%, transparent);
+  --pcie-link-border: color-mix(in srgb, #A21CAF 45%, var(--border));
 }
 
 /* M51: Red and Yellow are dark ember/solar software themes. Every surface,
@@ -582,7 +597,7 @@ html { font-size: 14px; }
 .sidebar-icon-driver-library { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M4 3h16v2H4zm0 4h16v2H4zm0 4h10v2H4zm0 4h10v2H4zm0 4h10v2H4zm13-5 5 3-5 3z'/%3E%3C/svg%3E"); }
 
 .sidebar-link:hover { background: var(--bg-inset); color: var(--text); }
-.sidebar-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.sidebar-link.active { background: var(--selected-bg); color: var(--selected-text); font-weight: 600; }
 
 .sidebar-nav .sidebar-link,
 .sidebar-footer-settings {
@@ -596,9 +611,9 @@ html { font-size: 14px; }
 .sidebar-footer-settings:hover { background: var(--bg-inset); color: var(--text); }
 .sidebar-nav .sidebar-link.active,
 .sidebar-footer-settings.active {
-  border-left: 2px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg-inset));
-  color: var(--text);
+  border-left: 2px solid var(--selected-marker);
+  background: var(--selected-bg);
+  color: var(--selected-text);
   font-weight: 600;
 }
 .sidebar-nav .sidebar-icon,
@@ -622,7 +637,8 @@ html { font-size: 14px; }
 .driver-library-details { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--accent-strong) var(--bg-inset); }
 .driver-library-release { display: grid; width: 100%; gap: 5px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .driver-library-release + .driver-library-release { margin-top: 8px; }
-.driver-library-release:hover, .driver-library-release.is-selected { border-color: var(--accent); background: var(--accent-soft); }
+.driver-library-release:hover:not(.is-selected) { background: var(--bg-inset); color: var(--text); }
+.driver-library-release.is-selected { border-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 600; box-shadow: inset 3px 0 0 var(--selected-marker); }
 .driver-library-release span, .driver-library-empty { color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .driver-library-release-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .driver-library-release-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; flex: 0 0 auto; }
@@ -644,7 +660,6 @@ html { font-size: 14px; }
 .driver-library-changelog .intel-driver-changelog-section-heading { font-size: 14px; }
 .intel-driver-dialog .intel-driver-changelog-list { gap: 4px; }
 .intel-driver-version-value, .dashboard-vram-value { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.dashboard-vram-separator { margin-inline: -1px; color: color-mix(in srgb, var(--accent) 72%, var(--text-muted)); font-size: 15px; font-weight: 700; line-height: 1; }
 .driver-library-launch { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: 0 0 24px; padding: 3px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-muted); background: transparent; cursor: pointer; }
 .driver-library-launch:hover, .driver-library-launch:focus-visible { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .driver-library-launch .sidebar-icon { width: 15px; height: 15px; }
@@ -676,7 +691,8 @@ html { font-size: 14px; }
 .rgb-profiles-section .badge, .rgb-panel-heading-row .badge { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--border-strong); }
 .rgb-profile-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .rgb-profile-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg-panel); }
-.rgb-profile-row.is-selected { border: 2px solid var(--accent); padding: 9px 11px; }
+.rgb-profile-row.is-selected { border-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 600; box-shadow: inset 3px 0 0 var(--selected-marker); }
+.rgb-profile-row.is-selected .rgb-profile-name { color: var(--selected-text); }
 .rgb-profile-swatches { display: inline-flex; gap: 4px; align-items: center; }
 .rgb-profile-swatch { width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--border-strong); display: inline-block; }
 .rgb-profile-info { display: grid; gap: 2px; min-width: 0; }
@@ -741,17 +757,17 @@ html { font-size: 14px; }
 .rgb-panel-heading { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
 .rgb-preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
 .rgb-preset-tile { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; text-align: left; padding: 10px; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--text); cursor: pointer; font: inherit; }
-.rgb-preset-tile:hover:not(:disabled) { border-color: var(--accent); }
-.rgb-preset-tile.is-selected { border: 2px solid var(--accent); padding: 9px; }
+.rgb-preset-tile:hover:not(:disabled):not(.is-selected) { background: var(--bg-inset); color: var(--text); }
+.rgb-preset-tile.is-selected { border-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 650; }
 .rgb-preset-tile:disabled { opacity: 0.55; cursor: not-allowed; }
 .rgb-preset-swatch { width: 100%; height: 64px; border-radius: 4px; border: 1px solid var(--border-strong); display: block; }
 .rgb-preset-name { font-size: 13px; font-weight: 600; }
-.rgb-preset-tile.is-selected .rgb-preset-name { color: var(--accent); }
+.rgb-preset-tile.is-selected .rgb-preset-name { color: var(--selected-text); }
 .rgb-preset-sub { font-size: 12px; color: var(--text-muted); }
 .rgb-preset-tile .badge { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--border-strong); }
 .rgb-effect-panel { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 5px; padding: 12px 16px; display: grid; gap: 10px; }
 .rgb-mode-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; cursor: pointer; color: var(--text-muted); font-size: 13px; font-weight: 600; position: relative; }
-.rgb-mode-pill:has(input:checked) { background: var(--accent); color: var(--on-accent); }
+.rgb-mode-pill:has(input:checked) { background: var(--selected-bg); color: var(--selected-text); outline: 1px solid var(--selected-border); outline-offset: -1px; }
 .rgb-mode-pill input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .rgb-mode-pill:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
 .rgb-effect-hint { font-size: 12px; color: var(--text-muted); }
@@ -813,7 +829,7 @@ html { font-size: 14px; }
 }
 
 /* Compact mode is icon-only, not a fixed rail: the sidebar keeps the
-   requested width (64-136px) and the rows stay 42x42 with 8px inline
+   requested width (64-175px) and the rows stay 42x42 with 8px inline
    padding. The active row reuses the shared 2px border-left treatment. */
 #app-body[data-sidebar-compact="true"] #sidebar { padding-inline: 8px; gap: 14px; }
 #app-body[data-sidebar-compact="true"] .sidebar-brand { display: grid; place-items: center; padding: 0; min-height: 34px; }
@@ -890,115 +906,12 @@ html { font-size: 14px; }
    querySelector takes the FIRST match in the card, so reusing the live
    class would let the dashboard's tick update hit the static span). */
 .kv-live-freq,
-.kv-static-freq,
-.kv-pcie-link {
+.kv-static-freq {
   font-family: var(--mono);
   color: var(--accent);
   font-weight: 650;
 }
 .kv-memory .kv-static-freq { margin-left: 0.35em; }
-
-/* Dashboard GPU name row: the negotiated PCIe link sits inline beside the
-   name with the same mono accent as the CPU frequency. It is plain text -
-   no pill, no status colour - and wraps with the row on narrow widths. The
-   name and suffix share ONE direct value span (the supporting grid gives each
-   direct span of a .kv row the same cell, so two siblings would overlap). */
-.kv-gpu-identity {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  min-width: 0;
-}
-.kv-gpu-identity .kv-gpu-name { overflow-wrap: anywhere; }
-.kv-pcie-link { margin-left: 0.35em; }
-
-/* One-shot read-only Intel-driver PCIe check: icon trigger beside the passive
-   OS snapshot suffix, and a full-width result row below the GPU identity row. */
-.pcie-check-launch {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
-  margin-left: 0.45em;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-muted);
-  background: transparent;
-  cursor: pointer;
-  position: relative;
-}
-.pcie-check-launch::after {
-  content: '';
-  position: absolute;
-  inset: -2px;
-}
-.pcie-check-launch:hover,
-.pcie-check-launch:focus-visible {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.pcie-check-launch[aria-disabled="true"] { opacity: 0.55; cursor: progress; }
-.pcie-check-launch svg { display: block; }
-.pcie-check-row {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-}
-.pcie-check-row[hidden] { display: none; }
-.pcie-check-result { display: grid; gap: 2px; min-width: 0; flex: 1 1 auto; }
-.pcie-check-primary,
-.pcie-check-detail { margin: 0; font-size: 12.5px; line-height: 1.4; color: var(--text-muted); overflow-wrap: anywhere; }
-.pcie-check-primary { color: var(--text); }
-.pcie-check-link {
-  font-family: var(--mono);
-  color: var(--accent);
-  font-weight: 650;
-}
-.pcie-check-spinner {
-  display: inline-block;
-  width: 11px;
-  height: 11px;
-  margin-right: 6px;
-  border: 1.5px solid color-mix(in srgb, var(--accent) 35%, transparent);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: pcie-check-spin 0.9s linear infinite;
-  vertical-align: -1px;
-}
-@keyframes pcie-check-spin { to { transform: rotate(360deg); } }
-.pcie-check-dismiss {
-  flex: 0 0 auto;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 12px;
-  padding: 2px 8px;
-  cursor: pointer;
-}
-.pcie-check-dismiss:hover,
-.pcie-check-dismiss:focus-visible { color: var(--accent); border-color: var(--accent); }
-.pcie-check-dismiss[hidden] { display: none; }
-.pcie-check-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) {
-  .pcie-check-spinner { animation: none; border-top-color: var(--accent); }
-}
-@media (forced-colors: active) {
-  .pcie-check-launch,
-  .pcie-check-dismiss { border-color: CanvasText; color: CanvasText; }
-  .pcie-check-launch:hover,
-  .pcie-check-launch:focus-visible,
-  .pcie-check-dismiss:hover,
-  .pcie-check-dismiss:focus-visible { border-color: Highlight; color: Highlight; }
-  .pcie-check-link { color: LinkText; }
-}
-
 
 .rebar-pill {
   font-size: 12.5px;
@@ -1028,6 +941,32 @@ html { font-size: 14px; }
 .rebar-pill.status-unknown {
   color: var(--text-muted);
   border-color: var(--border);
+  background: var(--bg-inset);
+}
+
+/* D1: Dashboard VRAM-row PCIe link pill. Same compact geometry as the ReBAR
+   pill; fuchsia for a validated link, neutral dashed for unknown. It is
+   non-interactive: no focus, hover, transition or glow. */
+.pcie-pill {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  min-height: 20px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font: 650 11px/1.2 var(--font);
+  letter-spacing: .01em;
+  box-shadow: none;
+}
+.pcie-pill.status-known {
+  color: var(--pcie-link-fg);
+  border-color: var(--pcie-link-border);
+  background: var(--pcie-link-bg);
+}
+.pcie-pill.status-unknown {
+  color: var(--text-muted);
+  border: 1px dashed var(--border-strong);
   background: var(--bg-inset);
 }
 
@@ -1536,11 +1475,13 @@ button:focus-visible {
   text-overflow: ellipsis;
   cursor: pointer;
 }
-.shared-dropdown-option.is-active,
-.shared-dropdown-option:hover,
-.shared-dropdown-option[aria-selected="true"] { background: var(--accent); color: var(--on-accent); }
+.shared-dropdown-option.is-active:not([aria-selected="true"]),
+.shared-dropdown-option:hover:not([aria-selected="true"]) { background: var(--bg-inset); color: var(--text); }
+.shared-dropdown-option[aria-selected="true"] { background: var(--selected-bg); color: var(--selected-text); font-weight: 600; outline: 1px solid var(--selected-border); outline-offset: -1px; box-shadow: inset 3px 0 0 var(--selected-marker); }
+.shared-dropdown-option.is-active[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--selected-marker), inset 0 0 0 2px var(--selected-border); }
 .shared-dropdown-option.is-disabled { color: var(--text-dim); cursor: not-allowed; }
-.shared-dropdown-option.is-disabled:hover { background: transparent; color: var(--text-dim); }
+.shared-dropdown-option.is-disabled[aria-selected="true"] { color: var(--text-muted); }
+.shared-dropdown-option.is-disabled:hover:not([aria-selected="true"]) { background: transparent; color: var(--text-dim); }
 .shared-dropdown-group { padding: 6px 8px 3px; color: var(--text-muted); font-size: 11px; font-weight: 700; text-transform: uppercase; }
 
 /* Keep Chromium's number inputs editable without the distracting spinner
@@ -1753,7 +1694,7 @@ input[type="number"] {
 .intel-driver-dialog-versions dd { margin: 0; font-family: var(--mono); }
 .intel-driver-tabs { display: flex; gap: 4px; margin: 0 0 14px; border-bottom: 1px solid var(--border-strong); }
 .intel-driver-tab { padding: 8px 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-muted); cursor: pointer; }
-.intel-driver-tab.is-active { border-bottom-color: var(--accent); color: var(--text); }
+.intel-driver-tab.is-active { border-bottom: 2px solid var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 600; }
 .intel-driver-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .intel-driver-tab-panel[hidden] { display: none; }
 .intel-driver-changelog-list { margin: 0; padding-left: 22px; }
@@ -1972,8 +1913,10 @@ input[type="number"] {
 .oc-mode-btn:hover { color: var(--text); }
 
 .oc-mode-btn.active {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  outline: 1px solid var(--selected-border);
+  outline-offset: -1px;
 }
 
 /* --------------------- M4-B freq-card toggle / M17e Offset|Lock ----------- */
@@ -2768,7 +2711,7 @@ input[type="number"] {
 .display-mode-row { display: flex; align-items: center; gap: 14px; }
 .display-mode-toggle { display: inline-flex; margin-left: auto; border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-inset); }
 .display-mode-btn { border: 0; padding: 7px 22px; background: transparent; color: var(--text-muted); font: inherit; font-size: 13px; }
-.display-mode-btn.active { background: var(--accent); color: var(--on-accent); }
+.display-mode-btn.active { background: var(--selected-bg); color: var(--selected-text); outline: 1px solid var(--selected-border); outline-offset: -1px; }
 .display-mode-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .display-mode-advanced-note, .display-mode-description { flex-basis: 100%; }
 .display-no-displays { padding: 14px; }
@@ -2973,7 +2916,7 @@ input[type="number"] {
 .telemetry-tracking-option-mark { color: var(--accent); font-size: 15px; line-height: 1; }
 .telemetry-tracking-option-copy { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .telemetry-tracking-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 39px; padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: 999px; color: var(--text-dim); background: var(--control-bg); font: 650 10px var(--mono); cursor: pointer; }
-.telemetry-tracking-toggle.active { border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); color: var(--on-accent); background: var(--accent); }
+.telemetry-tracking-toggle.active { border-color: var(--selected-border); color: var(--selected-text); background: var(--selected-bg); }
 
 @media (max-width: 900px) {
   .monitoring-workspace { grid-template-columns: 1fr; }
@@ -3074,30 +3017,52 @@ input[type="number"] {
 }
 .settings-card > .card-note { margin-left: 4px; margin-right: 4px; }
 .maintenance-card .card-note { max-width: 58ch; }
-/* Maintenance consequence table (Action | Deletes | Keeps | Restarts) -
-   replaces the old prose list. Tokens only; the wrapper scrolls instead of
-   breaking the card at narrow widths. */
-.maintenance-table-wrap { margin-top: 2px; overflow-x: auto; }
-.maintenance-intro { margin: 0 0 6px; }
-.maintenance-table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.35; }
-.maintenance-table th,
-.maintenance-table td {
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-  vertical-align: top;
+.maintenance-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.maintenance-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: center;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--control-bg) 55%, transparent);
 }
-.maintenance-table th {
-  padding-top: 2px;
-  color: var(--text-dim);
-  font-size: 11px;
+.maintenance-row-warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--control-bg) 55%, transparent);
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.maintenance-row-danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-elev));
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+.maintenance-row:hover:not(:has(.maintenance-action:disabled)) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.maintenance-row-warn:hover:not(:has(.maintenance-action:disabled)) {
+  border-color: var(--warn);
+}
+.maintenance-row-danger:hover:not(:has(.maintenance-action:disabled)) {
+  border-color: color-mix(in srgb, var(--danger) 85%, var(--text));
+}
+.maintenance-copy { min-width: 0; }
+.maintenance-name {
+  display: block;
+  color: var(--text);
+  font-size: 12px;
   font-weight: 650;
-  letter-spacing: .04em;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
 }
-.maintenance-table tbody tr:last-child td { border-bottom: 0; }
-.maintenance-table td:first-child { white-space: nowrap; }
-.maintenance-table td:last-child { color: var(--text-dim); }
+.maintenance-summary {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.maintenance-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .maintenance-action {
   padding: 7px 14px;
   border: 1px solid var(--border-strong);
@@ -3106,6 +3071,14 @@ input[type="number"] {
   color: var(--text);
   cursor: pointer;
 }
+.settings-root .maintenance-card .maintenance-action {
+  height: 28px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 .maintenance-action:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 /* A2 audit (reviewed, deliberately UNCHANGED): the only writer of this
    disabled flag is maintenancePending in pages/settings.ts, so these buttons
@@ -3113,29 +3086,46 @@ input[type="number"] {
    app is restarting) - the wait cursor is honest here. Unlike the Arc
    Hibernation Fix switch, this control is never disabled at rest. */
 .maintenance-action:disabled { cursor: wait; opacity: .6; }
-/* Row hierarchy reuses the existing tokens (no new colors): Clear Cache is
-   neutral, Stock Reset warns, Full Reset keeps the .btn-danger AA style.
-   The compound selectors are needed because .maintenance-action is declared
-   after .btn-danger and would otherwise win the cascade. */
-.maintenance-table .maintenance-action.btn-danger {
+/* Row hierarchy reuses existing tokens (no new colors). Clear has no rail.
+   Stock Reset keeps a warn rail and outline. Full Reset keeps the filled
+   .btn-danger style. Compound selectors beat .maintenance-action, which is
+   declared after .btn-danger. */
+.maintenance-card .maintenance-action.btn-danger {
   background: var(--danger);
   border-color: var(--danger);
   color: var(--on-accent);
   font-weight: 650;
 }
-.maintenance-table .maintenance-action.btn-danger:hover:not(:disabled) {
+.maintenance-card .maintenance-action.btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 85%, var(--text));
   border-color: color-mix(in srgb, var(--danger) 85%, var(--text));
   color: var(--on-accent);
 }
-.maintenance-table .maintenance-action.maintenance-action-warn {
-  border-color: color-mix(in srgb, var(--warn) 60%, var(--border-strong));
+.maintenance-card .maintenance-action.maintenance-action-warn {
+  background: var(--control-bg);
+  border-color: color-mix(in srgb, var(--warn) 70%, var(--border-strong));
   color: var(--warn);
 }
-.maintenance-table .maintenance-action.maintenance-action-warn:hover:not(:disabled) {
+.maintenance-card .maintenance-action.maintenance-action-warn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--warn) 12%, var(--control-bg));
   border-color: var(--warn);
   color: var(--warn);
+}
+[data-theme="light"] .maintenance-card .maintenance-action:hover:not(:disabled):not(.maintenance-action-warn):not(.btn-danger) {
+  color: var(--text);
+}
+[data-theme="light"] .maintenance-card .maintenance-action.maintenance-action-warn,
+[data-theme="light"] .maintenance-card .maintenance-action.maintenance-action-warn:hover:not(:disabled) {
+  color: var(--text);
+}
+@media (max-width: 419px) {
+  .maintenance-card .maintenance-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .maintenance-card .maintenance-row .maintenance-action {
+    justify-self: end;
+    margin-top: 6px;
+  }
 }
 .settings-state { margin-top: 4px; }
 /* M17c/M78: settings checkboxes are compact Arc Power switches rather than
@@ -3229,11 +3219,11 @@ input[type="number"] {
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s, color 0.12s;
 }
-.theme-option:hover { border-color: var(--accent); }
+.theme-option:hover:not(.active) { background: var(--bg-inset); color: var(--text); }
 .theme-option.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
   font-weight: 650;
 }
 .swatch-chip {
@@ -3608,8 +3598,10 @@ input[type="number"] {
 .overlay-renderer-option { display: flex; min-width: 0; min-height: 48px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--bg-inset) 82%, var(--bg-elev)); color: var(--text-dim); text-align: left; }
 .overlay-renderer-option strong { overflow: hidden; max-width: 100%; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .overlay-renderer-option small { color: var(--text-dim); font-size: 11px; }
-.overlay-renderer-option.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, var(--bg-elev)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
-.overlay-renderer-option:hover { border-color: color-mix(in srgb, var(--accent) 70%, var(--border)); }
+.overlay-renderer-option.active { border-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 600; box-shadow: inset 3px 0 0 var(--selected-marker); }
+.overlay-renderer-option.active strong { color: var(--selected-text); }
+.overlay-renderer-option.active small { color: var(--text-muted); }
+.overlay-renderer-option:hover:not(.active) { background: var(--bg-inset); color: var(--text); }
 .overlay-settings-root .overlay-stats-card { grid-column: 1 / -1; }
 .overlay-telemetry-lanes { width: 100%; }
 .overlay-telemetry-lanes .overlay-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 18px; }
@@ -3956,9 +3948,9 @@ input[type="number"] {
 .profile-filter-label { color: var(--text-dim); font-size: 13px; }
 .profile-filter, .profile-setting-control, .profile-setting-number { padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--control-bg); color: var(--text); font: inherit; }
 .profile-view-toggle { display: inline-flex; margin-left: auto; }
-.profile-view-toggle .active { border-color: var(--accent); color: var(--accent); }
+.profile-view-toggle .active { border-color: var(--selected-border); color: var(--selected-text); background: var(--selected-bg); }
 .profiles-mode-toggle { display: inline-flex; gap: 4px; margin-bottom: 14px; }
-.profiles-mode-toggle .active { border-color: var(--accent); color: var(--accent); background: var(--bg-inset); }
+.profiles-mode-toggle .active { border-color: var(--selected-border); color: var(--selected-text); background: var(--selected-bg); }
 .game-catalog-browser { margin-top: 2px; }
 .profile-browser-actions { display: inline-flex; gap: 8px; align-items: center; }
 .game-catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; }
@@ -3977,6 +3969,12 @@ input[type="number"] {
 .game-setting-control { max-width: 240px; }
 .profile-cards { gap: 10px; }
 .profile-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+/* Design choice: 14px card-rhythm gap, not a measured overlap minimum
+   (108 normal-flow captures measured 0px minimum additional clearance). */
+#profiles-list-collapse-body > .profile-browser-toolbar + .profile-list,
+#profiles-games-collapse-body > .profile-browser-actions + .game-catalog-grid {
+  margin-top: 14px;
+}
 .profile-grid .profile-row { min-height: 190px; align-content: space-between; box-sizing: border-box; padding: 12px; }
 .profile-list-mode .profile-row { flex-wrap: nowrap; }
 .profile-detail { display: flex; flex-direction: column; gap: 14px; }
@@ -3991,7 +3989,7 @@ input[type="number"] {
 .game-profile-target-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
 .game-profile-target-copy small { overflow: hidden; color: var(--text-dim); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .game-profile-gpu-switch { display: inline-flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
-.game-profile-gpu-switch .active { border-color: var(--accent); color: var(--accent); background: var(--bg-inset); }
+.game-profile-gpu-switch .active { border-color: var(--selected-border); color: var(--selected-text); background: var(--selected-bg); }
 @media (max-width: 760px) {
   .game-profile-target-card { align-items: flex-start; flex-direction: column; }
   .game-profile-gpu-switch { justify-content: flex-start; }
@@ -4018,7 +4016,7 @@ input[type="number"] {
 .profile-inline-control { display: inline-flex; align-items: center; gap: 8px; }
 .profile-setting-number { width: 72px; }
 .profile-capability-note { margin: 0; padding: 10px 12px; border-left: 3px solid var(--warn); color: var(--text-dim); font-size: 13px; background: var(--bg-inset); }
-@media (max-width: 700px) { .profile-setting-row, .profile-use-card { align-items: flex-start; flex-direction: column; } .profile-list-mode .profile-row { flex-wrap: wrap; } .game-profile-title { max-width: 100%; } }
+@media (max-width: 700px) { .profile-setting-row, .profile-use-card { align-items: flex-start; flex-direction: column; } .game-profile-title { max-width: 100%; } }
 
 .profile-row {
   display: flex;
@@ -4030,7 +4028,7 @@ input[type="number"] {
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
 }
-.profile-row.profile-active { border-color: var(--accent); background: var(--accent-soft); }
+.profile-row.profile-active { border-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); font-weight: 600; }
 
 .profile-info {
   display: inline-flex;
@@ -4099,7 +4097,7 @@ input[type="number"] {
 }
 .tweak-collapse-inner > .card-body, .tweak-collapse-inner > .card-footer { min-height: 0; overflow: hidden; }
 .profile-name { font-weight: 650; font-size: 14.5px; }
-.profile-gpu-badge { background: var(--bg-inset); color: var(--text-dim); border: 1px solid var(--border-strong); }
+.profile-gpu-badge { background: var(--bg-inset); color: var(--text-muted); border: 1px solid var(--border-strong); }
 .profile-badge { background: rgba(var(--accent-rgb), 0.15); color: var(--accent); border: 1px solid rgba(var(--accent-rgb), 0.4); }
 
 .profile-grid .profile-row { flex-direction: column; align-items: stretch; justify-content: space-between; }
@@ -4120,12 +4118,14 @@ input[type="number"] {
    never depends on colour; the hint slot below explains disabled reasons.
    The glyph stays inline (margin/alignment only): the shared button chrome
    owns height, padding, font metrics, border and radius, so the switch's box
-   matches Save/Edit/Rename/Delete exactly. */
+   matches Save/Edit/Rename/Delete exactly. The relative optical offset centers
+   the glyph against its label without changing that shared button box. */
 .profile-active-control { display: inline-flex; flex-direction: column; gap: 2px; align-items: flex-start; }
-.profile-active-switch .profile-active-glyph { margin-inline-end: 6px; vertical-align: middle; }
+.profile-active-switch .profile-active-glyph { margin-inline-end: 6px; vertical-align: middle; position: relative; top: -0.25em; }
 .profile-active-glyph { font-size: 10px; }
 .profile-active-hint { max-width: 230px; color: var(--text-muted); font-size: 11px; line-height: 1.35; }
 .profile-active-reason { color: var(--text-dim); }
+.profile-row.profile-active .profile-active-reason { color: var(--text-muted); }
 
 /* OC profiles are global actions, not navigation tiles. Keep every summary
    and action inside the same card in both browser layouts. */
@@ -4154,6 +4154,13 @@ input[type="number"] {
 .profile-list-mode .profile-info { grid-row: 1 / -1; }
 .profile-list-mode .profile-chips { grid-column: 2; }
 .profile-list-mode .profile-actions { grid-column: 3; grid-row: 1 / -1; justify-content: flex-end; flex-wrap: wrap; }
+
+@media (max-width: 700px) {
+  .profile-list-mode .profile-row { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  .profile-list-mode .profile-info,
+  .profile-list-mode .profile-chips,
+  .profile-list-mode .profile-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }
+}
 
 .btn-danger-text { color: var(--error); }
 .btn-danger-text:hover { border-color: var(--error); }
@@ -4187,8 +4194,17 @@ input[type="number"] {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .025);
 }
 .profile-list-card .profile-row.profile-active {
-  border-color: color-mix(in srgb, var(--accent) 68%, var(--border));
-  background: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 76%, var(--bg-elev)), var(--bg-elev));
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  font-weight: 600;
+  box-shadow: none;
+}
+.rgb-preset-tile.is-selected .badge,
+.rgb-profile-row.is-selected .badge,
+.profile-list-card .profile-row.profile-active .profile-badge {
+  background: var(--bg-elev);
+  color: var(--selected-text);
 }
 
 .graphics-general-actions,
@@ -4404,7 +4420,7 @@ input[type="number"] {
 .recording-process-refresh { align-self: flex-start; margin-top: 2px; }
 .recording-hotkey-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(260px, auto); gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .recording-hotkey-row:first-of-type { border-top: 0; }
-.recording-hotkey { display: inline-flex; align-items: center; justify-content: center; width: 150px; min-height: 34px; padding: 7px 9px; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: inherit; font-family: var(--mono); text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.recording-hotkey { flex: 0 0 auto; max-width: 100%; display: inline-flex; align-items: center; justify-content: center; width: 150px; min-height: 34px; padding: 7px 9px; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--control-bg); color: var(--text); font: inherit; font-family: var(--mono); text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .recording-hotkey:hover, .recording-hotkey:focus-visible { border-color: var(--accent); outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
 .recording-hotkey-none { min-height: 34px; padding-inline: 8px; font: 700 11px var(--mono); letter-spacing: .04em; }
 .recording-hotkey-copy { display: flex; flex-direction: column; gap: 2px; }
@@ -5038,9 +5054,9 @@ input[type="number"] {
 .dashboard-supporting-grid > .card .card-title { margin-bottom: 10px; font-size: 15px; }
 .dashboard-supporting-grid .hardware-card-icon { border-color: var(--border); }
 
-/* Compact ReBAR state remains beside the VRAM value. */
-.dashboard-vram-value { flex-wrap: nowrap; gap: 8px; }
-.dashboard-vram-separator { display: none; }
+/* Compact ReBAR state remains beside the VRAM value; the PCIe pill wraps
+   under the value + ReBAR pill on narrow cards. */
+.dashboard-vram-value { flex-wrap: wrap; row-gap: 4px; gap: 8px; }
 .rebar-pill.rebar-pill-compact { min-height: 20px; padding: 2px 7px; border-radius: 3px; font: 650 11px/1.2 var(--font); letter-spacing: .01em; box-shadow: none; }
 .rebar-pill.rebar-pill-compact.status-ok { color: var(--success); border-color: color-mix(in srgb, var(--success) 38%, var(--border)); background: color-mix(in srgb, var(--success) 9%, transparent); }
 .rebar-pill.rebar-pill-compact.status-error { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 38%, var(--border)); background: color-mix(in srgb, var(--danger) 8%, transparent); }
@@ -5069,7 +5085,7 @@ input[type="number"] {
 .tuning-control-surface .oc-meta { margin-top: 4px; color: var(--text-dim); }
 .tuning-control-surface .oc-card-actions { margin-top: 6px; padding-top: 0; border-top: 0; }
 .tuning-control-surface .oc-card .chip { border-radius: 4px; }
-.tuning-control-surface .oc-mode-btn.active { background: var(--accent); }
+.tuning-control-surface .oc-mode-btn.active { background: var(--selected-bg); color: var(--selected-text); }
 
 @media (max-width: 1050px) {
   .dashboard-pulse-hud { grid-template-columns: minmax(190px, .68fr) minmax(0, 1.65fr); gap: 14px; }
@@ -5239,12 +5255,13 @@ input[type="number"] {
 .dashboard-supporting-grid .kv .kv-static-freq { color: var(--accent); }
 .dashboard-supporting-grid .kv .kv-cores-clock,
 .dashboard-supporting-grid .kv .kv-memory { overflow: hidden; text-overflow: ellipsis; }
-.dashboard-supporting-grid .intel-driver-version-value,
-.dashboard-supporting-grid .dashboard-vram-value { flex-wrap: nowrap; }
+.dashboard-supporting-grid .intel-driver-version-value { flex-wrap: nowrap; }
+.dashboard-supporting-grid .dashboard-vram-value { flex-wrap: wrap; row-gap: 4px; }
 .dashboard-supporting-grid .driver-library-launch { width: 21px; height: 21px; flex-basis: 21px; border-radius: 3px; }
 .dashboard-supporting-grid .driver-library-launch .sidebar-icon { width: 13px; height: 13px; }
-.dashboard-supporting-grid .dashboard-vram-value { gap: 6px; }
+.dashboard-supporting-grid .dashboard-vram-value { gap: 6px; row-gap: 4px; }
 .dashboard-supporting-grid .rebar-pill.rebar-pill-compact { min-height: 18px; padding: 2px 6px; font-size: 10px; }
+.dashboard-supporting-grid .pcie-pill { min-height: 18px; padding: 2px 6px; font-size: 10px; }
 
 /* Tuning cascade (collapsed): the four-column toolbar/card passes
    repeated these rules verbatim; only the last identical copy per
@@ -5315,6 +5332,16 @@ input[type="number"] {
   .tuning-control-surface .oc-value-field { grid-column: 2; grid-row: 3; justify-content: flex-start; }
   .tuning-control-surface .oc-range { grid-column: 1 / -1; grid-row: 4; }
   .tuning-page-hero + .arc-page-toolbar .oc-mode-row { gap: 8px; flex-wrap: wrap; }
+  /* Classic's persisted sidebar can leave a very narrow card at this width;
+     stack the VRAM row so the wrapped PCIe pill stays inside the card. */
+  html[data-theme="classic"] .dashboard-supporting-grid .kv[data-label="VRAM"] {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+    padding: 6px 0;
+    align-items: start;
+  }
+  html[data-theme="classic"] .dashboard-supporting-grid .kv[data-label="VRAM"]::before { grid-column: 1; grid-row: 1; }
+  html[data-theme="classic"] .dashboard-supporting-grid .kv[data-label="VRAM"] > span { grid-column: 1; grid-row: 2; width: 100%; }
 }
 
 [data-theme="light"] .dashboard-supporting-grid > .card,
@@ -5609,7 +5636,7 @@ input[type="number"] {
 .tuning-page-hero + .arc-page-toolbar .oc-mode-col { gap: 0; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-toggle { gap: 12px; padding: 0; border: 0; border-radius: 0; background: transparent; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-btn { min-height: 32px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--text-muted); font-size: 12px; }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border-bottom-color: var(--accent); background: transparent; color: var(--text); }
+.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border-bottom-color: var(--selected-border); background: var(--selected-bg); color: var(--selected-text); }
 .tuning-control-surface { padding: 15px 18px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elev); }
 .tuning-control-heading { padding: 2px 0 10px; border-bottom-color: var(--border); }
 .tuning-control-heading .card-title { margin: 0; font-size: 16px; letter-spacing: 0; }
@@ -5649,7 +5676,7 @@ input[type="number"] {
 .tuning-control-surface .oc-card-actions { position: static; display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; padding: 0; border: 0; opacity: 1; pointer-events: auto; }
 .tuning-control-surface .oc-card-actions .btn { min-height: 26px; padding: 4px 9px; border-radius: 4px; font-size: 11px; }
 .tuning-control-surface .tuning-general-actions { min-height: 34px; margin-top: 0; padding: 8px 0 2px; border-top: 0; border-bottom: 1px solid var(--border); }
-.tuning-control-surface .oc-mode-btn.active { background: var(--accent); color: var(--on-accent); }
+.tuning-control-surface .oc-mode-btn.active { background: var(--selected-bg); color: var(--selected-text); }
 .tuning-control-surface .vf-curve-editor { padding: 8px 10px 10px; }
 
 /* Arc Sleep: remove the nested card look and let the controls sit on a calm,
@@ -5819,15 +5846,17 @@ input[type="number"] {
 .graphics-view-toggle .oc-mode-btn:hover,
 .mon-view-toggle .oc-mode-btn:hover,
 .profiles-mode-toggle > button:hover,
-.profile-view-toggle > button:hover { background: color-mix(in srgb, var(--accent) 9%, var(--control-bg)); color: var(--text); }
+.profile-view-toggle > button:hover { background: var(--bg-inset); color: var(--text); }
 .arc-page-toolbar .oc-mode-btn.active,
 .graphics-view-toggle .oc-mode-btn.active,
 .mon-view-toggle .oc-mode-btn.active,
 .profiles-mode-toggle > button.active,
 .profile-view-toggle > button.active {
   border: 0;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  outline: 1px solid var(--selected-border);
+  outline-offset: -1px;
   box-shadow: none;
 }
 .profiles-mode-toggle { margin: 0 0 10px; }
@@ -5843,7 +5872,7 @@ input[type="number"] {
 .tuning-page-hero + .arc-page-toolbar .oc-mode-label { display: none; }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-toggle { gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 6px; background: var(--control-bg); }
 .tuning-page-hero + .arc-page-toolbar .oc-mode-btn { min-height: 29px; padding: 5px 11px; border: 0; border-radius: 4px; background: transparent; color: var(--text-muted); }
-.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border: 0; background: var(--accent); color: var(--on-accent); }
+.tuning-page-hero + .arc-page-toolbar .oc-mode-btn.active { border: 0; background: var(--selected-bg); color: var(--selected-text); outline: 1px solid var(--selected-border); outline-offset: -1px; }
 .tuning-page-hero + .arc-page-toolbar .profile-save-col { margin-left: auto; }
 .tuning-control-surface { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .tuning-control-surface .oc-stack { gap: 0; padding-top: 0; }
@@ -6140,7 +6169,7 @@ input[type="number"] {
 .overlay-renderer-row { grid-template-columns: 56px minmax(0, 1fr); gap: 8px; }
 .overlay-renderer-options { gap: 5px; }
 .overlay-renderer-option { min-height: 40px; padding: 6px 8px; border-radius: 4px; }
-.overlay-renderer-option.active { box-shadow: inset 2px 0 0 var(--accent); }
+.overlay-renderer-option.active { box-shadow: inset 3px 0 0 var(--selected-marker); }
 .overlay-settings-root .overlay-stat-groups { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 16px; }
 .overlay-settings-root .overlay-stat-group { min-width: 0; padding: 7px 0 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: transparent; }
 .overlay-settings-root .overlay-stat-group-heading { margin-bottom: 4px; }
@@ -6185,7 +6214,7 @@ input[type="number"] {
    not leak into the shared Tuning Profile / Game Profile segmented switch. */
 .profiles-mode-toggle > .profile-mode-btn { appearance: none; -webkit-appearance: none; min-width: 112px; font-family: inherit; font-size: 12px; cursor: pointer; opacity: 1; }
 .profiles-mode-toggle > .profile-mode-btn:not(.active) { color: var(--text-muted); }
-.profiles-mode-toggle > .profile-mode-btn.active { background: var(--accent); color: var(--on-accent); }
+.profiles-mode-toggle > .profile-mode-btn.active { background: var(--selected-bg); color: var(--selected-text); }
 .profiles-mode-toggle > .profile-mode-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; }
 
 /* Graphics / Display: keep the shared title block tall enough for its title
@@ -6587,12 +6616,6 @@ input[type="number"] {
 .tuning-control-surface .vf-curve-help-lead { margin: 0; }
 .tuning-control-surface .vf-curve-help-constraints { display: flex; flex-wrap: wrap; margin: 2px 0 0; padding: 0; list-style: none; color: var(--text-muted); font-size: 11px; }
 .tuning-control-surface .vf-curve-help-constraints li + li::before { content: '·'; margin: 0 6px; color: var(--text-dim); }
-.tuning-control-surface .vf-normalization-group { border: 0; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 5px; }
-.tuning-control-surface .vf-normalization-group legend { padding: 0; font-weight: 600; }
-.tuning-control-surface .vf-normalization-option { display: flex; align-items: baseline; gap: 8px; cursor: pointer; }
-.tuning-control-surface .vf-normalization-option:has(input:disabled) { cursor: default; opacity: .55; }
-.tuning-control-surface .vf-normalization-option input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.tuning-control-surface .vf-normalization-subtitle { opacity: .75; }
 .tuning-control-surface .vf-normalization-status { margin: 0; line-height: 1.45; }
 .tuning-control-surface .vf-curve-point-count { margin: 0 0 5px; }
 .tuning-control-surface .vf-curve-actions { margin-top: 7px; }
@@ -7673,7 +7696,7 @@ input[type="number"] {
   border: 1px solid var(--border-strong); border-radius: 50%;
   background-clip: padding-box; cursor: pointer;
 }
-.overlay-color-dot.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+.overlay-color-dot.active { outline: 2px solid var(--selected-border); outline-offset: 1px; }
 .visual-colour-well {
   display: inline-flex; align-items: center; gap: 4px;
   color: var(--text-muted); font-size: 11px; white-space: nowrap;
@@ -7804,7 +7827,7 @@ input[type="number"] {
   border: 0; background: transparent; color: var(--text-muted);
   padding: 0.25rem 0.72rem; border-radius: 999px; font-size: 0.78rem; cursor: pointer;
 }
-.auto-oc-mode-button[aria-pressed="true"] { background: var(--accent); color: #0b0e14; }
+.auto-oc-mode-button[aria-pressed="true"] { background: var(--selected-bg); color: var(--selected-text); outline: 1px solid var(--selected-border); outline-offset: -1px; }
 .auto-oc-mode-button:disabled { opacity: 0.55; cursor: default; }
 /* The single VRAM opt-in: left-aligned below the preflight disclosure. The
    input itself reuses .settings-checkbox + .overlay-stat-checkbox (small
@@ -8816,6 +8839,7 @@ input[type="number"] {
   .overlay-preview-badge,
   .tweak-meta-badge,
   .rebar-pill,
+  .pcie-pill,
   .badge,
   .featureset-select,
   .device-select,
@@ -9834,17 +9858,13 @@ html[data-theme="light"] .sidebar-footer-settings.active {
   #app-body[data-sidebar-compact="true"] .sidebar-footer-settings { padding-inline: 9px; }
 }
 #app .oc-mode-btn.active {
-  background: linear-gradient(180deg, var(--accent-strong), var(--accent));
-  color: var(--on-accent);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  outline: 1px solid var(--selected-border);
+  outline-offset: -1px;
 }
-html[data-theme="dark"] #app .oc-mode-btn.active,
-html[data-theme="classic"] #app .oc-mode-btn.active {
-  background: linear-gradient(180deg, #6478FF, #38C5FF);
-  color: #050A1F;
-}
-html[data-theme="light"] #app .oc-mode-btn.active {
-  background: linear-gradient(180deg, var(--accent-strong), var(--brand-highlight));
-}
+#app .rgb-tab.active,
+#app .recording-tab.active { border-bottom: 2px solid var(--selected-border); }
 /* Sliding active pill: the indicator carries the active gradient and
    slides between dock items on navigation (220ms); links sit above it
    transparent once JS has measured (.dock-indicator-ready). Without
@@ -9962,6 +9982,7 @@ html[data-theme="classic"] .dashboard-supporting-grid > .device-card { --dashboa
    take effect in expanded classic.
    Colour rules above are shared with dark via the extended selectors;
    only this structural layout is classic-exclusive. */
+@media (min-width: 641px) {
 html[data-theme="classic"] #app-body {
   display: grid;
   grid-template-columns: var(--sidebar-width, 184px) 8px minmax(0, 1fr);
@@ -10066,6 +10087,8 @@ html[data-theme="classic"] #app-body[data-sidebar-compact="true"] #sidebar .side
   display: block;
 }
 
+}
+
 /* Selector vividness pass (both nav designs). The per-theme active gradient
    and the dark-exact #6478FF -> #38C5FF / #050A1F pair are unchanged; a
    crisp inner ring plus a stronger accent glow lift the active pill off the
@@ -10094,8 +10117,8 @@ html[data-theme="dark"] #sidebar .dock-active-indicator {
 }
 #sidebar .sidebar-link:not(.active):hover,
 #sidebar .sidebar-footer-settings:not(.active):hover {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-inset);
+  color: var(--text);
 }
 /* 999px clamps to height/2 at paint time: the classic active pill is the
    same capsule as the dock indicator (which also uses 999px). Intended. */
@@ -10302,7 +10325,9 @@ html[data-theme="classic"] #sidebar .sidebar-footer-settings.active {
   pointer-events: none;
 }
 .titlebar { position: relative; z-index: 36; }
+@media (min-width: 641px) {
 html[data-theme="classic"] #sidebar { position: relative; z-index: 36; }
+}
 
 /* Snow toggle: 24x24 ghost icon in the footer, both layouts. */
 .sidebar-snow-btn {
@@ -10318,9 +10343,9 @@ html[data-theme="classic"] #sidebar { position: relative; z-index: 36; }
   color: var(--text-dim);
   cursor: pointer;
 }
-.sidebar-snow-btn:hover { background: var(--accent-soft); color: var(--text); }
+.sidebar-snow-btn:hover:not([aria-pressed="true"]) { background: var(--bg-inset); color: var(--text); }
 .sidebar-snow-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.sidebar-snow-btn[aria-pressed="true"] { color: var(--accent); }
+.sidebar-snow-btn[aria-pressed="true"] { background: var(--selected-bg); color: var(--selected-text); outline: 1px solid var(--selected-border); outline-offset: -1px; }
 .sidebar-snow-btn[hidden] { display: none; }
 .sidebar-snow-btn svg { width: 14px; height: 14px; }
 
@@ -10382,6 +10407,7 @@ html:not([data-theme="classic"]) #app-body.dock-collapsed #sidebar .sidebar-dock
 }
 
 /* Startup intro (classic navbar only). */
+@media (min-width: 641px) {
 html[data-theme="classic"] #sidebar.nav-intro-retracting {
   transform: translateX(-110%);
   transition: transform 320ms cubic-bezier(.4, 0, .2, 1);
@@ -10389,6 +10415,7 @@ html[data-theme="classic"] #sidebar.nav-intro-retracting {
 html[data-theme="classic"] #sidebar.nav-intro-opening {
   transform: translateX(0);
   transition: transform 520ms cubic-bezier(.16, 1, .3, 1);
+}
 }
 html[data-theme="classic"] #sidebar.nav-intro-opening .sidebar-nav .sidebar-link,
 html[data-theme="classic"] #sidebar.nav-intro-opening .sidebar-footer-links > * {
@@ -10430,50 +10457,36 @@ html[data-theme="classic"] #sidebar.nav-intro-hint-visible + .sidebar-resize-han
 }
 
 /* --------------------------------------------------------------------------
-   Nav active state (Option 6, left-rail-only), continuous sidebar divider
+   Nav active state (Option 6), continuous sidebar divider
    and balanced footer. Every colour resolves from theme tokens, so classic,
    dark, midnight, light, red and yellow all follow without a hardcoded hue.
+   The selected capsule is the marker: no stem rail before its rounded cap.
    -------------------------------------------------------------------------- */
 
-/* Active item: no pill, a 3 px accent rail, accent icon + label, 600 label.
-   The rail is a pseudo-element, so the item keeps its existing footprint
-   (no border or padding change). */
+/* Active item: selected tint and outline. The capsule geometry is the
+   circle; do not paint a line ahead of it. */
 #app-body #sidebar .sidebar-nav .sidebar-link.active,
 #app-body #sidebar .sidebar-footer-settings.active {
   position: relative;
   border-left: 0;
-  background: transparent;
+  background: var(--selected-bg);
   box-shadow: none;
-  color: var(--accent);
+  outline: 1px solid var(--selected-border);
+  outline-offset: -1px;
+  color: var(--selected-text);
   font-weight: 600;
 }
 #app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-icon,
-#app-body #sidebar .sidebar-footer-settings.active .sidebar-icon { color: var(--accent); }
+#app-body #sidebar .sidebar-footer-settings.active .sidebar-icon { color: var(--selected-text); }
 #app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-link-label,
 #app-body #sidebar .sidebar-footer-settings.active .sidebar-link-label { font-weight: 600; }
-#app-body #sidebar .sidebar-nav .sidebar-link.active::before,
-#app-body #sidebar .sidebar-footer-settings.active::before {
-  content: "";
-  position: absolute;
-  inset-block: 0;
-  left: 0;
-  width: 3px;
-  border-radius: 999px;
-  background: var(--accent);
-  pointer-events: none;
-}
-/* Arctic Light's accent lands a hair under 4.5:1 on its white sidebar; the
-   strong accent token clears AA in the same hue family. */
-[data-theme="light"] #app-body #sidebar .sidebar-nav .sidebar-link.active,
-[data-theme="light"] #app-body #sidebar .sidebar-footer-settings.active,
-[data-theme="light"] #app-body #sidebar .sidebar-nav .sidebar-link.active .sidebar-icon,
-[data-theme="light"] #app-body #sidebar .sidebar-footer-settings.active .sidebar-icon { color: var(--accent-strong); }
 /* The sliding gradient pill is the previous active treatment. Option 6
    replaces it; syncDockIndicator writes display inline, hence !important. */
 #app-body #sidebar .dock-active-indicator { display: none !important; }
 
 /* Continuous divider: it belongs to the non-scrolling resize gutter, never
    to the scrollable sidebar, so it runs top-to-bottom at every height. */
+@media (min-width: 641px) {
 html[data-theme="classic"] #sidebar { border-right: 0; overflow: hidden; }
 html[data-theme="classic"] .sidebar-resize-handle { border-left: 1px solid var(--border); }
 /* Only the nav scrolls: the footer stays pinned and the divider is never
@@ -10501,6 +10514,66 @@ html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar
 }
 html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-settings { flex: 0 1 auto; }
 html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-version-group { margin-left: 0; }
+}
+
+/* Keep the selected outline and add a separate inset keyboard-focus ring.
+   The elevated separator gives the 2px marker a >=3:1 adjacent contrast. */
+#app :is(.oc-mode-btn.active, .display-mode-btn.active, .overlay-color-dot.active,
+  .auto-oc-mode-button[aria-pressed="true"], .profile-view-toggle > button.active,
+  .profiles-mode-toggle > button.active):focus-visible,
+#app-body #sidebar .sidebar-nav .sidebar-link.active:focus-visible,
+#app-body #sidebar .sidebar-footer-settings.active:focus-visible,
+#app-body #sidebar .sidebar-snow-btn[aria-pressed="true"]:focus-visible,
+.rgb-mode-pill:has(input:checked:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--bg-elev), inset 0 0 0 4px var(--selected-marker);
+}
+
+/* Classic sidebar widths only. Expanded Settings must not shrink into the
+   24px snow circle, and a pressed focus ring stays inside that circle. The
+   version string takes its own line so 1.4.2 is not squeezed beside the
+   update icon; the group keeps a 24px floor so that icon cannot paint into
+   the circle. Dock themes, the narrow dock, shared circle geometry, and the
+   Option 6 balance rules above are unchanged. */
+@media (min-width: 641px) {
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-links:has(.sidebar-snow-btn:not([hidden])) {
+    gap: 8px;
+  }
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-settings {
+    min-width: max-content;
+    overflow: hidden;
+  }
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) #sidebar .sidebar-footer-settings.active {
+    overflow: hidden;
+    z-index: 1;
+  }
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-links:has(.sidebar-snow-btn:not([hidden])) .sidebar-version-group {
+    flex: 1 1 0;
+    min-width: 24px;
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-links:has(.sidebar-snow-btn:not([hidden])) .sidebar-app-version {
+    flex: 1 1 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+    white-space: nowrap;
+  }
+  html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-links:has(.sidebar-snow-btn:not([hidden])) .sidebar-update-btn {
+    flex: 0 0 24px;
+    width: 24px;
+    min-width: 24px;
+  }
+  html[data-theme="classic"] #sidebar .sidebar-snow-btn {
+    position: relative;
+    z-index: 2;
+    flex: 0 0 24px;
+  }
+  html[data-theme="classic"] #sidebar .sidebar-snow-btn:focus-visible {
+    outline-offset: -3px;
+  }
+}
 
 /* Live Monitoring Option I: a vertical metric rail of live value buttons
    beside one selected graph inside a single panel. All six themes restyle it

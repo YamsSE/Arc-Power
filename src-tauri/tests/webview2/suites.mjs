@@ -1,6 +1,10 @@
 // CDP suite definitions for the agreed WebView2 subset:
 //   dashboard, tuning (apply/waiver/fan), monitoring, profiles.
 //
+// scroll-restoration is opt-in. It is not part of that subset, and verify.mjs
+// excludes it from --suites all. A zero #page range fails the step; it is not
+// skipped, clamped, or resized.
+//
 // Every assertion runs in the page through Runtime.evaluate. Steps that need
 // main-process visibility (tray rebuild counters, FPS poll counters, window-op
 // counters, hotkey probes) are retired - see
@@ -121,6 +125,223 @@ async function clickProfileRowButton(ctx, name, label) {
     button.click();
     return true;
   })()`);
+}
+
+const SCROLL_VIEWPORT = { width: 1280, height: 820, deviceScaleFactor: 1, mobile: false };
+const SCROLL_OBSERVATION_MS = 1400;
+const SETTINGS_READY = '#settings-root .settings-shortcut-card';
+const PROFILES_READY = '#profiles-root .profile-list-card';
+let scrollSuiteSerial = 0;
+
+function scrollSuiteToken() {
+  scrollSuiteSerial += 1;
+  return `s${Date.now().toString(36)}${scrollSuiteSerial}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function settingsScrollHash() {
+  return `#/settings?scroll-suite=${scrollSuiteToken()}`;
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil(deadlineMs) {
+  const remaining = deadlineMs - Date.now();
+  if (remaining > 0) await wait(remaining);
+}
+
+function formatScrollMetrics(metrics) {
+  if (!metrics) return 'missing';
+  return `scrollTop=${metrics.scrollTop}, scrollLeft=${metrics.scrollLeft}, scrollHeight=${metrics.scrollHeight}, clientHeight=${metrics.clientHeight}, maxTop=${metrics.maxTop}`;
+}
+
+function assertPositiveRange(metrics, where) {
+  if (!metrics || !(metrics.maxTop > 0)) {
+    throw new Error(`${where}: #page scroll range is not positive (${formatScrollMetrics(metrics)})`);
+  }
+}
+
+function assertExactlyZero(metrics, where, offset) {
+  assertPositiveRange(metrics, where);
+  if (metrics.scrollTop !== 0 || metrics.scrollLeft !== 0) {
+    const restored = typeof offset === 'number' && Math.abs(metrics.scrollTop - offset) <= 1
+      ? `; returned to captured offset ${offset}`
+      : '';
+    throw new Error(`${where}: #page scrollTop and scrollLeft must be exactly 0${restored} (${formatScrollMetrics(metrics)})`);
+  }
+}
+
+function assertNearOffset(metrics, where, offset) {
+  assertPositiveRange(metrics, where);
+  if (!(metrics.maxTop > offset)) {
+    throw new Error(`${where}: #page maxTop must be greater than captured offset ${offset} (${formatScrollMetrics(metrics)})`);
+  }
+  if (Math.abs(metrics.scrollTop - offset) > 1 || metrics.scrollLeft !== 0) {
+    throw new Error(`${where}: #page scrollTop must be within 1px of ${offset} and scrollLeft 0 (${formatScrollMetrics(metrics)})`);
+  }
+}
+
+async function withScrollViewport(ctx, run) {
+  await ctx.cdp.send('Emulation.setDeviceMetricsOverride', SCROLL_VIEWPORT, ctx.timeoutMs);
+  const frames = await ctx.cdp.evaluate(
+    'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+    { timeoutMs: ctx.timeoutMs },
+  );
+  if (frames !== true) throw new Error('two animation frames did not complete after setDeviceMetricsOverride');
+  try {
+    return await run();
+  } finally {
+    await ctx.cdp.send('Emulation.clearDeviceMetricsOverride', {}, ctx.timeoutMs).catch(() => {});
+  }
+}
+
+async function measurePage(ctx) {
+  const metrics = await ctx.cdp.evaluate(`(() => {
+    const page = document.getElementById('page');
+    if (!page) return null;
+    return {
+      scrollTop: page.scrollTop,
+      scrollLeft: page.scrollLeft,
+      scrollHeight: page.scrollHeight,
+      clientHeight: page.clientHeight,
+      maxTop: page.scrollHeight - page.clientHeight,
+    };
+  })()`, { timeoutMs: ctx.timeoutMs });
+  if (!metrics) throw new Error('#page is missing');
+  return metrics;
+}
+
+async function waitForSelector(ctx, selector) {
+  const found = await ctx.cdp.waitFor(`!!document.querySelector(${q(selector)})`, {
+    timeoutMs: ctx.timeoutMs,
+    description: selector,
+  });
+  if (!found) throw new Error(`ready selector never appeared: ${selector}`);
+}
+
+async function assignLocationHash(ctx, hash) {
+  await ctx.cdp.evaluate(`location.hash = ${q(hash)}`);
+  const assignedAt = Date.now();
+  await ctx.cdp.waitFor(`location.hash === ${q(hash)}`, {
+    timeoutMs: ctx.timeoutMs,
+    description: hash,
+  });
+  return assignedAt;
+}
+
+async function openReady(ctx, hash, selector) {
+  const assignedAt = await assignLocationHash(ctx, hash);
+  await waitForSelector(ctx, selector);
+  const metrics = await measurePage(ctx);
+  assertPositiveRange(metrics, `${hash} after ${selector}`);
+  return { assignedAt, readyAt: Date.now(), metrics };
+}
+
+async function captureSettingsOffset(ctx) {
+  const opened = await openReady(ctx, '#/settings', SETTINGS_READY);
+  await waitUntil(opened.readyAt + SCROLL_OBSERVATION_MS);
+  const applied = await ctx.cdp.evaluate(`(() => {
+    const page = document.getElementById('page');
+    if (!page) throw new Error('#page is missing');
+    const maxTop = page.scrollHeight - page.clientHeight;
+    if (!(maxTop > 0)) {
+      throw new Error('#page scroll range is not positive (scrollTop=' + page.scrollTop + ', scrollLeft=' + page.scrollLeft + ', scrollHeight=' + page.scrollHeight + ', clientHeight=' + page.clientHeight + ', maxTop=' + maxTop + ')');
+    }
+    const target = Math.min(400, maxTop);
+    page.scrollLeft = 0;
+    page.scrollTop = target;
+    return {
+      target,
+      scrollTop: page.scrollTop,
+      scrollLeft: page.scrollLeft,
+      scrollHeight: page.scrollHeight,
+      clientHeight: page.clientHeight,
+      maxTop: page.scrollHeight - page.clientHeight,
+    };
+  })()`, { timeoutMs: ctx.timeoutMs });
+  if (!(applied.scrollTop > 0) || applied.scrollTop !== applied.target || applied.scrollLeft !== 0) {
+    throw new Error(`applied #page scrollTop must be > 0 and equal ${applied.target} with scrollLeft 0 (${formatScrollMetrics(applied)})`);
+  }
+  return applied.scrollTop;
+}
+
+function assertReturnedToOffset(metrics, where, offset) {
+  assertPositiveRange(metrics, where);
+  if (Math.abs(metrics.scrollTop - offset) > 1 || metrics.scrollLeft !== 0) {
+    throw new Error(`${where}: #page scrollTop must be within 1px of ${offset} and scrollLeft 0 (${formatScrollMetrics(metrics)})`);
+  }
+}
+
+async function observeZero(ctx, where, offset, deadlineMs) {
+  let metrics = await measurePage(ctx);
+  assertExactlyZero(metrics, where, offset);
+  while (Date.now() < deadlineMs) {
+    await wait(Math.min(100, deadlineMs - Date.now()));
+    metrics = await measurePage(ctx);
+    assertExactlyZero(metrics, where, offset);
+  }
+  return metrics;
+}
+
+async function watchHistoryDestination(ctx, direction, hash, selector, where, offset) {
+  await ctx.cdp.evaluate(direction === 'back' ? 'history.back()' : 'history.forward()');
+  await ctx.cdp.waitFor(`location.hash === ${q(hash)}`, {
+    timeoutMs: ctx.timeoutMs,
+    description: `${where} hash ${hash}`,
+  });
+  const navigatedAt = Date.now();
+  await waitForSelector(ctx, selector);
+  return observeZero(ctx, where, offset, navigatedAt + SCROLL_OBSERVATION_MS);
+}
+
+async function waitForReplacedSettings(ctx, token) {
+  const found = await ctx.cdp.waitFor(`(() => {
+    const root = document.getElementById('settings-root');
+    return !!document.querySelector(${q(SETTINGS_READY)}) && !!root && root.__scrollSuiteToken !== ${q(token)};
+  })()`, {
+    timeoutMs: ctx.timeoutMs,
+    description: 'replaced #settings-root',
+  });
+  if (!found) throw new Error('ready selector never appeared or #settings-root was not replaced');
+  const metrics = await measurePage(ctx);
+  assertPositiveRange(metrics, 'replaced #settings-root');
+  return metrics;
+}
+
+async function assertFocusinStaysZero(ctx, token, assignedAt) {
+  const deadline = assignedAt + SCROLL_OBSERVATION_MS;
+  let replaced = false;
+  for (;;) {
+    const state = await ctx.cdp.evaluate(`(() => {
+      const page = document.getElementById('page');
+      const root = document.getElementById('settings-root');
+      if (!page) return null;
+      const ready = !!document.querySelector(${q(SETTINGS_READY)});
+      return {
+        scrollTop: page.scrollTop,
+        scrollLeft: page.scrollLeft,
+        scrollHeight: page.scrollHeight,
+        clientHeight: page.clientHeight,
+        maxTop: page.scrollHeight - page.clientHeight,
+        ready,
+        replaced: !!root && root.__scrollSuiteToken !== ${q(token)},
+      };
+    })()`, { timeoutMs: ctx.timeoutMs });
+    if (!state) throw new Error('input-cancel focusin: #page is missing');
+    if (state.scrollTop !== 0 || state.scrollLeft !== 0) {
+      throw new Error(`input-cancel focusin: #page scroll must stay exactly 0 (${formatScrollMetrics(state)})`);
+    }
+    if (state.ready && state.replaced) {
+      replaced = true;
+      assertPositiveRange(state, 'input-cancel focusin after replaced #settings-root');
+    }
+    if (replaced && Date.now() >= deadline) return state;
+    if (!replaced && Date.now() >= assignedAt + ctx.timeoutMs) {
+      throw new Error(`input-cancel focusin: ready selector never appeared or #settings-root was not replaced (${formatScrollMetrics(state)})`);
+    }
+    await wait(100);
+  }
 }
 
 export const SUITES = {
@@ -805,6 +1026,125 @@ export const SUITES = {
           await ctx.cdp.evaluate(`document.querySelector('.modal button.btn-danger')?.click()`);
           await ctx.cdp.waitFor(`!(${profileRow('cdp profile')})`, { timeoutMs: 8000, description: 'profile row to disappear' });
           return 'delete confirmed; the row is gone';
+        },
+      },
+    ],
+  },
+
+  'scroll-restoration': {
+    description: 'Opt-in #page cross-page reset, same-page restore, hash history, and input cancel',
+    steps: [
+      {
+        name: 'cross-page-reset',
+        async run(ctx) {
+          return withScrollViewport(ctx, async () => {
+            const offset = await captureSettingsOffset(ctx);
+            const assignedAt = await assignLocationHash(ctx, '#/profiles');
+            await waitForSelector(ctx, PROFILES_READY);
+            const atReady = await measurePage(ctx);
+            assertExactlyZero(atReady, 'cross-page-reset at profiles ready', offset);
+            await waitUntil(assignedAt + SCROLL_OBSERVATION_MS);
+            const settled = await measurePage(ctx);
+            assertExactlyZero(settled, `cross-page-reset at >=${SCROLL_OBSERVATION_MS}ms`, offset);
+            return `profiles reset to 0,0 after settings offset ${offset} (${formatScrollMetrics(settled)})`;
+          });
+        },
+      },
+      {
+        name: 'same-page-restore',
+        async run(ctx) {
+          return withScrollViewport(ctx, async () => {
+            const offset = await captureSettingsOffset(ctx);
+            const token = scrollSuiteToken();
+            const hash = settingsScrollHash();
+            await ctx.cdp.evaluate(`(() => {
+              const root = document.getElementById('settings-root');
+              if (!root) throw new Error('#settings-root missing before same-page navigation');
+              root.__scrollSuiteToken = ${q(token)};
+            })()`, { timeoutMs: ctx.timeoutMs });
+            const assignedAt = await assignLocationHash(ctx, hash);
+            const atReady = await waitForReplacedSettings(ctx, token);
+            assertNearOffset(atReady, 'same-page-restore at ready', offset);
+            await waitUntil(assignedAt + SCROLL_OBSERVATION_MS);
+            const settled = await measurePage(ctx);
+            assertNearOffset(settled, `same-page-restore at >=${SCROLL_OBSERVATION_MS}ms`, offset);
+            return `same-page restore held ${offset}px on a replaced #settings-root (${formatScrollMetrics(settled)})`;
+          });
+        },
+      },
+      {
+        name: 'hash-back-forward',
+        async run(ctx) {
+          return withScrollViewport(ctx, async () => {
+            const offset = await captureSettingsOffset(ctx);
+            const settingsHash = await ctx.cdp.evaluate('location.hash', { timeoutMs: ctx.timeoutMs });
+            if (settingsHash !== '#/settings') throw new Error(`hash-back-forward expected #/settings before leaving, got ${settingsHash}`);
+            await assignLocationHash(ctx, '#/profiles');
+            await waitForSelector(ctx, PROFILES_READY);
+            const profilesAtEntry = await measurePage(ctx);
+            assertExactlyZero(profilesAtEntry, 'hash-back-forward profiles entry', offset);
+            await watchHistoryDestination(ctx, 'back', settingsHash, SETTINGS_READY, 'hash-back-forward settings after back', offset);
+            const profiles = await watchHistoryDestination(ctx, 'forward', '#/profiles', PROFILES_READY, 'hash-back-forward profiles after forward', offset);
+            return `back/forward stayed at 0,0; settings did not restore ${offset}px (${formatScrollMetrics(profiles)})`;
+          });
+        },
+      },
+      {
+        name: 'input-cancel',
+        async run(ctx) {
+          return withScrollViewport(ctx, async () => {
+            const offset = await captureSettingsOffset(ctx);
+            const cancelToken = scrollSuiteToken();
+            const cancelHash = settingsScrollHash();
+            await ctx.cdp.evaluate(`(() => {
+              const page = document.getElementById('page');
+              const root = document.getElementById('settings-root');
+              const ready = document.querySelector(${q(SETTINGS_READY)});
+              if (!page || !root || !ready) throw new Error('settings not ready before focusin cancel');
+              if (!(page.scrollTop > 0) || page.scrollTop !== ${JSON.stringify(offset)}) {
+                throw new Error('settings is not holding offset ' + ${JSON.stringify(offset)} + ' (scrollTop=' + page.scrollTop + ', scrollLeft=' + page.scrollLeft + ', scrollHeight=' + page.scrollHeight + ', clientHeight=' + page.clientHeight + ', maxTop=' + (page.scrollHeight - page.clientHeight) + ')');
+              }
+              const button = document.querySelector('#sidebar button') || document.querySelector('#titlebar button');
+              if (!button || !button.isConnected) throw new Error('no already connected button to focus');
+              root.__scrollSuiteToken = ${q(cancelToken)};
+              location.hash = ${q(cancelHash)};
+              if (!button.isConnected) throw new Error('button disconnected before focus');
+              button.focus();
+              page.scrollTop = 0;
+              page.scrollLeft = 0;
+            })()`, { timeoutMs: ctx.timeoutMs });
+            const cancelAssignedAt = Date.now();
+            await assertFocusinStaysZero(ctx, cancelToken, cancelAssignedAt);
+
+            const keepToken = scrollSuiteToken();
+            const keepHash = settingsScrollHash();
+            await ctx.cdp.evaluate(`(() => {
+              const page = document.getElementById('page');
+              const root = document.getElementById('settings-root');
+              const ready = document.querySelector(${q(SETTINGS_READY)});
+              if (!page || !root || !ready) throw new Error('settings not ready before non-cancelling key');
+              const maxTop = page.scrollHeight - page.clientHeight;
+              if (!(maxTop > 0)) {
+                throw new Error('settings scroll range is not positive (scrollTop=' + page.scrollTop + ', scrollLeft=' + page.scrollLeft + ', scrollHeight=' + page.scrollHeight + ', clientHeight=' + page.clientHeight + ', maxTop=' + maxTop + ')');
+              }
+              page.scrollLeft = 0;
+              page.scrollTop = ${JSON.stringify(offset)};
+              if (!(page.scrollTop > 0) || page.scrollTop !== ${JSON.stringify(offset)}) {
+                throw new Error('settings is not holding offset ' + ${JSON.stringify(offset)} + ' (scrollTop=' + page.scrollTop + ', scrollLeft=' + page.scrollLeft + ', scrollHeight=' + page.scrollHeight + ', clientHeight=' + page.clientHeight + ', maxTop=' + (page.scrollHeight - page.clientHeight) + ')');
+              }
+              root.__scrollSuiteToken = ${q(keepToken)};
+              location.hash = ${q(keepHash)};
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+              page.scrollTop = 0;
+              page.scrollLeft = 0;
+            })()`, { timeoutMs: ctx.timeoutMs });
+            const keepAssignedAt = Date.now();
+            await waitForReplacedSettings(ctx, keepToken);
+            await waitUntil(keepAssignedAt + SCROLL_OBSERVATION_MS);
+            const settled = await measurePage(ctx);
+            assertReturnedToOffset(settled, 'input-cancel non-listed key a', offset);
+            return `focusin kept #page at 0; key a restored ${offset}px (${formatScrollMetrics(settled)})`;
+          });
         },
       },
     ],

@@ -384,10 +384,31 @@ test('Profiles list card wraps the toolbar and list in the collapse body with no
   assert.match(listBodyBlock, /hidden: listCollapsed/);
   assert.equal((listBodyBlock.match(/listCollapsed/g) ?? []).length, 2, 'only className and hidden depend on listCollapsed');
 
-  assert.match(listBodyBlock, /children:\s*\[\s*el\('div', \{ class: 'profile-browser-toolbar' \}/);
+  assert.match(listBodyBlock, /children:\s*\[\s*el\('div', \{ class: 'profile-browser-toolbar'/);
   assert.match(listBodyBlock, /class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile \+', onClick: \(\) => void onCreate\(\)/);
-  assert.match(listBodyBlock, /text: 'Export', onClick: \(\) => void exportProfiles\(\)/);
-  assert.match(listBodyBlock, /text: 'Import', onClick: importProfiles/);
+  const toolbarOrder = ['profile-create', 'profile-export', 'profile-import', "text: 'Show'", "text: 'Sort'", 'profile-view-toggle'];
+  let toolbarAt = -1;
+  for (const marker of toolbarOrder) {
+    const at = listBodyBlock.indexOf(marker);
+    assert.ok(at > toolbarAt, 'toolbar order missing ' + marker);
+    toolbarAt = at;
+  }
+  const statusAt = listBodyBlock.indexOf('profile-transfer-status');
+  assert.ok(statusAt > listBodyBlock.indexOf('profile-view-toggle'), 'status follows the view toggle');
+  assert.ok(statusAt < listBodyBlock.indexOf('profile-empty'), 'status stays inside the toolbar');
+  assert.match(listBodyBlock, /profileTransferButtonState\(transferBusy\)/);
+  assert.match(listBodyBlock, /PROFILE_TRANSFER_EXPORT_ARIA/);
+  assert.match(listBodyBlock, /PROFILE_TRANSFER_IMPORT_ARIA/);
+  assert.match(listBodyBlock, /PROFILE_TRANSFER_EXPORT_TITLE/);
+  assert.match(listBodyBlock, /PROFILE_TRANSFER_IMPORT_TITLE/);
+  assert.match(listBodyBlock, /dataset:\s*\{\s*transferMode:/);
+  assert.match(listBodyBlock, /class: 'profile-transfer-status sr-only'/);
+  assert.match(listBodyBlock, /role: 'status'/);
+  assert.match(listBodyBlock, /'aria-live': 'polite'/);
+  assert.match(listBodyBlock, /'aria-disabled': transferButtons\.exportButton\.ariaDisabled \? 'true' : undefined/);
+  assert.match(listBodyBlock, /'aria-disabled': transferButtons\.importButton\.ariaDisabled \? 'true' : undefined/);
+  assert.match(listBodyBlock, /is-busy/);
+  assert.doesNotMatch(listBodyBlock, /(?<!aria-)disabled:/);
   assert.match(listBodyBlock, /text: 'Show'/);
   assert.match(listBodyBlock, /ariaLabel: 'Show profiles'/);
   assert.match(listBodyBlock, /text: 'Sort'/);
@@ -451,6 +472,7 @@ test('Installed Games card moves actions into the body, omits the count until lo
   assert.match(gamesBodyBlock, /class: 'btn btn-primary btn-sm game-catalog-add', text: 'Manually Add Game', onclick: \(\) => void addGameManually\(\)/);
   assert.match(gamesBodyBlock, /class: 'btn btn-ghost btn-sm game-catalog-scan', text: 'Scan for Games', onclick: \(\) => void scanGameCatalog\(\)/);
   assert.match(gamesBodyBlock, /class: 'btn btn-ghost btn-sm game-catalog-refresh', text: 'Refresh', onclick: \(\) => void scanGameCatalog\(\)/);
+  assert.doesNotMatch(gamesBodyBlock, /profile-export|profile-import|profilesExportFile|profilesImportFile/);
   const addIndex = gamesBodyBlock.indexOf('game-catalog-add');
   const scanIndex = gamesBodyBlock.indexOf('game-catalog-scan');
   const refreshIndex = gamesBodyBlock.indexOf('game-catalog-refresh');
@@ -489,6 +511,26 @@ test('builds only read persisted collapse state and only toggle persist writes i
 test('existing rebuild paths still re-render and therefore reapply persisted collapse state', () => {
   assert.match(sourceRegion('const refresh = async', 'const renderList ='), /renderList\(\);/);
   assert.match(sourceRegion('const importProfiles =', 'const modeToggle ='), /renderList\(\);/);
+  const exportBlock = sourceRegion('const exportProfiles =', 'const importProfiles =');
+  const importBlock = sourceRegion('const importProfiles =', 'const modeToggle =');
+  assert.match(exportBlock, /if \(transferBusy\) return;/);
+  assert.match(exportBlock, /profileTransferMockToast\('export'\)/);
+  assert.match(exportBlock, /api\.profilesExportFile\(\)/);
+  assert.doesNotMatch(exportBlock, /profilesExport\(/);
+  assert.doesNotMatch(exportBlock, /renderList\(/);
+  assert.match(importBlock, /if \(transferBusy\) return;/);
+  assert.match(importBlock, /profileTransferMockToast\('import'\)/);
+  assert.match(importBlock, /api\.profilesImportFile\(\)/);
+  assert.match(importBlock, /profileTransferImportOutcome\(/);
+  assert.doesNotMatch(importBlock, /profilesImport\(/);
+  assert.doesNotMatch(profilesSource, /createObjectURL/);
+  assert.doesNotMatch(profilesSource, /new Blob/);
+  assert.doesNotMatch(profilesSource, /link\.download/);
+  assert.doesNotMatch(profilesSource, /input\.type = 'file'/);
+  assert.doesNotMatch(profilesSource, /Arc-Power-Profile\.json/);
+  assert.doesNotMatch(profilesSource, /Nothing to import/);
+  assert.doesNotMatch(profilesSource, /The file contains no profiles\./);
+  assert.doesNotMatch(profilesSource, /No profiles applied/);
   assert.match(sourceRegion('const modeToggle =', 'const syncGameCatalogSession ='), /renderList\(\);/);
   assert.match(sourceRegion('const scanGameCatalog = async', 'const addGameManually ='), /renderGameCatalog\(\);/);
   assert.match(sourceRegion('const addGameManually = async', 'const openGameView ='), /renderGameCatalog\(\);/);

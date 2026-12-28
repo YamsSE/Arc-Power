@@ -675,7 +675,7 @@ export interface VideoControllerInfo {
   pcieReason?: string | null;
 }
 
-/** One-shot Intel-driver PCIe link check (explicit click only, read-only). */
+/** Dormant one-shot Intel-driver PCIe link check (bridge-only; no Dashboard trigger). Read-only. */
 export interface PcieCheckSpeed {
   gen: number;
   width: number;

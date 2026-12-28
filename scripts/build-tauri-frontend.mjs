@@ -48,7 +48,8 @@ const eventChannels = [...new Set([...preload.matchAll(/ipcRenderer\.on\('([^']+
 // rgb-profile-list/save/rename/delete/set-startup add LE profiles;
 // tuning-recovery-transaction adds the host-coordinated Auto Tuning recovery;
 // pcie:check-link adds the explicit one-shot read-only PCIe state check.
-if (invokeChannels.length !== 186 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
+// profiles-export-file and profiles-import-file add the native profile file dialogs.
+if (invokeChannels.length !== 188 || eventChannels.length !== 23) throw new Error(`Preload contract changed: ${invokeChannels.length} invokes, ${eventChannels.length} events; review migration coverage`);
 await fs.mkdir(path.join(root, 'src-tauri/generated'), { recursive: true });
 await fs.writeFile(path.join(root, 'src-tauri/generated/bridge-contract.json'), JSON.stringify({
   invokeChannels, eventChannels: [...new Set([...eventChannels, ...Object.values(TAURI_ROLE_EVENTS).flat()])].sort(),

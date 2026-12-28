@@ -15,7 +15,7 @@ use super::gpu_units::igcl_to_canonical;
 use super::igcl_raw::{ctl_oc_control_info_t, ctl_voltage_frequency_point_t};
 use super::igcl_read_only::ControlSnapshot;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The control keys recovery proves, in reporting order. `fan`, `gpuLock`
 /// and `vfCurve` are not scalar controls; their entries carry readability
@@ -66,6 +66,29 @@ pub enum VfDefault {
     Supported { stock: Option<Vec<VfPoint>> },
 }
 
+/// Live Sysman sustained and burst on the Tuning domain. Not persisted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct A380PowerPair {
+    pub sustained_w: f64,
+    pub burst_w: f64,
+}
+
+/// Independently trusted A380 stock Sysman pair, or an unreadable field.
+/// Stored on the witness, never on the shared recovery-state JSON.
+#[derive(Clone, Debug, PartialEq)]
+pub enum A380StockPower {
+    Captured { sustained_w: f64, burst_w: f64 },
+    Unreadable { field: &'static str },
+}
+
+/// One corrective restore: each captured Sysman field, plus the IGCL Default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct A380StockPowerRestore {
+    pub sustained_w: f64,
+    pub burst_w: f64,
+    pub igcl_default_w: f64,
+}
+
 /// Everything one probe-free, identity-bound snapshot can say about the
 /// driver's own stock defaults.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +103,9 @@ pub struct RecoveryWitness {
     /// (stock) or "the driver claims OC support but every control read failed"
     /// (unprovable).
     pub oc_supported: bool,
+    /// A380 only. `None` means no independently trusted pair provenance is available.
+    /// This field is not part of the persisted recovery document.
+    pub a380_stock_power: Option<A380StockPower>,
 }
 
 /// The proof result for one state read against one witness.
@@ -97,6 +123,63 @@ pub enum StockVerdict {
 pub struct RecoveryEvidence {
     pub witness: RecoveryWitness,
     pub state: Value,
+}
+
+pub(crate) const MAX_RECOVERY_EVIDENCE_SEQ: u64 = 9_007_199_254_740_991;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryReadSource { Evidence, State }
+#[allow(dead_code)]
+impl RecoveryReadSource { pub(crate) fn as_str(self) -> &'static str { match self { Self::Evidence => "evidence", Self::State => "state" } } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryReadPhase { InitialProve, RestoreInitial, PostReset, Confirmation, FanPatch, CoreOffset }
+#[allow(dead_code)]
+impl RecoveryReadPhase { pub(crate) fn as_str(self) -> &'static str { match self { Self::InitialProve => "initial-prove", Self::RestoreInitial => "restore-initial", Self::PostReset => "post-reset", Self::Confirmation => "confirmation", Self::FanPatch => "fan-patch", Self::CoreOffset => "core-offset" } } }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RecoveryReadVerdict { Stock, NotStock(String), Unprovable(String) }
+#[allow(dead_code)]
+impl RecoveryReadVerdict {
+    pub(crate) fn verdict(&self) -> &'static str { match self { Self::Stock => "stock", Self::NotStock(_) => "not-stock", Self::Unprovable(_) => "unprovable" } }
+    pub(crate) fn reason(&self) -> Option<&str> { match self { Self::Stock => None, Self::NotStock(reason) | Self::Unprovable(reason) => Some(reason) } }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RecoveryReadResult { Ok { state: Value, verdict: Option<RecoveryReadVerdict> }, Error { error: String } }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecoveryReadRecord { pub(crate) seq: u64, pub(crate) source: RecoveryReadSource, pub(crate) phase: RecoveryReadPhase, pub(crate) device_key: String, pub(crate) result: RecoveryReadResult }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RecoveryDriverResetRecord { Reset, Unavailable, Error(String) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryWaiverRecord { Discarded, Unavailable }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryWarningState { Possible, Unprovable }
+#[allow(dead_code)]
+impl RecoveryWarningState { pub(crate) fn as_str(self) -> &'static str { match self { Self::Possible => "possible", Self::Unprovable => "unprovable" } } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum RecoveryWarningStockVerdict { NotStock, Unprovable }
+#[allow(dead_code)]
+impl RecoveryWarningStockVerdict { pub(crate) fn as_str(self) -> &'static str { match self { Self::NotStock => "not-stock", Self::Unprovable => "unprovable" } } }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecoveryPartialResetWarningRecord { pub(crate) state: RecoveryWarningState, pub(crate) reason: String, pub(crate) read_seqs: Vec<u64>, pub(crate) write_attempted: bool, pub(crate) stock_verdict: Option<RecoveryWarningStockVerdict> }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecoveryEvidenceLog { next_seq: u64, witness: Option<RecoveryWitness>, driver_reset: Option<RecoveryDriverResetRecord>, waiver: Option<RecoveryWaiverRecord>, reads: Vec<RecoveryReadRecord>, partial_reset_warning: Option<RecoveryPartialResetWarningRecord> }
+#[allow(dead_code)]
+impl RecoveryEvidenceLog {
+    pub(crate) fn new() -> Self { Self { next_seq: 1, witness: None, driver_reset: None, waiver: None, reads: Vec::new(), partial_reset_warning: None } }
+    pub(crate) fn starting_at(start_seq: u64) -> Result<Self, String> { if start_seq == 0 || start_seq > MAX_RECOVERY_EVIDENCE_SEQ { return Err(format!("recovery evidence sequence must be between 1 and {MAX_RECOVERY_EVIDENCE_SEQ}")); } Ok(Self { next_seq: start_seq, ..Self::new() }) }
+    pub(crate) fn next_seq(&self) -> u64 { self.next_seq }
+    pub(crate) fn witness(&self) -> Option<&RecoveryWitness> { self.witness.as_ref() }
+    pub(crate) fn driver_reset(&self) -> Option<&RecoveryDriverResetRecord> { self.driver_reset.as_ref() }
+    pub(crate) fn waiver(&self) -> Option<&RecoveryWaiverRecord> { self.waiver.as_ref() }
+    pub(crate) fn reads(&self) -> &[RecoveryReadRecord] { &self.reads }
+    pub(crate) fn partial_reset_warning(&self) -> Option<&RecoveryPartialResetWarningRecord> { self.partial_reset_warning.as_ref() }
+    fn allocate_seq(&mut self) -> Result<u64, String> { let seq = self.next_seq; if seq == 0 || seq > MAX_RECOVERY_EVIDENCE_SEQ { return Err("recovery evidence sequence exhausted".to_owned()); } self.next_seq = seq.checked_add(1).ok_or_else(|| "recovery evidence sequence overflow".to_owned())?; Ok(seq) }
+    fn record_warning(&mut self, warning: RecoveryPartialResetWarningRecord) -> Result<(), String> { if self.partial_reset_warning.is_some() { return Err("recovery evidence already contains a partial-reset warning".to_owned()); } validate_partial_reset_warning(&warning, &self.reads)?; self.partial_reset_warning = Some(warning); Ok(()) }
+}
+fn validate_partial_reset_warning(warning: &RecoveryPartialResetWarningRecord, reads: &[RecoveryReadRecord]) -> Result<(), String> {
+    if !warning.write_attempted || (warning.state == RecoveryWarningState::Possible && warning.read_seqs.is_empty()) || (warning.read_seqs.is_empty() && (warning.state != RecoveryWarningState::Unprovable || warning.stock_verdict.is_some())) { return Err("invalid partial-reset warning evidence".to_owned()); }
+    let mut seen = BTreeSet::new();
+    for &seq in &warning.read_seqs { if seq == 0 || seq > MAX_RECOVERY_EVIDENCE_SEQ || !seen.insert(seq) || !reads.iter().any(|read| read.seq == seq) { return Err("invalid partial-reset warning evidence".to_owned()); } }
+    Ok(())
 }
 
 impl RecoveryWitness {
@@ -180,6 +263,7 @@ impl RecoveryWitness {
             fan,
             vf,
             oc_supported: oc.bSupported != 0,
+            a380_stock_power: None,
         }
     }
 
@@ -928,14 +1012,55 @@ pub trait RecoveryHardware: Send + Sync {
     /// the Alchemist frequency-offset guard) so the next renderer read is the
     /// driver's own value; the default does nothing.
     fn stock_proven(&self, _t: &RecoveryTarget) {}
+    /// Live Sysman sustained and burst. Non-A380 hardware returns `Ok(None)`
+    /// and does not touch Sysman.
+    fn read_a380_power_pair(&self, _t: &RecoveryTarget) -> Result<Option<A380PowerPair>, String> {
+        Ok(None)
+    }
+    /// One corrective write of the captured stock pair and the IGCL Default.
+    /// Non-A380 hardware does nothing.
+    fn restore_a380_stock_power(
+        &self,
+        _t: &RecoveryTarget,
+        _stock: &A380StockPowerRestore,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Prove the target is already at the driver's stock defaults. The verdict
 /// comes only from the witness and the state read with it; a successful write
 /// never decides anything.
-pub fn prove_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> Result<StockVerdict, String> {
-    let evidence = hw.evidence(t)?;
-    Ok(evidence.witness.prove(&evidence.state, t.device_key()))
+pub fn prove_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> Result<StockVerdict, String> { prove_stock_inner(hw, t, None) }
+
+#[allow(dead_code)]
+pub(crate) fn prove_stock_logged(hw: &dyn RecoveryHardware, t: &RecoveryTarget, log: &mut RecoveryEvidenceLog) -> Result<StockVerdict, String> { prove_stock_inner(hw, t, Some(log)) }
+
+fn prove_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, log: Option<&mut RecoveryEvidenceLog>) -> Result<StockVerdict, String> {
+    let (_, verdict, _) = read_evidence_logged(hw, t, RecoveryReadPhase::InitialProve, log)?;
+    Ok(verdict)
+}
+
+fn read_verdict(verdict: StockVerdict) -> RecoveryReadVerdict {
+    match verdict { StockVerdict::Stock => RecoveryReadVerdict::Stock, StockVerdict::NotStock(reason) => RecoveryReadVerdict::NotStock(reason), StockVerdict::Unprovable(reason) => RecoveryReadVerdict::Unprovable(reason) }
+}
+
+fn read_evidence_logged(hw: &dyn RecoveryHardware, t: &RecoveryTarget, phase: RecoveryReadPhase, mut log: Option<&mut RecoveryEvidenceLog>) -> Result<(RecoveryEvidence, StockVerdict, Option<u64>), String> {
+    let seq = match log.as_deref_mut() { Some(log) => Some(log.allocate_seq()?), None => None };
+    match hw.evidence(t) {
+        Ok(evidence) => {
+            let verdict = judge_stock(hw, t, &evidence.witness, &evidence.state);
+            if let (Some(log), Some(seq)) = (log.as_deref_mut(), seq) {
+                log.witness = Some(evidence.witness.clone());
+                log.reads.push(RecoveryReadRecord { seq, source: RecoveryReadSource::Evidence, phase, device_key: t.device_key().to_owned(), result: RecoveryReadResult::Ok { state: evidence.state.clone(), verdict: Some(read_verdict(verdict.clone())) } });
+            }
+            Ok((evidence, verdict, seq))
+        }
+        Err(error) => {
+            if let (Some(log), Some(seq)) = (log.as_deref_mut(), seq) { log.reads.push(RecoveryReadRecord { seq, source: RecoveryReadSource::Evidence, phase, device_key: t.device_key().to_owned(), result: RecoveryReadResult::Error { error: error.clone() } }); }
+            Err(error)
+        }
+    }
 }
 
 /// Revalidate through the hardware's own inventory so fake IO and the live
@@ -954,14 +1079,27 @@ fn unprovable_restore(reason: &str) -> String {
 /// A second consecutive Stock prove from a fresh identity-bound read.
 /// The caller clears the VF cleanup latch only when this returns Stock;
 /// a single prove (including prove_stock) never clears it.
-fn confirmation_stock_prove(
-    hw: &dyn RecoveryHardware,
-    t: &RecoveryTarget,
-    witness: &RecoveryWitness,
-) -> Result<StockVerdict, String> {
+fn confirmation_stock_prove(hw: &dyn RecoveryHardware, t: &RecoveryTarget, witness: &RecoveryWitness, log: Option<&mut RecoveryEvidenceLog>) -> Result<(StockVerdict, Option<u64>), String> {
     revalidate_with(hw, t)?;
-    let state = hw.read_state(t)?;
-    Ok(witness.prove(&state, t.device_key()))
+    let (_, verdict, seq) = read_state_logged(hw, t, RecoveryReadPhase::Confirmation, Some(witness), log)?;
+    Ok((verdict.expect("confirmation read is judged"), seq))
+}
+
+fn read_state_logged(hw: &dyn RecoveryHardware, t: &RecoveryTarget, phase: RecoveryReadPhase, witness: Option<&RecoveryWitness>, mut log: Option<&mut RecoveryEvidenceLog>) -> Result<(Value, Option<StockVerdict>, Option<u64>), String> {
+    let seq = match log.as_deref_mut() { Some(log) => Some(log.allocate_seq()?), None => None };
+    match hw.read_state(t) {
+        Ok(state) => {
+            let verdict = witness.map(|witness| judge_stock(hw, t, witness, &state));
+            if let (Some(log), Some(seq)) = (log.as_deref_mut(), seq) {
+                log.reads.push(RecoveryReadRecord { seq, source: RecoveryReadSource::State, phase, device_key: t.device_key().to_owned(), result: RecoveryReadResult::Ok { state: state.clone(), verdict: verdict.clone().map(read_verdict) } });
+            }
+            Ok((state, verdict, seq))
+        }
+        Err(error) => {
+            if let (Some(log), Some(seq)) = (log.as_deref_mut(), seq) { log.reads.push(RecoveryReadRecord { seq, source: RecoveryReadSource::State, phase, device_key: t.device_key().to_owned(), result: RecoveryReadResult::Error { error: error.clone() } }); }
+            Err(error)
+        }
+    }
 }
 
 /// The last step before any restore success: the core frequency offset is an
@@ -971,11 +1109,7 @@ fn confirmation_stock_prove(
 /// stays applied. A non-zero fresh read is corrected once through the
 /// per-control patch lane and re-read; a failed write or a residual offset is
 /// an error, never a success.
-fn settle_core_offset(
-    hw: &dyn RecoveryHardware,
-    t: &RecoveryTarget,
-    witness: &RecoveryWitness,
-) -> Result<(), String> {
+fn settle_core_offset(hw: &dyn RecoveryHardware, t: &RecoveryTarget, witness: &RecoveryWitness, mut log: Option<&mut RecoveryEvidenceLog>) -> Result<(), String> {
     if !matches!(
         witness.control("gpuFreqOffsetMhz"),
         Some(ControlRead::Supported { .. })
@@ -985,7 +1119,7 @@ fn settle_core_offset(
         return Ok(());
     }
     let offset = |state: &Value| state.get("gpuFreqOffsetMhz").and_then(Value::as_f64);
-    let state = hw.read_state(t)?;
+    let (state, _, _) = read_state_logged(hw, t, RecoveryReadPhase::CoreOffset, None, log.as_deref_mut())?;
     let Some(value) = offset(&state) else {
         return Err("recovery: the core frequency offset could not be read back".to_owned());
     };
@@ -998,7 +1132,7 @@ fn settle_core_offset(
                 "recovery: the core frequency offset ({value} MHz) could not be written back to 0: {error}"
             )
         })?;
-    let after = hw.read_state(t)?;
+    let (after, _, _) = read_state_logged(hw, t, RecoveryReadPhase::CoreOffset, None, log.as_deref_mut())?;
     match offset(&after) {
         Some(value) if auto_oc::stock_matches(0.0, value) => Ok(()),
         Some(value) => Err(format!(
@@ -1013,15 +1147,144 @@ fn settle_core_offset(
 
 /// Finish a proven restore: settle the one control whose driver default is an
 /// offset, then clear the VF cleanup latch and any host display mask only now.
-fn settle_stock(
-    hw: &dyn RecoveryHardware,
-    t: &RecoveryTarget,
-    witness: &RecoveryWitness,
-) -> Result<StockVerdict, String> {
-    settle_core_offset(hw, t, witness)?;
+fn settle_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget, witness: &RecoveryWitness, log: Option<&mut RecoveryEvidenceLog>) -> Result<StockVerdict, String> {
+    settle_core_offset(hw, t, witness, log)?;
     super::vf_apply::clear_cleanup_latch_for_device(t.device_key());
     hw.stock_proven(t);
     Ok(StockVerdict::Stock)
+}
+
+const A380_PCI_DEVICE_ID: u32 = 0x56a5;
+
+fn is_a380_target(t: &RecoveryTarget) -> bool {
+    t.fingerprint().pci_device_id == A380_PCI_DEVICE_ID
+}
+
+fn igcl_power_default(witness: &RecoveryWitness) -> Option<f64> {
+    match witness.control("powerLimitW") {
+        Some(ControlRead::Supported { default: Some(default) }) if default.is_finite() => Some(*default),
+        _ => None,
+    }
+}
+
+fn a380_stock_restore_request(t: &RecoveryTarget, witness: &RecoveryWitness) -> Option<A380StockPowerRestore> {
+    if !is_a380_target(t) { return None; }
+    let A380StockPower::Captured { sustained_w, burst_w } = witness.a380_stock_power.as_ref()? else {
+        return None;
+    };
+    Some(A380StockPowerRestore {
+        sustained_w: *sustained_w,
+        burst_w: *burst_w,
+        igcl_default_w: igcl_power_default(witness)?,
+    })
+}
+
+fn a380_power_triple_differs(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+    witness: &RecoveryWitness,
+    state: &Value,
+) -> bool {
+    let Some(stock) = a380_stock_restore_request(t, witness) else { return false; };
+    let igcl = state.get("powerLimitW").and_then(Value::as_f64);
+    let igcl_matches = igcl.is_some_and(|actual| auto_oc::stock_matches(stock.igcl_default_w, actual));
+    let pair_matches = match hw.read_a380_power_pair(t) {
+        Ok(Some(pair)) => {
+            super::sysman_power::same_power_value(pair.sustained_w, stock.sustained_w)
+                && super::sysman_power::same_power_value(pair.burst_w, stock.burst_w)
+        }
+        _ => false,
+    };
+    !igcl_matches || !pair_matches
+}
+
+/// IGCL stock proof plus, for an A380 with an independently trusted Sysman pair,
+/// milliwatt equality of sustained and burst. Missing provenance is Unprovable:
+/// current values and scalar defaults are never promoted to pair defaults.
+fn judge_stock(
+    hw: &dyn RecoveryHardware,
+    t: &RecoveryTarget,
+    witness: &RecoveryWitness,
+    state: &Value,
+) -> StockVerdict {
+    if is_a380_target(t) {
+        match &witness.a380_stock_power {
+            Some(A380StockPower::Unreadable { field }) => {
+                return StockVerdict::Unprovable(format!(
+                    "{field} could not be read; stock power was not guessed"
+                ));
+            }
+            None => {
+                return StockVerdict::Unprovable(
+                    "sustainedW and burstW factory defaults have no trusted provenance; stock power was not guessed".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let base = witness.prove(state, t.device_key());
+    let Some(A380StockPower::Captured { sustained_w, burst_w }) = &witness.a380_stock_power else {
+        return base;
+    };
+    if !is_a380_target(t) || matches!(base, StockVerdict::Unprovable(_)) {
+        return base;
+    }
+    match hw.read_a380_power_pair(t) {
+        Ok(Some(pair)) => {
+            if !super::sysman_power::same_power_value(pair.sustained_w, *sustained_w) {
+                return StockVerdict::NotStock(format!(
+                    "sustainedW is {}, stock is {sustained_w}",
+                    pair.sustained_w
+                ));
+            }
+            if !super::sysman_power::same_power_value(pair.burst_w, *burst_w) {
+                return StockVerdict::NotStock(format!(
+                    "burstW is {}, stock is {burst_w}",
+                    pair.burst_w
+                ));
+            }
+            base
+        }
+        Ok(None) | Err(_) => StockVerdict::Unprovable(
+            "sustainedW and burstW could not be read; stock power was not guessed".into(),
+        ),
+    }
+}
+
+// Unlike prove(), this checks every supported control: a first mismatch must
+// not hide an unreadable later control. The approved exception permits an
+// indeterminate GPU lock, but no other indeterminate control.
+fn a380_unknown_pair_reset_eligible(witness: &RecoveryWitness, state: &Value, t: &RecoveryTarget) -> bool {
+    if !is_a380_target(t) || witness.a380_stock_power.is_some()
+        || witness.device_key != t.device_key()
+        || !matches!(witness.control("powerLimitW"), Some(ControlRead::Supported { default: Some(v) }) if v.is_finite())
+    { return false; }
+    for &control in &CONTROL_KEYS {
+        let Some(ControlRead::Supported { default }) = witness.control(control) else { continue; };
+        if control != "gpuLock" && !default.is_some_and(f64::is_finite) { return false; }
+        let readable = match control {
+            "gpuLock" => true,
+            "vfCurve" => matches!(&witness.vf, VfDefault::Supported { stock: Some(stock) } if stock.len() >= 2 && stock.iter().all(|p| p.voltage_v.is_finite() && p.freq_mhz.is_finite()))
+                && state.get("vfCurve").and_then(parse_curve).is_some(),
+            "fan" => matches!(state.get("fanMode").and_then(Value::as_str), Some("auto" | "fixed" | "curve")),
+            _ => state.get(control).and_then(Value::as_f64).is_some_and(f64::is_finite),
+        };
+        if !readable { return false; }
+    }
+    true
+}
+
+fn a380_lock_indeterminate(witness: &RecoveryWitness, state: &Value) -> bool {
+    matches!(witness.control("gpuLock"), Some(ControlRead::Supported { .. }))
+        && !state.get("gpuLock").is_some_and(|lock| {
+            ["voltageV", "freqMhz"].iter().all(|key| lock.get(key).and_then(Value::as_f64).is_some_and(f64::is_finite))
+        })
+}
+
+fn readable_a380_pair(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> bool {
+    matches!(hw.read_a380_power_pair(t), Ok(Some(pair))
+        if super::sysman_power::same_power_value(pair.sustained_w, pair.sustained_w)
+        && super::sysman_power::same_power_value(pair.burst_w, pair.burst_w))
 }
 
 /// The one approved A770 fan recovery exception: after a successful driver
@@ -1043,121 +1306,200 @@ fn sole_fan_curve_mismatch(t: &RecoveryTarget, witness: &RecoveryWitness, state:
 
 /// Drive the target back to stock and prove it from the read-back.
 ///
-/// Order is fixed: evidence, prove, and only when the state is not stock
-/// revalidate, reset, and prove again. A driver reset that reports success is
+/// Order is fixed: evidence, prove, then revalidate and reset when warranted.
+/// The narrowly gated A380 unknown-provenance case also attempts reset, but
+/// cannot succeed without independent stock proof. A successful driver reset is
 /// necessary to choose the fallback arm but never sufficient: every arm ends
 /// with a read-back verdict, and `Unprovable` is always an error.
-pub fn restore_stock(
-    hw: &dyn RecoveryHardware,
-    t: &RecoveryTarget,
-) -> Result<StockVerdict, String> {
-    let RecoveryEvidence { witness, state } = hw.evidence(t)?;
-    match witness.prove(&state, t.device_key()) {
-        StockVerdict::Stock => {
-            // Already at stock counts toward recovery only with a second
-            // consecutive prove; the latch clears on that confirmation, in
-            // this arm as in every other.
-            return match confirmation_stock_prove(hw, t, &witness)? {
-                StockVerdict::Stock => settle_stock(hw, t, &witness),
-                StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
-                StockVerdict::NotStock(reason) => Err(format!(
-                    "recovery: {reason}; the confirmation read did not prove stock"
-                )),
-            };
+pub fn restore_stock(hw: &dyn RecoveryHardware, t: &RecoveryTarget) -> Result<StockVerdict, String> { restore_stock_inner(hw, t, None) }
+
+#[allow(dead_code)]
+pub(crate) fn restore_stock_logged(hw: &dyn RecoveryHardware, t: &RecoveryTarget, log: &mut RecoveryEvidenceLog) -> Result<StockVerdict, String> { restore_stock_inner(hw, t, Some(log)) }
+
+fn record_warning_error(log: Option<&mut RecoveryEvidenceLog>, state: RecoveryWarningState, message: String, read_seqs: Vec<u64>, stock_verdict: Option<RecoveryWarningStockVerdict>) -> String {
+    if let Some(log) = log {
+        let warning = RecoveryPartialResetWarningRecord { state, reason: message.clone(), read_seqs, write_attempted: true, stock_verdict };
+        if let Err(error) = log.record_warning(warning) { return format!("{message}; recovery evidence warning not recorded: {error}"); }
+    }
+    message
+}
+
+fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: Option<&mut RecoveryEvidenceLog>) -> Result<StockVerdict, String> {
+    let (evidence, verdict, _) = read_evidence_logged(hw, t, RecoveryReadPhase::RestoreInitial, log.as_deref_mut())?;
+    let RecoveryEvidence { witness, state } = evidence;
+    let mut unknown_pair_reset = false;
+    match verdict {
+        StockVerdict::Stock => return match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+            (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
+            (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
+            (StockVerdict::NotStock(reason), _) => Err(format!("recovery: {reason}; the confirmation read did not prove stock")),
+        },
+        StockVerdict::Unprovable(reason) => {
+            if !a380_unknown_pair_reset_eligible(&witness, &state, t) { return Err(unprovable_restore(&reason)); }
+            revalidate_with(hw, t)?;
+            if !readable_a380_pair(hw, t) { return Err(unprovable_restore("sustainedW and burstW could not be read")); }
+            unknown_pair_reset = true;
         }
-        StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
         StockVerdict::NotStock(_) => {}
     }
     revalidate_with(hw, t)?;
-    match hw.driver_reset(t)? {
+    let reset = hw.driver_reset(t);
+    if let Some(log) = log.as_deref_mut() {
+        match &reset {
+            Ok(DriverReset::Reset) => { log.driver_reset = Some(RecoveryDriverResetRecord::Reset); log.waiver = Some(RecoveryWaiverRecord::Discarded); }
+            Ok(DriverReset::Unavailable) => { log.driver_reset = Some(RecoveryDriverResetRecord::Unavailable); log.waiver = Some(RecoveryWaiverRecord::Discarded); }
+            Err(error) => { log.driver_reset = Some(RecoveryDriverResetRecord::Error(error.clone())); log.waiver = Some(RecoveryWaiverRecord::Unavailable); }
+        }
+    }
+    let reset = reset?;
+    if unknown_pair_reset {
+        if matches!(reset, DriverReset::Unavailable) {
+            return Err("recovery: driver reset unavailable; full stock unverified; no corrective power write was sent".into());
+        }
+        if let Err(error) = revalidate_with(hw, t) {
+            let message = format!("recovery: reset attempted; full stock unverified; the GPU may be partly reset: {error}");
+            return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
+        }
+        let (post_state, _, seq) = match read_state_logged(hw, t, RecoveryReadPhase::PostReset, Some(&witness), log.as_deref_mut()) {
+            Ok(read) => read,
+            Err(error) => {
+                let message = format!("recovery: reset attempted; full stock unverified; the GPU may be partly reset: {error}");
+                return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
+            }
+        };
+        let pair_readable = readable_a380_pair(hw, t);
+        let reason = if !pair_readable { "sustainedW and burstW could not be read" }
+            else if !a380_unknown_pair_reset_eligible(&witness, &post_state, t) { "post-reset control readback is incomplete" }
+            else if matches!(witness.prove(&post_state, t.device_key()), StockVerdict::NotStock(_)) { "one or more controls remain away from their defaults" }
+            else if a380_lock_indeterminate(&witness, &state) || a380_lock_indeterminate(&witness, &post_state) { "GPU lock state is indeterminate and factory sustained/burst defaults lack trusted provenance" }
+            else { "factory sustained/burst defaults lack trusted provenance" };
+        let message = format!("recovery: reset attempted; full stock unverified ({reason}); the GPU may be partly reset");
+        return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, seq.into_iter().collect(), if seq.is_some() { Some(RecoveryWarningStockVerdict::Unprovable) } else { None }));
+    }
+    match reset {
         DriverReset::Reset => {
             let mut last = String::new();
+            let mut last_seq = None;
+            let mut power_patched = false;
             for attempt in 0..6 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                // The reset can reorder or re-enumerate the inventory; the
-                // read-back must still belong to the same adapter.
+                if attempt > 0 { std::thread::sleep(std::time::Duration::from_millis(200)); }
+                // The reset can reorder or re-enumerate the inventory; the read-back must still belong to the same adapter.
                 revalidate_with(hw, t)?;
-                let state = hw.read_state(t)?;
-                match witness.prove(&state, t.device_key()) {
-                    StockVerdict::Stock => {
-                        // Confirmation capture: a second consecutive verified
-                        // read-back before the VF cleanup latch may clear.
-                        // A single prove_stock read never clears it.
-                        match confirmation_stock_prove(hw, t, &witness)? {
-                            StockVerdict::Stock => {
-                                return settle_stock(hw, t, &witness);
-                            }
-                            StockVerdict::Unprovable(reason) => {
-                                return Err(unprovable_restore(&reason))
-                            }
-                            StockVerdict::NotStock(reason) => last = reason,
-                        }
-                    }
+                let (state, post_reset, post_seq) = read_state_logged(hw, t, RecoveryReadPhase::PostReset, Some(&witness), log.as_deref_mut())?;
+                match post_reset.expect("post-reset read is judged") {
+                    StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+                        (StockVerdict::Stock, _) => return settle_stock(hw, t, &witness, log),
+                        (StockVerdict::Unprovable(reason), _) => return Err(unprovable_restore(&reason)),
+                        (StockVerdict::NotStock(reason), seq) => { last = reason; last_seq = seq; }
+                    },
                     StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
                     StockVerdict::NotStock(reason) => {
-                        // Every path below returns, so this guarded patch can
-                        // run at most once per restore.
-                        if sole_fan_curve_mismatch(t, &witness, &state) {
-                            // Revalidate immediately before the one patch: the
-                            // exception writes only to the target it proved.
-                            revalidate_with(hw, t)?;
-                            match hw.patch_reset(t, &json!({"fanMode": "auto"})) {
-                                Ok(_) => {}
-                                Err(error) => return Err(format!(
-                                    "recovery: the driver reset succeeded, but the guarded fan Auto patch failed: {error}; the GPU may be partly reset and the fan state is unverified"
-                                )),
-                            }
-                            // The setter's own reply is not proof. One fresh
-                            // same-target read must prove the complete stock
-                            // state before the normal confirmation settle.
-                            revalidate_with(hw, t)?;
-                            let after = hw.read_state(t)?;
-                            match witness.prove(&after, t.device_key()) {
-                                StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness)? {
-                                    StockVerdict::Stock => return settle_stock(hw, t, &witness),
-                                    StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
-                                    StockVerdict::NotStock(reason) => return Err(format!(
-                                        "recovery: the confirmation read after the fan Auto patch did not prove stock ({reason}); the GPU may be partly reset"
-                                    )),
-                                },
-                                StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
-                                StockVerdict::NotStock(reason) => return Err(format!(
-                                    "recovery: the fan Auto patch did not prove full stock ({reason}); the GPU may be partly reset"
-                                )),
+                        if !power_patched {
+                            if let Some(stock) = a380_stock_restore_request(t, &witness) {
+                                if a380_power_triple_differs(hw, t, &witness, &state) {
+                                    power_patched = true;
+                                    if let Err(error) = hw.restore_a380_stock_power(t, &stock) {
+                                        let message = format!("recovery: the A380 stock power patch failed: {error}; no further power write was sent");
+                                        return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Unprovable, message, vec![], None));
+                                    }
+                                    revalidate_with(hw, t)?;
+                                    let (_, after_verdict, after_seq) = read_state_logged(hw, t, RecoveryReadPhase::PostReset, Some(&witness), log.as_deref_mut())?;
+                                    match after_verdict.expect("A380 power-patch read is judged") {
+                                        StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+                                            (StockVerdict::Stock, _) => return settle_stock(hw, t, &witness, log),
+                                            (StockVerdict::Unprovable(reason), _) => return Err(unprovable_restore(&reason)),
+                                            (StockVerdict::NotStock(reason), seq) => {
+                                                let message = format!("recovery: {reason}; the GPU may be partly reset");
+                                                return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
+                                            }
+                                        },
+                                        StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
+                                        StockVerdict::NotStock(reason) => {
+                                            // One patch already ran. Keep the remaining
+                                            // post-reset reads; a later read may settle
+                                            // without a second power write.
+                                            last = reason;
+                                            last_seq = after_seq;
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                         }
-                        last = reason;
+                        if sole_fan_curve_mismatch(t, &witness, &state) {
+                            revalidate_with(hw, t)?;
+                            if let Err(error) = hw.patch_reset(t, &json!({"fanMode": "auto"})) {
+                                let message = format!("recovery: the driver reset succeeded, but the guarded fan Auto patch failed: {error}; the GPU may be partly reset and the fan state is unverified");
+                                return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Unprovable, message, vec![], None));
+                            }
+                            revalidate_with(hw, t)?;
+                            let (_, after_verdict, after_seq) = read_state_logged(hw, t, RecoveryReadPhase::FanPatch, Some(&witness), log.as_deref_mut())?;
+                            match after_verdict.expect("fan-patch read is judged") {
+                                StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+                                    (StockVerdict::Stock, _) => return settle_stock(hw, t, &witness, log),
+                                    (StockVerdict::Unprovable(reason), _) => return Err(unprovable_restore(&reason)),
+                                    (StockVerdict::NotStock(reason), seq) => {
+                                        let message = format!("recovery: the confirmation read after the fan Auto patch did not prove stock ({reason}); the GPU may be partly reset");
+                                        return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
+                                    }
+                                },
+                                StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
+                                StockVerdict::NotStock(reason) => {
+                                    let message = format!("recovery: the fan Auto patch did not prove full stock ({reason}); the GPU may be partly reset");
+                                    return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, after_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
+                                }
+                            }
+                        }
+                        last = reason; last_seq = post_seq;
                     }
                 }
             }
-            Err(format!(
-                "recovery: stock was not proven after the driver reset ({last}); the GPU may be partly reset"
-            ))
+            let message = format!("recovery: stock was not proven after the driver reset ({last}); the GPU may be partly reset");
+            Err(record_warning_error(log, RecoveryWarningState::Possible, message, last_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
         }
         DriverReset::Unavailable => {
-            // Older drivers may not export the whole-device reset. The
-            // per-control patch keeps the compatible fallback; the proof after
-            // it still refuses a partial result.
-            let settings = reset_settings_from_witness(&witness, &state);
+            let mut settings = reset_settings_from_witness(&witness, &state);
+            let a380_power = a380_stock_restore_request(t, &witness);
+            if a380_power.is_some() {
+                if let Some(map) = settings.as_object_mut() { map.remove("powerLimitW"); }
+            }
             let state = hw.patch_reset(t, &settings)?;
-            match witness.prove(&state, t.device_key()) {
-                StockVerdict::Stock => {
-                    // The patch write and its first read-back are not enough
-                    // to clear the latch: a fresh confirmation prove must
-                    // also prove stock, exactly as in the other arms.
-                    match confirmation_stock_prove(hw, t, &witness)? {
-                        StockVerdict::Stock => settle_stock(hw, t, &witness),
-                        StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
-                        StockVerdict::NotStock(reason) => {
-                            Err(format!("recovery: {reason}; the GPU may be partly reset"))
-                        }
-                    }
+            if let Some(stock) = a380_power {
+                if let Err(error) = hw.restore_a380_stock_power(t, &stock) {
+                    let message = format!("recovery: the A380 stock power patch failed: {error}; no further power write was sent");
+                    return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
                 }
+                revalidate_with(hw, t)?;
+                let (_, after_verdict, after_seq) = read_state_logged(hw, t, RecoveryReadPhase::PostReset, Some(&witness), log.as_deref_mut())?;
+                return match after_verdict.expect("A380 unavailable power read is judged") {
+                    StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+                        (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
+                        (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
+                        (StockVerdict::NotStock(reason), seq) => {
+                            let message = format!("recovery: {reason}; the GPU may be partly reset");
+                            Err(record_warning_error(log, RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
+                        }
+                    },
+                    StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
+                    StockVerdict::NotStock(reason) => {
+                        let message = format!("recovery: {reason}; the GPU may be partly reset");
+                        Err(record_warning_error(log, RecoveryWarningState::Possible, message, after_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
+                    }
+                };
+            }
+            match witness.prove(&state, t.device_key()) {
+                StockVerdict::Stock => match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
+                    (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
+                    (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
+                    (StockVerdict::NotStock(reason), seq) => {
+                        let message = format!("recovery: {reason}; the GPU may be partly reset");
+                        Err(record_warning_error(log, RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
+                    }
+                },
                 StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                 StockVerdict::NotStock(reason) => {
-                    Err(format!("recovery: {reason}; the GPU may be partly reset"))
+                    let message = format!("recovery: {reason}; the GPU may be partly reset");
+                    Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None))
                 }
             }
         }
@@ -1631,13 +1973,21 @@ mod tests {
         reset: DriverReset,
         swap_after_evidence: Option<Vec<Value>>,
         swap_after_reset: Option<Vec<Value>>,
-        read_states: Mutex<Vec<Value>>,
+        read_states: Mutex<Vec<Result<Value, String>>>,
         /// What a patch write leaves behind; `None` leaves `reset_state`.
         patch_state: Mutex<Option<Value>>,
         /// A patch that fails before changing anything.
         patch_error: Option<String>,
         patch_applied: AtomicBool,
         stock_proven_calls: AtomicUsize,
+        evidence_error: Option<String>,
+        reset_error: Option<String>,
+        power_pair_before: Mutex<Option<A380PowerPair>>,
+        power_pair_after: Mutex<Option<A380PowerPair>>,
+        power_restores: Mutex<Vec<A380StockPowerRestore>>,
+        power_restore_count: AtomicUsize,
+        power_pair_error: Option<String>,
+        power_pair_reads: Mutex<Vec<Result<Option<A380PowerPair>, String>>>,
     }
 
     impl FakeHardware {
@@ -1663,6 +2013,14 @@ mod tests {
                 patch_error: None,
                 patch_applied: AtomicBool::new(false),
                 stock_proven_calls: AtomicUsize::new(0),
+                evidence_error: None,
+                reset_error: None,
+                power_pair_before: Mutex::new(None),
+                power_pair_after: Mutex::new(None),
+                power_restores: Mutex::new(Vec::new()),
+                power_restore_count: AtomicUsize::new(0),
+                power_pair_error: None,
+                power_pair_reads: Mutex::new(Vec::new()),
             }
         }
 
@@ -1695,6 +2053,7 @@ mod tests {
 
         fn evidence(&self, t: &RecoveryTarget) -> Result<RecoveryEvidence, String> {
             self.record("evidence", t);
+            if let Some(error) = &self.evidence_error { return Err(error.clone()); }
             if let Some(rows) = &self.swap_after_evidence {
                 *self.rows.lock().expect("fake rows") = rows.clone();
             }
@@ -1712,12 +2071,13 @@ mod tests {
                 }
                 Ok(self.reset_state.clone())
             } else {
-                Ok(queued.remove(0))
+                queued.remove(0)
             }
         }
 
         fn driver_reset(&self, t: &RecoveryTarget) -> Result<DriverReset, String> {
             self.record("driver_reset", t);
+            if let Some(error) = &self.reset_error { return Err(error.clone()); }
             match self.reset {
                 DriverReset::Reset => {
                     self.writes.fetch_add(1, Ordering::SeqCst);
@@ -1756,6 +2116,25 @@ mod tests {
         fn stock_proven(&self, t: &RecoveryTarget) {
             self.record("stock_proven", t);
             self.stock_proven_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn read_a380_power_pair(&self, t: &RecoveryTarget) -> Result<Option<A380PowerPair>, String> {
+            self.record("read_a380_power_pair", t);
+            if let Some(error) = &self.power_pair_error { return Err(error.clone()); }
+            let mut reads = self.power_pair_reads.lock().unwrap();
+            if !reads.is_empty() { return reads.remove(0); }
+            if self.power_restore_count.load(Ordering::SeqCst) > 0 {
+                return Ok(*self.power_pair_after.lock().expect("pair after"));
+            }
+            Ok(*self.power_pair_before.lock().expect("pair before"))
+        }
+
+        fn restore_a380_stock_power(&self, t: &RecoveryTarget, stock: &A380StockPowerRestore) -> Result<(), String> {
+            self.record("restore_a380_stock_power", t);
+            self.power_restores.lock().expect("restores").push(*stock);
+            self.power_restore_count.fetch_add(1, Ordering::SeqCst);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -1945,7 +2324,7 @@ mod tests {
         let mut auto = curve.clone();
         auto["fanMode"] = json!("auto");
         *hardware.patch_state.lock().unwrap() = Some(auto.clone());
-        hardware.read_states.lock().unwrap().extend([curve.clone(), auto, curve]);
+        hardware.read_states.lock().unwrap().extend([Ok(curve.clone()), Ok(auto), Ok(curve)]);
         let error = restore_stock(&hardware, &target).unwrap_err();
         assert!(error.contains("confirmation"), "{error}");
         assert!(error.contains("partly reset"), "{error}");
@@ -2190,7 +2569,7 @@ mod tests {
             .read_states
             .lock()
             .expect("fake read states")
-            .push(raised);
+            .push(Ok(raised));
         assert!(
             restore_stock(&hardware, &target).is_err(),
             "a confirmation read that is not stock must fail the restore"
@@ -2237,7 +2616,7 @@ mod tests {
             .read_states
             .lock()
             .expect("fake read states")
-            .push(raised);
+            .push(Ok(raised));
         assert!(
             restore_stock(&hardware, &target).is_err(),
             "a patch confirmation read that is not stock must fail the restore"
@@ -2318,5 +2697,428 @@ mod tests {
             row["deviceKey"].as_str().unwrap(),
             "the latch key, the caps deviceKey and the recovery key must be one form"
         );
+    }
+
+    fn log_target(bus: u32) -> (Value, RecoveryTarget) {
+        let row = recovery_row(1, bus, &format!("0x{bus:08x}:0x{bus:08x}"));
+        let target = RecoveryTarget::resolve_in(std::slice::from_ref(&row), row["deviceKey"].as_str().unwrap()).unwrap();
+        (row, target)
+    }
+
+    fn seqs(log: &RecoveryEvidenceLog) -> Vec<u64> { log.reads().iter().map(|r| r.seq).collect() }
+
+    fn warning(state: RecoveryWarningState, reason: &str, read_seqs: Vec<u64>, stock_verdict: Option<RecoveryWarningStockVerdict>) -> RecoveryPartialResetWarningRecord {
+        RecoveryPartialResetWarningRecord { state, reason: reason.into(), read_seqs, write_attempted: true, stock_verdict }
+    }
+
+    fn assert_warning(log: &RecoveryEvidenceLog, error: &str, expected: RecoveryPartialResetWarningRecord) {
+        assert_eq!(expected.reason, error, "exact branch reason");
+        assert!(expected.write_attempted && validate_partial_reset_warning(&expected, log.reads()).is_ok());
+        assert!(expected.read_seqs.iter().all(|seq| log.reads().iter().any(|read| read.seq == *seq)), "warning read_seqs must link to actual reads");
+        assert_eq!(log.partial_reset_warning(), Some(&expected));
+    }
+
+    #[test]
+    fn prove_stock_logs_identity_bound_witness_and_initial_read() {
+        let (row, target) = log_target(41); let snapshot = readable_snapshot(); let witness = RecoveryWitness::from_snapshot(&snapshot, &row);
+        let state = map_state(&snapshot, &row); let mut raised = state.clone(); raised["powerLimitW"] = json!(140.0);
+        let mut hw = FakeHardware::new(&row); hw.evidence = RecoveryEvidence { witness: witness.clone(), state: raised.clone() };
+        let mut log = RecoveryEvidenceLog::new(); let reason = "powerLimitW is 140, stock default is 100";
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::NotStock(reason.into())));
+        let logged = log.witness().expect("witness logged"); assert_eq!(logged, &witness); assert_eq!(logged.device_key, target.device_key()); assert_eq!(logged.controls.len(), 8);
+        for (key, default) in [("powerLimitW", 100.0), ("tempLimitC", 90.0), ("gpuVoltOffsetV", -0.05), ("gpuFreqOffsetMhz", 0.0), ("vramFreqOffsetGts", 0.0), ("gpuLock", 0.0), ("vfCurve", 0.0), ("fan", 0.0)] {
+            assert_eq!(logged.control(key), Some(&ControlRead::Supported { default: Some(default) }), "{key}");
+        }
+        assert_eq!(logged.fan, FanSupport::Supported); assert!(logged.oc_supported); assert_eq!(logged.vf, VfDefault::Supported { stock: Some(vec![VfPoint { voltage_v: 0.7, freq_mhz: 1200.0 }, VfPoint { voltage_v: 0.8, freq_mhz: 2400.0 }, VfPoint { voltage_v: 0.9, freq_mhz: 2500.0 }]) });
+        assert_eq!(log.next_seq(), 2); assert_eq!(log.reads(), &[RecoveryReadRecord { seq: 1, source: RecoveryReadSource::Evidence, phase: RecoveryReadPhase::InitialProve, device_key: target.device_key().into(), result: RecoveryReadResult::Ok { state: raised, verdict: Some(RecoveryReadVerdict::NotStock(reason.into())) } }]);
+        let empty = empty_snapshot(); let unsupported = RecoveryWitness::from_snapshot(&empty, &row); let unsupported_state = map_state(&empty, &row);
+        hw.evidence = RecoveryEvidence { witness: unsupported.clone(), state: unsupported_state.clone() };
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::Stock));
+        assert_eq!(log.witness(), Some(&unsupported)); assert_eq!(unsupported.vf, VfDefault::Unsupported); assert_eq!(unsupported.fan, FanSupport::Unsupported); assert!(!unsupported.oc_supported); assert!(unsupported.controls.values().all(|read| *read == ControlRead::Unsupported));
+        assert_eq!(log.reads()[1].result, RecoveryReadResult::Ok { state: unsupported_state, verdict: Some(RecoveryReadVerdict::Stock) });
+        hw.evidence_error = Some("probe failed".into());
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Err("probe failed".into()));
+        assert_eq!(log.witness(), Some(&unsupported), "failed evidence must not erase the last successful witness");
+        assert_eq!(seqs(&log), vec![1, 2, 3]); assert_eq!(log.reads()[2], RecoveryReadRecord { seq: 3, source: RecoveryReadSource::Evidence, phase: RecoveryReadPhase::InitialProve, device_key: target.device_key().into(), result: RecoveryReadResult::Error { error: "probe failed".into() } });
+        let mut failed_only = RecoveryEvidenceLog::new(); assert_eq!(prove_stock_logged(&hw, &target, &mut failed_only), Err("probe failed".into())); assert!(failed_only.witness().is_none()); assert_eq!(seqs(&failed_only), vec![1]); assert_eq!(failed_only.reads()[0].result, RecoveryReadResult::Error { error: "probe failed".into() });
+        hw.evidence_error = None; let mut raw_witness = RecoveryWitness::from_snapshot(&snapshot, &row); raw_witness.controls.insert("powerLimitW", ControlRead::Supported { default: Some(247.4) });
+        hw.evidence = RecoveryEvidence { witness: raw_witness.clone(), state: state.clone() };
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::NotStock("powerLimitW is 100, stock default is 247.4".into())));
+        assert_eq!(log.witness(), Some(&raw_witness)); assert_eq!(seqs(&log), vec![1, 2, 3, 4]); assert_eq!(log.next_seq(), 5);
+        assert_eq!(log.reads()[3].result, RecoveryReadResult::Ok { state, verdict: Some(RecoveryReadVerdict::NotStock("powerLimitW is 100, stock default is 247.4".into())) });
+    }
+
+    #[test]
+    fn restore_stock_logs_restore_initial_reads_and_driver_reset_waiver_mapping() {
+        let (row, target) = log_target(42);
+        let mut stock = FakeHardware::new(&row); stock.evidence.state = stock.reset_state.clone(); let mut log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&stock, &target, &mut log), Ok(StockVerdict::Stock)); assert_eq!((log.driver_reset(), log.waiver()), (None, None)); assert_eq!(log.reads().iter().map(|r| r.phase).collect::<Vec<_>>(), vec![RecoveryReadPhase::RestoreInitial, RecoveryReadPhase::Confirmation, RecoveryReadPhase::CoreOffset]); assert_eq!((log.reads()[0].source, log.reads()[0].seq), (RecoveryReadSource::Evidence, 1)); assert!(log.partial_reset_warning().is_none());
+        let mut stock_w = FakeHardware::new(&row); stock_w.evidence.state = stock_w.reset_state.clone(); assert_eq!(restore_stock(&stock_w, &target), Ok(StockVerdict::Stock));
+        let mut reset = FakeHardware::new(&row); reset.reset = DriverReset::Reset; let mut reset_log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&reset, &target, &mut reset_log), Ok(StockVerdict::Stock)); assert_eq!(reset_log.driver_reset(), Some(&RecoveryDriverResetRecord::Reset)); assert_eq!(reset_log.waiver(), Some(&RecoveryWaiverRecord::Discarded)); assert_eq!(reset_log.reads()[0].phase, RecoveryReadPhase::RestoreInitial); assert!(reset_log.partial_reset_warning().is_none());
+        let reset_w = FakeHardware::new(&row); assert_eq!(restore_stock(&reset_w, &target), Ok(StockVerdict::Stock));
+        let mut unavailable = FakeHardware::new(&row); unavailable.reset = DriverReset::Unavailable; let mut unavailable_log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&unavailable, &target, &mut unavailable_log), Ok(StockVerdict::Stock)); assert_eq!(unavailable_log.driver_reset(), Some(&RecoveryDriverResetRecord::Unavailable)); assert_eq!(unavailable_log.waiver(), Some(&RecoveryWaiverRecord::Discarded)); assert_eq!(unavailable_log.reads().iter().map(|r| r.phase).collect::<Vec<_>>(), vec![RecoveryReadPhase::RestoreInitial, RecoveryReadPhase::Confirmation, RecoveryReadPhase::CoreOffset]);
+        let mut unavailable_w = FakeHardware::new(&row); unavailable_w.reset = DriverReset::Unavailable; assert_eq!(restore_stock(&unavailable_w, &target), Ok(StockVerdict::Stock));
+        let mut failed = FakeHardware::new(&row); failed.reset_error = Some("driver reset exploded".into()); let mut failed_log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&failed, &target, &mut failed_log), Err("driver reset exploded".into())); assert_eq!(failed_log.driver_reset(), Some(&RecoveryDriverResetRecord::Error("driver reset exploded".into()))); assert_eq!(failed_log.waiver(), Some(&RecoveryWaiverRecord::Unavailable)); assert_eq!(failed_log.reads().iter().map(|r| r.phase).collect::<Vec<_>>(), vec![RecoveryReadPhase::RestoreInitial]); assert!(failed_log.partial_reset_warning().is_none());
+        let mut failed_w = FakeHardware::new(&row); failed_w.reset_error = Some("driver reset exploded".into()); assert_eq!(restore_stock(&failed_w, &target), Err("driver reset exploded".into()));
+        let mut other = row.clone(); other["luid"] = json!("0x00000043:0x00000043"); let mut swapped = FakeHardware::new(&row); swapped.swap_after_evidence = Some(vec![other]); let mut swapped_log = RecoveryEvidenceLog::new();
+        assert!(restore_stock_logged(&swapped, &target, &mut swapped_log).unwrap_err().contains("identity")); assert_eq!((swapped_log.driver_reset(), swapped_log.waiver()), (None, None)); assert_eq!(swapped_log.reads().len(), 1); assert_eq!(swapped_log.reads()[0].phase, RecoveryReadPhase::RestoreInitial);
+    }
+
+    #[test]
+    fn restore_stock_logs_actual_post_reset_confirmation_fan_and_core_offset_reads() {
+        let (hw, target) = a770_fan_setup("curve"); let initial = hw.evidence.state.clone(); let curve = hw.reset_state.clone(); let mut auto = curve.clone(); auto["fanMode"] = json!("auto"); *hw.patch_state.lock().unwrap() = Some(auto.clone());
+        let mut log = RecoveryEvidenceLog::new(); assert!(matches!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::NotStock(_)))); assert_eq!(restore_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::Stock));
+        assert_eq!(log.reads().iter().map(|r| r.phase).collect::<Vec<_>>(), vec![RecoveryReadPhase::InitialProve, RecoveryReadPhase::RestoreInitial, RecoveryReadPhase::PostReset, RecoveryReadPhase::FanPatch, RecoveryReadPhase::Confirmation, RecoveryReadPhase::CoreOffset]);
+        assert_eq!(seqs(&log), vec![1, 2, 3, 4, 5, 6]); assert_eq!(log.next_seq(), 7); assert_eq!(log.reads().iter().map(|r| r.source).collect::<Vec<_>>(), vec![RecoveryReadSource::Evidence, RecoveryReadSource::Evidence, RecoveryReadSource::State, RecoveryReadSource::State, RecoveryReadSource::State, RecoveryReadSource::State]);
+        assert!(log.reads().iter().all(|r| r.device_key == target.device_key())); assert!(log.partial_reset_warning().is_none());
+        let initial_not_stock = RecoveryReadVerdict::NotStock("powerLimitW is 140, stock default is 100".into()); let curve_not_stock = RecoveryReadVerdict::NotStock("fan mode is curve, stock is auto".into());
+        assert_eq!(log.reads()[0].result, RecoveryReadResult::Ok { state: initial.clone(), verdict: Some(initial_not_stock.clone()) }); assert_eq!(log.reads()[1].result, RecoveryReadResult::Ok { state: initial, verdict: Some(initial_not_stock) });
+        assert_eq!(log.reads()[2].result, RecoveryReadResult::Ok { state: curve, verdict: Some(curve_not_stock) }); assert_eq!(log.reads()[3].result, RecoveryReadResult::Ok { state: auto.clone(), verdict: Some(RecoveryReadVerdict::Stock) }); assert_eq!(log.reads()[4].result, RecoveryReadResult::Ok { state: auto.clone(), verdict: Some(RecoveryReadVerdict::Stock) }); assert_eq!(log.reads()[5].result, RecoveryReadResult::Ok { state: auto, verdict: None });
+        assert!(hw.seen.lock().unwrap().iter().any(|entry| entry["step"] == "patch_reset"), "the fan setter ran but contributed no read record");
+        let (row, target) = log_target(45); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; hw.read_states.lock().unwrap().push(Err("confirmation read failed".into())); let mut log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err("confirmation read failed".into())); assert_eq!(seqs(&log), vec![1, 2]); assert_eq!(log.reads()[1], RecoveryReadRecord { seq: 2, source: RecoveryReadSource::State, phase: RecoveryReadPhase::Confirmation, device_key: target.device_key().into(), result: RecoveryReadResult::Error { error: "confirmation read failed".into() } }); assert!(log.partial_reset_warning().is_none());
+        let (row, target) = log_target(46); let mut hw = FakeHardware::new(&row); hw.reset_state = hw.evidence.state.clone(); let mut log = RecoveryEvidenceLog::new();
+        assert!(restore_stock_logged(&hw, &target, &mut log).unwrap_err().contains("stock was not proven after the driver reset")); assert_eq!(seqs(&log), (1..=7).collect::<Vec<_>>()); assert_eq!(log.reads()[1..].iter().filter(|r| r.phase == RecoveryReadPhase::PostReset).count(), 6); assert_eq!(hw.seen.lock().unwrap().iter().filter(|entry| entry["step"] == "read_state").count(), 6);
+        assert!(RecoveryEvidenceLog::starting_at(0).is_err()); assert!(RecoveryEvidenceLog::starting_at(MAX_RECOVERY_EVIDENCE_SEQ + 1).is_err()); let mut log = RecoveryEvidenceLog::starting_at(MAX_RECOVERY_EVIDENCE_SEQ).unwrap(); let hw = FakeHardware::new(&row);
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::NotStock("powerLimitW is 140, stock default is 100".into()))); let calls = hw.seen.lock().unwrap().len();
+        assert_eq!(prove_stock_logged(&hw, &target, &mut log), Err("recovery evidence sequence exhausted".into())); assert_eq!(seqs(&log), vec![MAX_RECOVERY_EVIDENCE_SEQ]); assert_eq!(log.next_seq(), MAX_RECOVERY_EVIDENCE_SEQ + 1); assert_eq!(hw.seen.lock().unwrap().len(), calls);
+    }
+
+    #[test]
+    fn partial_reset_warning_uses_direct_branch_evidence_and_validates_read_seqs() {
+        let (mut hw, target) = a770_fan_setup("curve"); hw.patch_error = Some("the driver refused the fan write".into()); let mut log1 = RecoveryEvidenceLog::new();
+        let reason1 = "recovery: the driver reset succeeded, but the guarded fan Auto patch failed: the driver refused the fan write; the GPU may be partly reset and the fan state is unverified";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log1), Err(reason1.into())); assert_warning(&log1, reason1, warning(RecoveryWarningState::Unprovable, reason1, vec![], None));
+        let original = log1.partial_reset_warning().cloned(); assert!(log1.record_warning(warning(RecoveryWarningState::Possible, "second", vec![1], Some(RecoveryWarningStockVerdict::NotStock))).is_err()); assert_eq!(log1.partial_reset_warning(), original.as_ref());
+        let (hw, target) = a770_fan_setup("curve"); let curve = hw.reset_state.clone(); let mut auto = curve.clone(); auto["fanMode"] = json!("auto"); *hw.patch_state.lock().unwrap() = Some(auto.clone()); hw.read_states.lock().unwrap().extend([Ok(curve.clone()), Ok(auto), Ok(curve)]);
+        let mut log = RecoveryEvidenceLog::new(); let reason2 = "recovery: the confirmation read after the fan Auto patch did not prove stock (fan mode is curve, stock is auto); the GPU may be partly reset";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason2.into())); assert_eq!(log.reads()[3].phase, RecoveryReadPhase::Confirmation); assert_warning(&log, reason2, warning(RecoveryWarningState::Possible, reason2, vec![4], Some(RecoveryWarningStockVerdict::NotStock)));
+        let (hw, target) = a770_fan_setup("curve"); let mut log = RecoveryEvidenceLog::new(); let reason3 = "recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto); the GPU may be partly reset";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason3.into())); assert_eq!(log.reads()[2].phase, RecoveryReadPhase::FanPatch); assert_warning(&log, reason3, warning(RecoveryWarningState::Possible, reason3, vec![3], Some(RecoveryWarningStockVerdict::NotStock)));
+        let (row, target) = log_target(48); let hw = FakeHardware::new(&row); let (stock, raised) = (hw.reset_state.clone(), hw.evidence.state.clone()); for _ in 0..6 { hw.read_states.lock().unwrap().extend([Ok(stock.clone()), Ok(raised.clone())]); }
+        let mut log = RecoveryEvidenceLog::new(); let reason4 = "recovery: stock was not proven after the driver reset (powerLimitW is 140, stock default is 100); the GPU may be partly reset";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason4.into())); assert_eq!(log.reads()[12].phase, RecoveryReadPhase::Confirmation); assert_warning(&log, reason4, warning(RecoveryWarningState::Possible, reason4, vec![13], Some(RecoveryWarningStockVerdict::NotStock)));
+        let (row, target) = log_target(49); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; hw.read_states.lock().unwrap().push(Ok(hw.evidence.state.clone())); let mut log = RecoveryEvidenceLog::new(); let reason5 = "recovery: powerLimitW is 140, stock default is 100; the GPU may be partly reset";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason5.into())); assert_eq!(log.reads().len(), 2); assert_warning(&log, reason5, warning(RecoveryWarningState::Possible, reason5, vec![2], Some(RecoveryWarningStockVerdict::NotStock)));
+        let (row, target) = log_target(50); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; let mut notstock = hw.reset_state.clone(); notstock["fanMode"] = json!("fixed"); *hw.patch_state.lock().unwrap() = Some(notstock); let mut log = RecoveryEvidenceLog::new(); let reason6 = "recovery: fan mode is fixed, stock is auto; the GPU may be partly reset";
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason6.into())); assert_eq!(seqs(&log), vec![1]); assert_warning(&log, reason6, warning(RecoveryWarningState::Unprovable, reason6, vec![], None));
+        let (row, target) = log_target(51); let mut reads = RecoveryEvidenceLog::new(); assert!(prove_stock_logged(&FakeHardware::new(&row), &target, &mut reads).is_ok());
+        assert!(validate_partial_reset_warning(&warning(RecoveryWarningState::Unprovable, "r", vec![], None), reads.reads()).is_ok());
+        assert!(validate_partial_reset_warning(&warning(RecoveryWarningState::Unprovable, "r", vec![], Some(RecoveryWarningStockVerdict::NotStock)), reads.reads()).is_err());
+        assert!(validate_partial_reset_warning(&warning(RecoveryWarningState::Possible, "r", vec![], None), reads.reads()).is_err());
+        assert!(validate_partial_reset_warning(&warning(RecoveryWarningState::Possible, "r", vec![], Some(RecoveryWarningStockVerdict::NotStock)), reads.reads()).is_err());
+        for (state, verdict) in [(RecoveryWarningState::Possible, Some(RecoveryWarningStockVerdict::NotStock)), (RecoveryWarningState::Unprovable, None)] {
+            assert!(validate_partial_reset_warning(&warning(state, "r", vec![1], verdict), reads.reads()).is_ok());
+            for bad in [vec![1, 1], vec![2], vec![0], vec![MAX_RECOVERY_EVIDENCE_SEQ + 1]] { assert!(validate_partial_reset_warning(&warning(state, "r", bad.clone(), verdict), reads.reads()).is_err(), "{state:?} {bad:?}"); }
+            let mut unwritten = warning(state, "r", vec![1], verdict); unwritten.write_attempted = false; assert!(validate_partial_reset_warning(&unwritten, reads.reads()).is_err());
+        }
+        let (row, target) = log_target(52); let success = FakeHardware::new(&row); let mut log = RecoveryEvidenceLog::new(); assert_eq!(restore_stock_logged(&success, &target, &mut log), Ok(StockVerdict::Stock)); assert!(log.partial_reset_warning().is_none());
+        let (other, _) = log_target(53); let mut prewrite = FakeHardware::new(&row); prewrite.swap_after_evidence = Some(vec![other]); let mut log = RecoveryEvidenceLog::new(); assert!(restore_stock_logged(&prewrite, &target, &mut log).is_err()); assert_eq!(prewrite.writes(), 0); assert!(log.partial_reset_warning().is_none());
+        let mut decoy = FakeHardware::new(&row); decoy.reset = DriverReset::Unavailable; decoy.patch_error = Some("the GPU may be partly reset".into()); let mut log = RecoveryEvidenceLog::new(); assert_eq!(restore_stock_logged(&decoy, &target, &mut log), Err("the GPU may be partly reset".into())); assert!(decoy.writes() > 0); assert!(log.partial_reset_warning().is_none());
+    }
+
+    #[test]
+    fn existing_prove_and_restore_wrappers_and_recovery_hardware_behavior_are_unchanged() {
+        let _: fn(&dyn RecoveryHardware, &RecoveryTarget) -> Result<StockVerdict, String> = prove_stock;
+        let _: fn(&dyn RecoveryHardware, &RecoveryTarget) -> Result<StockVerdict, String> = restore_stock;
+        let (row, target) = log_target(54); let untouched = RecoveryEvidenceLog::new();
+        let wrapper = FakeHardware::new(&row); let logged = FakeHardware::new(&row); let mut log = RecoveryEvidenceLog::new();
+        assert_eq!(prove_stock(&wrapper, &target), prove_stock_logged(&logged, &target, &mut log)); assert_eq!(*wrapper.seen.lock().unwrap(), *logged.seen.lock().unwrap());
+        assert_eq!(untouched, RecoveryEvidenceLog::new()); assert_eq!(untouched.next_seq(), 1); assert!(untouched.reads().is_empty());
+        let wrapper = FakeHardware::new(&row); let logged = FakeHardware::new(&row); let mut log = RecoveryEvidenceLog::new();
+        let wrapper_result = restore_stock(&wrapper, &target); assert!(matches!(wrapper_result, Ok(StockVerdict::Stock))); assert_eq!(wrapper_result, restore_stock_logged(&logged, &target, &mut log)); assert_eq!(*wrapper.seen.lock().unwrap(), *logged.seen.lock().unwrap()); assert_eq!((wrapper.writes(), wrapper.stock_proven_calls.load(Ordering::SeqCst)), (logged.writes(), logged.stock_proven_calls.load(Ordering::SeqCst)));
+        let mut wrapper = FakeHardware::new(&row); wrapper.reset = DriverReset::Unavailable; let mut logged = FakeHardware::new(&row); logged.reset = DriverReset::Unavailable; let mut log = RecoveryEvidenceLog::new();
+        let wrapper_result = restore_stock(&wrapper, &target); assert_eq!(wrapper_result, Ok(StockVerdict::Stock)); assert_eq!(wrapper_result, restore_stock_logged(&logged, &target, &mut log)); assert_eq!(*wrapper.seen.lock().unwrap(), *logged.seen.lock().unwrap());
+        let mut wrapper = FakeHardware::new(&row); wrapper.reset_error = Some("reset failed".into()); let mut logged = FakeHardware::new(&row); logged.reset_error = Some("reset failed".into()); let mut log = RecoveryEvidenceLog::new();
+        let wrapper_err = restore_stock(&wrapper, &target).unwrap_err(); assert_eq!(wrapper_err, "reset failed"); assert_eq!(restore_stock_logged(&logged, &target, &mut log).unwrap_err(), wrapper_err); assert_eq!(*wrapper.seen.lock().unwrap(), *logged.seen.lock().unwrap());
+        let mut wrapper = FakeHardware::new(&row); wrapper.evidence_error = Some("evidence failed".into()); let mut logged = FakeHardware::new(&row); logged.evidence_error = Some("evidence failed".into()); let mut log = RecoveryEvidenceLog::new();
+        assert_eq!(prove_stock(&wrapper, &target).unwrap_err(), "evidence failed"); assert_eq!(prove_stock_logged(&logged, &target, &mut log).unwrap_err(), "evidence failed"); assert_eq!(*wrapper.seen.lock().unwrap(), *logged.seen.lock().unwrap());
+        assert_eq!(untouched, RecoveryEvidenceLog::new(), "wrappers have no log/sequence side effects");
+        let hw: &dyn RecoveryHardware = &FakeHardware::new(&row); assert!(hw.inventory().is_ok() && hw.evidence(&target).is_ok() && hw.read_state(&target).is_ok());
+        assert!(matches!(hw.driver_reset(&target), Ok(DriverReset::Reset)) && hw.patch_reset(&target, &json!({})).is_ok());
+        assert!(hw.wait_idle(std::time::Duration::from_millis(0)) && !hw.write_in_flight()); hw.stock_proven(&target);
+    }
+
+    #[test]
+    fn forbidden_evidence_remains_omitted_and_no_inferred_claims() {
+        assert_eq!([RecoveryReadSource::Evidence.as_str(), RecoveryReadSource::State.as_str()], ["evidence", "state"]);
+        assert_eq!([RecoveryReadPhase::InitialProve.as_str(), RecoveryReadPhase::RestoreInitial.as_str(), RecoveryReadPhase::PostReset.as_str(), RecoveryReadPhase::Confirmation.as_str(), RecoveryReadPhase::FanPatch.as_str(), RecoveryReadPhase::CoreOffset.as_str()], ["initial-prove", "restore-initial", "post-reset", "confirmation", "fan-patch", "core-offset"]);
+        assert_eq!((RecoveryReadVerdict::Stock.verdict(), RecoveryReadVerdict::Stock.reason()), ("stock", None));
+        for (verdict, name) in [(RecoveryReadVerdict::NotStock("why".into()), "not-stock"), (RecoveryReadVerdict::Unprovable("why".into()), "unprovable")] { assert_eq!(verdict.verdict(), name); assert_eq!(verdict.reason(), Some("why")); }
+        assert_eq!([RecoveryWarningState::Possible.as_str(), RecoveryWarningState::Unprovable.as_str()], ["possible", "unprovable"]);
+        assert_eq!([RecoveryWarningStockVerdict::NotStock.as_str(), RecoveryWarningStockVerdict::Unprovable.as_str()], ["not-stock", "unprovable"]);
+        let empty = RecoveryEvidenceLog::new();
+        assert_eq!(format!("{empty:?}"), "RecoveryEvidenceLog { next_seq: 1, witness: None, driver_reset: None, waiver: None, reads: [], partial_reset_warning: None }");
+        let RecoveryEvidenceLog { next_seq: _, witness: _, driver_reset: _, waiver: _, reads: _, partial_reset_warning: _ } = &empty;
+        let sample_warning = warning(RecoveryWarningState::Unprovable, "r", vec![], None);
+        let RecoveryPartialResetWarningRecord { state: _, reason: _, read_seqs: _, write_attempted: _, stock_verdict: _ } = &sample_warning;
+        let (row, target) = log_target(55); let hw = FakeHardware::new(&row); let mut log = RecoveryEvidenceLog::new();
+        assert_eq!(restore_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::Stock)); assert!(log.partial_reset_warning().is_none());
+        let RecoveryReadRecord { seq: _, source: _, phase: _, device_key: _, result: _ } = &log.reads()[0];
+        for forbidden in ["perControl", "lastAttemptUnixMs", "lastReportedW", "timestamp", "retest", "lkg", "LKG"] { assert!(!format!("{log:?}").contains(forbidden), "{forbidden}"); }
+        let lkg_hw = FakeHardware::new(&row); let tuple = crate::backend::tuning_lkg::LkgTuple::from_state(&lkg_hw.reset_state); let before = log.clone();
+        assert_eq!(restore_lkg(&lkg_hw, &target, &tuple), Ok(())); assert_eq!(log, before); assert!(lkg_hw.seen.lock().unwrap().iter().any(|entry| entry["step"] == "read_state")); assert!(lkg_hw.writes() > 0); assert_eq!(RecoveryEvidenceLog::new().next_seq(), 1);
+        let (row, target) = log_target(56); let mut hw = FakeHardware::new(&row); let trap = trap_snapshot(); hw.evidence = RecoveryEvidence { witness: RecoveryWitness::from_snapshot(&trap, &row), state: map_state(&trap, &row) }; let mut log = RecoveryEvidenceLog::new();
+        let reason = "powerLimitW is exposed by the driver, but its default could not be read"; assert_eq!(prove_stock_logged(&hw, &target, &mut log), Ok(StockVerdict::Unprovable(reason.into())));
+        assert_eq!(log.reads()[0].result, RecoveryReadResult::Ok { state: map_state(&trap, &row), verdict: Some(RecoveryReadVerdict::Unprovable(reason.into())) }); assert!(log.partial_reset_warning().is_none());
+    }
+
+    fn a380_row() -> Value {
+        recovery_row_for_device(1, 9, LUID_A, 0x56a5, "Intel Arc A380")
+    }
+
+    fn a380_power_case(live_igcl: f64, live_pair: A380PowerPair, stock: A380StockPowerRestore) -> (FakeHardware, RecoveryTarget) {
+        let row = a380_row();
+        let key = row["deviceKey"].as_str().unwrap();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], key).unwrap();
+        let mut hw = FakeHardware::new(&row);
+        let mut witness = RecoveryWitness::from_snapshot(&empty_snapshot(), &row);
+        witness.oc_supported = true;
+        witness.controls.insert("powerLimitW", ControlRead::Supported { default: Some(stock.igcl_default_w) });
+        witness.a380_stock_power = Some(A380StockPower::Captured {
+            sustained_w: stock.sustained_w,
+            burst_w: stock.burst_w,
+        });
+        let mut evidence_state = json!({"powerLimitW": live_igcl});
+        evidence_state["deviceKey"] = json!(key);
+        hw.evidence = RecoveryEvidence { witness, state: evidence_state };
+        hw.reset_state = json!({"powerLimitW": stock.igcl_default_w, "deviceKey": key});
+        *hw.power_pair_before.lock().unwrap() = Some(live_pair);
+        *hw.power_pair_after.lock().unwrap() = Some(A380PowerPair {
+            sustained_w: stock.sustained_w,
+            burst_w: stock.burst_w,
+        });
+        let mut post_reset = hw.reset_state.clone();
+        post_reset["powerLimitW"] = json!(live_igcl);
+        hw.read_states.lock().unwrap().push(Ok(post_reset));
+        (hw, target)
+    }
+
+    #[test]
+    fn a380_stock_power_unknown_reference_attempts_reset_but_never_claims_stock() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        hw.evidence.witness.a380_stock_power = None;
+        hw.read_states.lock().unwrap().clear();
+        let mut log = RecoveryEvidenceLog::new();
+        let error = restore_stock_logged(&hw, &target, &mut log).unwrap_err();
+        assert!(error.contains("reset attempted") && error.contains("unverified"), "{error}");
+        let seen = hw.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|e| e["step"] == "driver_reset").count(), 1);
+        assert!(seen.iter().any(|e| e["step"] == "read_state"));
+        assert!(seen.iter().any(|e| e["step"] == "read_a380_power_pair"));
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 0);
+        assert!(log.partial_reset_warning().is_some());
+    }
+
+    #[test]
+    fn a380_stock_power_supported_readable_unlocked_lock_allows_one_reset() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        hw.evidence.witness.a380_stock_power = None;
+        hw.evidence.witness.controls.insert("gpuLock", ControlRead::Supported { default: Some(0.0) });
+        hw.evidence.state["gpuLock"] = json!({"voltageV": 0.0, "freqMhz": 0.0});
+        hw.reset_state["gpuLock"] = json!({"voltageV": 0.0, "freqMhz": 0.0});
+        hw.read_states.lock().unwrap().clear();
+        let error = restore_stock(&hw, &target).unwrap_err();
+        assert!(error.contains("reset attempted") && error.contains("unverified"), "{error}");
+        let seen = hw.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|e| e["step"] == "driver_reset").count(), 1);
+        assert!(seen.iter().any(|e| e["step"] == "read_state"));
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a380_stock_power_supported_null_lock_attempts_one_unverified_reset() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        hw.evidence.witness.a380_stock_power = None;
+        hw.evidence.witness.controls.insert("gpuLock", ControlRead::Supported { default: Some(0.0) });
+        hw.evidence.state["gpuLock"] = Value::Null;
+        hw.reset_state["gpuLock"] = Value::Null;
+        hw.read_states.lock().unwrap().clear();
+        let mut log = RecoveryEvidenceLog::new();
+        let error = restore_stock_logged(&hw, &target, &mut log).unwrap_err();
+        assert!(error.contains("reset attempted") && error.contains("unverified") && error.contains("lock"), "{error}");
+        let seen = hw.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|e| e["step"] == "driver_reset").count(), 1);
+        assert!(seen.iter().any(|e| e["step"] == "read_state"));
+        assert!(seen.iter().all(|e| e["step"] != "patch_reset"));
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 0);
+        assert!(log.partial_reset_warning().is_some());
+    }
+
+    #[test]
+    fn a380_stock_power_unknown_reference_never_bypasses_missing_evidence() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        for missing in ["pair", "default", "other-default", "other-state", "identity", "lock-and-other", "lock-and-identity"] {
+            let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+            hw.evidence.witness.a380_stock_power = None;
+            match missing {
+                "pair" => *hw.power_pair_before.lock().unwrap() = None,
+                "default" => { hw.evidence.witness.controls.insert("powerLimitW", ControlRead::Supported { default: None }); },
+                "other-default" => { hw.evidence.witness.controls.insert("tempLimitC", ControlRead::Supported { default: None }); },
+                "other-state" => { hw.evidence.witness.controls.insert("tempLimitC", ControlRead::Supported { default: Some(90.0) }); },
+                "identity" => hw.evidence.witness.device_key = "wrong-device".into(),
+                "lock-and-other" => {
+                    hw.evidence.witness.controls.insert("gpuLock", ControlRead::Supported { default: Some(0.0) });
+                    hw.evidence.state["gpuLock"] = Value::Null;
+                    hw.evidence.witness.controls.insert("tempLimitC", ControlRead::Supported { default: None });
+                },
+                "lock-and-identity" => {
+                    hw.evidence.witness.controls.insert("gpuLock", ControlRead::Supported { default: Some(0.0) });
+                    hw.evidence.state["gpuLock"] = Value::Null;
+                    hw.evidence.witness.device_key = "wrong-device".into();
+                },
+                _ => unreachable!(),
+            }
+            assert!(restore_stock(&hw, &target).is_err(), "{missing}");
+            assert!(hw.seen.lock().unwrap().iter().all(|e| e["step"] != "driver_reset"), "{missing}");
+            assert_eq!(hw.writes(), 0, "{missing}");
+        }
+    }
+
+    #[test]
+    fn a380_stock_power_unknown_reference_reset_failures_never_patch_or_clear() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        for case in ["unavailable", "failure", "identity-change", "read-failure"] {
+            let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+            hw.evidence.witness.a380_stock_power = None;
+            hw.read_states.lock().unwrap().clear();
+            match case {
+                "unavailable" => hw.reset = DriverReset::Unavailable,
+                "failure" => hw.reset_error = Some("reset refused".into()),
+                "identity-change" => hw.swap_after_reset = Some(vec![recovery_row_for_device(1, 9, LUID_B, 0x56a5, "Intel Arc A380")]),
+                "read-failure" => hw.read_states.lock().unwrap().push(Err("post-reset read failed".into())),
+                _ => unreachable!(),
+            }
+            let mut log = RecoveryEvidenceLog::new();
+            assert!(restore_stock_logged(&hw, &target, &mut log).is_err(), "{case}");
+            assert!(hw.power_restores.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 0, "{case}");
+            assert!(hw.seen.lock().unwrap().iter().all(|e| e["step"] != "patch_reset"), "{case}");
+            if case == "identity-change" || case == "read-failure" { assert!(log.partial_reset_warning().is_some(), "{case}"); }
+        }
+    }
+
+    #[test]
+    fn a380_stock_power_unknown_reference_post_reset_unreadable_or_partial_stays_failed() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        for case in ["pair", "state", "partial"] {
+            let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+            hw.evidence.witness.a380_stock_power = None;
+            hw.read_states.lock().unwrap().clear();
+            if case == "pair" {
+                hw.power_pair_reads.lock().unwrap().extend([Ok(Some(A380PowerPair { sustained_w: 64.0, burst_w: 43.0 })), Ok(None)]);
+            } else if case == "state" {
+                hw.read_states.lock().unwrap().push(Ok(json!({})));
+            } else {
+                hw.read_states.lock().unwrap().push(Ok(json!({"powerLimitW":64.0})));
+            }
+            let mut log = RecoveryEvidenceLog::new();
+            let error = restore_stock_logged(&hw, &target, &mut log).unwrap_err();
+            assert!(error.contains("reset attempted") && error.contains("unverified") && error.contains("partly reset"), "{case}: {error}");
+            let expected = match case { "pair" => "could not be read", "state" => "incomplete", _ => "remain away" };
+            assert!(error.contains(expected), "{case}: {error}");
+            assert!(log.partial_reset_warning().is_some());
+            assert!(hw.power_restores.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a380_stock_power_igcl_default_does_not_make_unknown_raised_burst_stock() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (mut hw, target) = a380_power_case(43.0, A380PowerPair { sustained_w: 43.0, burst_w: 64.0 }, stock);
+        hw.evidence.witness.a380_stock_power = None;
+        assert!(matches!(prove_stock(&hw, &target), Ok(StockVerdict::Unprovable(_))));
+        assert!(restore_stock(&hw, &target).is_err());
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a380_stock_power_trusted_reference_allows_fresh_stock_proof() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 43.0, burst_w: 43.0 }, stock);
+        hw.read_states.lock().unwrap().clear();
+        assert_eq!(restore_stock(&hw, &target), Ok(StockVerdict::Stock));
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert_eq!(hw.stock_proven_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a380_stock_power_patch_restores_igcl_and_both_captured_fields() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        let verdict = restore_stock(&hw, &target).expect("one patch restores stock");
+        assert_eq!(verdict, StockVerdict::Stock);
+        let restores = hw.power_restores.lock().unwrap().clone();
+        assert_eq!(restores, vec![stock]);
+        assert_eq!(hw.power_restore_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a380_stock_power_burst_stays_raised_is_not_stock_without_a_second_patch() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        *hw.power_pair_after.lock().unwrap() = Some(A380PowerPair { sustained_w: 43.0, burst_w: 64.0 });
+        let error = restore_stock(&hw, &target).expect_err("raised burst is not stock");
+        assert!(error.contains("burstW"), "{error}");
+        assert!(error.contains("64"), "{error}");
+        assert!(error.contains("43"), "{error}");
+        assert!(matches!(error.as_str(), text if text.contains("NotStock") || text.contains("burstW")));
+        assert_eq!(hw.power_restore_count.load(Ordering::SeqCst), 1, "no second power patch");
+    }
+
+    #[test]
+    fn a380_stock_power_post_patch_not_stock_settles_on_a_later_read() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 43.0 };
+        let (hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }, stock);
+        let mut still_raised = hw.reset_state.clone();
+        still_raised["powerLimitW"] = json!(64.0);
+        hw.read_states.lock().unwrap().push(Ok(still_raised));
+        let verdict = restore_stock(&hw, &target).expect("a later read can settle without a second patch");
+        assert_eq!(verdict, StockVerdict::Stock);
+        assert_eq!(hw.power_restore_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a380_stock_power_unavailable_restores_captured_burst_different_from_default() {
+        let stock = A380StockPowerRestore { sustained_w: 43.0, burst_w: 50.0, igcl_default_w: 43.0 };
+        let (mut hw, target) = a380_power_case(64.0, A380PowerPair { sustained_w: 64.0, burst_w: 64.0 }, stock);
+        hw.reset = DriverReset::Unavailable;
+        hw.read_states.lock().unwrap().clear();
+        let verdict = restore_stock(&hw, &target).expect("unavailable arm restores the captured pair");
+        assert_eq!(verdict, StockVerdict::Stock);
+        let patch = hw.entry_for("patch_reset");
+        assert!(patch["settings"].get("powerLimitW").is_none(), "scalar patch must not force the pair to Default: {patch}");
+        let restores = hw.power_restores.lock().unwrap().clone();
+        assert_eq!(restores, vec![stock]);
+        assert_ne!(restores[0].burst_w, restores[0].igcl_default_w);
+    }
+
+    #[test]
+    fn a380_stock_power_unreadable_pair_is_unprovable_and_runs_no_setter() {
+        let row = a380_row();
+        let key = row["deviceKey"].as_str().unwrap();
+        let target = RecoveryTarget::resolve_in(&[row.clone()], key).unwrap();
+        let mut hw = FakeHardware::new(&row);
+        let mut witness = RecoveryWitness::from_snapshot(&empty_snapshot(), &row);
+        witness.oc_supported = true;
+        witness.controls.insert("powerLimitW", ControlRead::Supported { default: Some(43.0) });
+        witness.a380_stock_power = Some(A380StockPower::Unreadable { field: "burstW" });
+        hw.evidence = RecoveryEvidence { witness, state: json!({"powerLimitW": 64.0, "deviceKey": key}) };
+        let error = restore_stock(&hw, &target).expect_err("unreadable stock power is unprovable");
+        assert!(error.contains("burstW"), "{error}");
+        assert!(error.to_ascii_lowercase().contains("unprovable") || error.contains("could not be read"), "{error}");
+        assert_eq!(hw.writes(), 0, "no reset or patch setter");
+        assert!(hw.power_restores.lock().unwrap().is_empty());
+        assert!(hw.seen.lock().unwrap().iter().all(|entry| entry["step"] != "driver_reset" && entry["step"] != "patch_reset"));
     }
 }

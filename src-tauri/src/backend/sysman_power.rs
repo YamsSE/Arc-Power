@@ -36,7 +36,7 @@ fn restorable_milliwatts(watts: f64) -> Option<i64> {
     Some(rounded as i64)
 }
 
-fn same_power_value(left: f64, right: f64) -> bool {
+pub(crate) fn same_power_value(left: f64, right: f64) -> bool {
     match (restorable_milliwatts(left), restorable_milliwatts(right)) {
         (Some(left), Some(right)) => left == right,
         _ => false,
@@ -276,6 +276,74 @@ pub fn apply_power_pair(backend: &mut dyn SysmanPower, watts: f64) -> Value {
     }
 }
 
+/// Refuse an A380 pair apply before any setter when the current Sysman image
+/// cannot be read or restored exactly. The message names the field and says
+/// no write was sent.
+pub(crate) fn a380_sysman_pair_preflight(backend: &mut dyn SysmanPower) -> Result<PowerLimits, Value> {
+    let limits = match backend.read_limits() {
+        Ok(limits) => limits,
+        Err(error) => return Err(fail(
+            "io-failed",
+            format!("Sysman sustainedW and burstW could not be read (0x{error:08x}); no write was sent"),
+        )),
+    };
+    if limits.sustained_enabled != 1 {
+        return Err(fail("unavailable", "sustainedW is disabled; no write was sent"));
+    }
+    if limits.burst_enabled != 1 {
+        return Err(fail("unavailable", "burstW is disabled; no write was sent"));
+    }
+    if restorable_milliwatts(limits.sustained_w).is_none() {
+        return Err(fail("unavailable", "sustainedW is not restorable; no write was sent"));
+    }
+    if restorable_milliwatts(limits.burst_w).is_none() {
+        return Err(fail("unavailable", "burstW is not restorable; no write was sent"));
+    }
+    if limits.interval_ms <= 0 {
+        return Err(fail("unavailable", "intervalMs is not a positive restorable value; no write was sent"));
+    }
+    Ok(limits)
+}
+
+/// Restore captured stock sustained and burst independently. One write, the
+/// current interval preserved, peak left null by the adapter. The two fields
+/// are not clamped onto one number, and a failed setter is not retried.
+pub(crate) fn restore_captured_power_pair(
+    backend: &mut dyn SysmanPower,
+    sustained_w: f64,
+    burst_w: f64,
+) -> Value {
+    if restorable_milliwatts(sustained_w).is_none() {
+        return fail("unavailable", "sustainedW is not restorable; no write was sent");
+    }
+    if restorable_milliwatts(burst_w).is_none() {
+        return fail("unavailable", "burstW is not restorable; no write was sent");
+    }
+    let current = match backend.read_limits() {
+        Ok(limits) => limits,
+        Err(error) => return fail(
+            "io-failed",
+            format!("Sysman sustainedW and burstW could not be read (0x{error:08x}); no write was sent"),
+        ),
+    };
+    if current.interval_ms <= 0 {
+        return fail("unavailable", "intervalMs is not a positive restorable value; no write was sent");
+    }
+    let set = backend.set_limits(sustained_w, burst_w, current.interval_ms);
+    if set != 0 {
+        return fail(
+            "io-failed",
+            format!("Sysman zesPowerSetLimits failed (0x{set:08x}); no further power write was sent"),
+        );
+    }
+    json!({
+        "ok": true,
+        "sustainedW": sustained_w,
+        "burstW": burst_w,
+        "intervalMs": current.interval_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +571,32 @@ mod tests {
         let result = apply_power_pair(&mut backend, 315.0);
         assert_eq!(result["errorCode"], "cleanup-pending");
         assert_eq!(result["rollback"]["readBack"], Value::Null);
+    }
+
+    #[test]
+    fn a380_stock_power_restores_each_captured_field_and_preserves_interval() {
+        let mut backend = Mock::default();
+        let result = restore_captured_power_pair(&mut backend, 43.0, 64.0);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(backend.sets, vec![(43.0, 64.0, before_image().interval_ms)]);
+        assert_eq!(backend.sets.len(), 1, "independent restore sends one write and does not clamp onto one number");
+        assert_ne!(backend.sets[0].0, backend.sets[0].1);
+    }
+
+    #[test]
+    fn a380_stock_power_refuses_unrestorable_captured_value_before_write() {
+        let mut below_floor = Mock::default();
+        let result = restore_captured_power_pair(&mut below_floor, 0.5, 43.0);
+        assert_eq!(result["ok"], false);
+        assert!(result["message"].as_str().unwrap().contains("sustainedW"));
+        assert!(result["message"].as_str().unwrap().contains("no write was sent"));
+        assert!(below_floor.sets.is_empty());
+
+        let mut bad_interval = Mock::default();
+        bad_interval.limits.interval_ms = 0;
+        let result = restore_captured_power_pair(&mut bad_interval, 43.0, 64.0);
+        assert_eq!(result["ok"], false);
+        assert!(result["message"].as_str().unwrap().contains("intervalMs"));
+        assert!(bad_interval.sets.is_empty());
     }
 }

@@ -89,9 +89,8 @@ import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.
 import { adoptVerifiedEffective, countNormalizedVfPoints, discardVfCurveDraft, observeVfCurveSnapshot, snapshotVfCurve, verifiedVfCurveApplySnapshot, vfCurveEditorContextIsCurrent, vfCurveVoltageOriginShiftMv } from '../pure/vf-curve-recovery.ts';
 import { classifyVfApplyOutcome, isVfCleanupLatched, recordVfVerifiedStockRecovery } from '../pure/vf-apply-outcome.ts';
 import { vfCurveVoltageViewport } from '../pure/vf-curve-viewport.ts';
-import { VF_NORMALIZATION_ADAPTIVE_SUBTITLE, VF_NORMALIZATION_BOUNDED_SUBTITLE, VF_NORMALIZATION_DEFAULT_MODE, VF_NORMALIZATION_STRICT_SUBTITLE, vfNormalizationHelpText, vfNormalizationInputsDisabled, withVfNormalizationMode } from '../pure/vf-normalization-mode.ts';
+import { withVfNormalizationMode } from '../pure/vf-normalization-mode.ts';
 import type { VfNormalizationSettings } from '../pure/vf-normalization-mode.ts';
-import type { VfNormalizationMode } from '../pure/vf-normalization-mode.ts';
 import { renderVfCurvePlot } from '../components/vf-curve-view.ts';
 import { createScalarSliderRangeInput } from '../components/scalar-slider.ts';
 import { createSegmentedControl, type SegmentedControl } from '../components/segmented-control.ts';
@@ -251,10 +250,6 @@ let lockOptInToggle: HTMLElement | null = null;
 // clears even while the driver read-back lags).
 let appliedLock: { voltageV: number; freqMhz: number } | null = null;
 let vfCurveMode = false;
-// Session-only manual normalization mode: bounded by default on every
-// device/page render (MD2); strict/adaptive are explicit session
-// opt-ins. Never persisted, and changing it alone never marks dirty.
-let vfNormalizationMode: VfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
 let vfCurveSupported = false;
 let vfCurveDraft: Array<{ voltageV: number; freqMhz: number }> = [];
 let vfCurveApplied: Array<{ voltageV: number; freqMhz: number }> = [];
@@ -510,7 +505,6 @@ function resetPageState(state: DeviceState, caps: Capabilities) {
   // keep the mode; renderTuningSurface re-applies the presentation from it.
   appliedLock = null;
   vfCurveMode = false;
-  vfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
   vfCurveSupported = false;
   vfCurveDraft = [];
   vfCurveApplied = [];
@@ -1794,7 +1788,6 @@ export const tuningPage: Page = {
     // in the main card stack (CONTROL_ORDER) on Battlemage devices.
     vfCurveSupported = tuningVfCurveSupported(caps);
     vfCurveMode = false;
-    vfNormalizationMode = VF_NORMALIZATION_DEFAULT_MODE;
     // Segmented-control handles for this render (lock / VF-curve / OC mode):
     // buildCard assigns the lock + VF controls, the mode row assigns the OC
     // control; the presentation/apply paths below sync them via setValue /
@@ -2370,58 +2363,17 @@ export const tuningPage: Page = {
         curveHelpLead.textContent += ' The final two points share a linked frequency plateau: editing either frequency moves both points.';
       }
       const curveNoteNode = el('p', { class: 'card-note vf-curve-status', role: 'status' });
-      const vfNormalizationStatusId = 'vf-normalization-status';
       const vfNormalizationStatusNode = el('p', {
-        class: 'card-note vf-normalization-status', role: 'status', id: vfNormalizationStatusId,
-        text: vfNormalizationHelpText(vfNormalizationMode),
-      });
-      const boundedNormalizationRadio = el('input', {
-        type: 'radio', name: 'vf-normalization-mode', value: 'bounded',
-        'aria-describedby': vfNormalizationStatusId,
-      });
-      const strictNormalizationRadio = el('input', {
-        type: 'radio', name: 'vf-normalization-mode', value: 'strict',
-        'aria-describedby': vfNormalizationStatusId,
-      });
-      const adaptiveNormalizationRadio = el('input', {
-        type: 'radio', name: 'vf-normalization-mode', value: 'adaptive',
-        'aria-describedby': vfNormalizationStatusId,
-      });
-      boundedNormalizationRadio.checked = vfNormalizationMode === 'bounded';
-      strictNormalizationRadio.checked = vfNormalizationMode === 'strict';
-      adaptiveNormalizationRadio.checked = vfNormalizationMode === 'adaptive';
-      const onVfNormalizationMode = (mode: VfNormalizationMode) => (): void => {
-        vfNormalizationMode = mode;
-        vfNormalizationStatusNode.textContent = vfNormalizationHelpText(mode);
-        updateVfCurveEditorNote?.();
-      };
-      boundedNormalizationRadio.addEventListener('change', onVfNormalizationMode('bounded'));
-      strictNormalizationRadio.addEventListener('change', onVfNormalizationMode('strict'));
-      adaptiveNormalizationRadio.addEventListener('change', onVfNormalizationMode('adaptive'));
+        class: 'card-note vf-normalization-status',
+        dataset: { normalizationMode: 'bounded' },
+      }, [
+        el('strong', { text: 'Bounded normalization.' }),
+        ' The driver may normalize a point by up to 10 MHz or 1 mV; the verified effective curve is then adopted as your clean draft.',
+      ]);
       const vfLatchModeNote = el('p', {
         class: 'card-note vf-latch-mode-note', role: 'status', hidden: true,
-        text: "Bounded / Adaptive doesn't unlock VF while cleanup is pending.",
+        text: "Bounded normalization doesn't unlock VF while cleanup is pending.",
       });
-      const vfNormalizationGroup = el('fieldset', { class: 'vf-normalization-group' }, [
-        el('legend', { text: 'Normalization' }),
-        el('label', { class: 'vf-normalization-option' }, [
-          boundedNormalizationRadio,
-          el('span', { class: 'vf-normalization-name', text: 'Bounded' }),
-          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_BOUNDED_SUBTITLE }),
-        ]),
-        el('label', { class: 'vf-normalization-option' }, [
-          strictNormalizationRadio,
-          el('span', { class: 'vf-normalization-name', text: 'Strict' }),
-          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_STRICT_SUBTITLE }),
-        ]),
-        el('label', { class: 'vf-normalization-option' }, [
-          adaptiveNormalizationRadio,
-          el('span', { class: 'vf-normalization-name', text: 'Adaptive' }),
-          el('span', { class: 'vf-normalization-subtitle', text: VF_NORMALIZATION_ADAPTIVE_SUBTITLE }),
-        ]),
-        vfNormalizationStatusNode,
-        vfLatchModeNote,
-      ]);
       const vfLatchTitleNode = el('span', { class: 'vf-latch-title', text: 'VF cleanup pending — custom curve locked' });
       const vfLatchBodyNode = el('span', {
         class: 'vf-latch-body',
@@ -2605,12 +2557,6 @@ export const tuningPage: Page = {
           vfLatchStageButton.textContent = 'Stage stock recovery';
           vfLatchStageButton.disabled = applying || vfCurveStale || vfCurveRefreshBusy;
         }
-        const normalizationDisabled = vfNormalizationInputsDisabled({
-          applying, stale: vfCurveStale, refreshBusy: vfCurveRefreshBusy, applyPending: vfCurveApplyPending,
-        });
-        boundedNormalizationRadio.disabled = normalizationDisabled;
-        strictNormalizationRadio.disabled = normalizationDisabled;
-        adaptiveNormalizationRadio.disabled = normalizationDisabled;
         if (vfCurveDisplaySource !== 'live' || vfCurveStale) refreshOriginNote = '';
         refreshCurveButton.disabled = applying || vfCurveDirty() || vfCurveRefreshBusy;
         discardCurveButton.hidden = !vfCurveDirty();
@@ -2651,7 +2597,8 @@ export const tuningPage: Page = {
       updateVfCurveEditorNote = updateNote;
       host.append(
         curveHelpNode,
-        vfNormalizationGroup,
+        vfNormalizationStatusNode,
+        vfLatchModeNote,
         el('div', { class: 'vf-curve-point-count' }, [pointCountNode]),
         stage,
         el('div', { class: 'vf-curve-axis' }, [
@@ -4005,14 +3952,11 @@ export const tuningPage: Page = {
         // explicit voltage edits against its fresh native voltage origin.
         settings.vfCurveBaseline = vfCurveApplied.map((point) => ({ ...point }));
       }
-      // Session-only manual mode flags (MD2): bounded omits both flags
-      // (the S1 Bounded contract); explicit strict/adaptive ride this
-      // direct manual payload only (never a STOCK reset). Profile/
-      // search/Auto Tuning paths never compose settings here, so they
-      // can never carry a flag, and manual composition strips any
-      // restore marker so this path can never take the restore verdict.
+      // Manual VF apply always composes bounded, which omits both
+      // normalization flags. Profile activation is not composed here and
+      // still sends loaded settings unchanged.
       settings = withVfNormalizationMode(
-        settings, vfNormalizationMode, vfCurveNativeApplyDraft !== null,
+        settings, 'bounded', vfCurveNativeApplyDraft !== null,
       );
       if (!validateSettingsPayload(settings)) {
         toast('error', 'Apply aborted', 'The settings payload failed validation - this is a bug.');
@@ -4317,9 +4261,16 @@ export const tuningPage: Page = {
             // LOCK editor's own apply path owns the appliedLock sync.
             const adjustedVfCurve = key === 'vfCurve' && (per.normalized === true || per.alreadyActive === true);
             if (!isNoopApply(key, settings, before as DeviceState) && !adjustedVfCurve && !batchToast && !vfStockUnlockToast) {
-              const detail = typeof wanted === 'number' && range
-                ? formatControlValue(wanted, key, range, caps.deviceName)
+              // A380 pair success can land PL1/PL2 while the V2 scalar stays
+              // lower. That detail is per.message; other controls keep the
+              // formatted watts/offset. The Applied chip still uses per.ok.
+              const powerDetail = key === 'powerLimitW' && 'pairVerified' in per && per.pairVerified === true
+                && typeof per.message === 'string' && per.message.length > 0
+                ? per.message
                 : '';
+              const detail = powerDetail || (typeof wanted === 'number' && range
+                ? formatControlValue(wanted, key, range, caps.deviceName)
+                : '');
               toast(
                 'success',
                 `${CONTROL_LABELS[key] ?? key} applied`,

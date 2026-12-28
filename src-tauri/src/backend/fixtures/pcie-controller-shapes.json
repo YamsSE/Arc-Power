@@ -36,6 +36,33 @@
       }
     },
     {
+      "name": "raw-gen1x1-endpoint-empty-parent",
+      "device": {
+        "osController": {
+          "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000"
+        }
+      },
+      "controller": {
+        "name": "Intel Arc B580",
+        "vramBytes": null,
+        "pnpDeviceId": "PCI\\VEN_8086&DEV_E20B&SUBSYS_00000000",
+        "rebarActive": null,
+        "pcie": {
+          "reason": "uncorroborated-gen1x1"
+        }
+      },
+      "evidence": {
+        "selection": null,
+        "reason": "uncorroborated-gen1x1"
+      },
+      "expected": {
+        "reason": "unconfirmed-gen1x1",
+        "link": null,
+        "format": null,
+        "unknownFragment": "unconfirmed Gen1 x1"
+      }
+    },
+    {
       "name": "invalid-type-or-size",
       "device": {
         "osController": {
@@ -86,7 +113,7 @@
         "reason": "max-only",
         "link": null,
         "format": null,
-        "unknownFragment": "Only the maximum"
+        "unknownFragment": "The current PCIe link was not reported for this GPU."
       }
     },
     {
@@ -212,8 +239,8 @@
           "source": "endpoint",
           "endpoint": true
         },
-        "format": "@ PCIe 4.0 x8",
-        "tooltip": "Current: PCIe 4.0 x8; max: PCIe 4.0 x16. Last system-info snapshot; the link may downtrain at idle and is not polled live.",
+        "format": "PCIe 4.0 x8",
+        "tooltip": "Current: PCIe 4.0 x8. Last system-info snapshot; the link may downtrain at idle and is not polled live.",
         "unknownFragment": null
       }
     },
@@ -259,7 +286,8 @@
           "source": "parent",
           "endpoint": false
         },
-        "format": "@ PCIe 4.0 x8",
+        "format": "PCIe 4.0 x8",
+        "tooltip": "Current: PCIe 4.0 x8 reported by parent (ancestor link may differ from the GPU endpoint). Last system-info snapshot; the link may downtrain at idle and is not polled live.",
         "tooltipFragment": "reported by parent (ancestor link may differ from the GPU endpoint)",
         "unknownFragment": null
       }

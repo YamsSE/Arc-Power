@@ -726,6 +726,25 @@ fn native_fps_poll_owned(role: &str, channel: &str, mock_mode: bool) -> bool {
     channel == "fps-poll" && !mock_mode && matches!(role, "main" | "overlay")
 }
 
+/// Native channels whose synchronous work (dialogs, file I/O, device inventory,
+/// driver/registry helpers, screen capture selection) must not run on the async
+/// runtime thread in non-mock runs. Mock runs keep the explicit service fallback.
+fn native_invoke_uses_blocking_pool(channel: &str, mock_mode: bool) -> bool {
+    !mock_mode
+        && (matches!(
+            channel,
+            "intel-driver-download-start"
+                | "intel-driver-install"
+                | "registry-catalog"
+                | "registry-apply"
+                | "recording-choose-folder"
+                | "monitor-log-choose-folder"
+                | "game-catalog-add"
+                | "profiles-export-file"
+                | "profiles-import-file"
+        ) || arc_power_tauri::backend::postprocess_sharpening::is_channel(channel))
+}
+
 /// Run the native main-window close bridge action for the main role. Mock
 /// runs are native too: with no tray the product close policy exits the
 /// process. Other window roles keep the compatibility service's close handling.
@@ -5019,8 +5038,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         };
         return arc_power_tauri::backend::wire::encode_json(&result);
     }
-    if !broker.mock_mode && (matches!(channel.as_str(), "intel-driver-download-start" | "intel-driver-install" | "registry-catalog" | "registry-apply" | "recording-choose-folder" | "monitor-log-choose-folder" | "game-catalog-add")
-        || arc_power_tauri::backend::postprocess_sharpening::is_channel(&channel)) {
+    if native_invoke_uses_blocking_pool(&channel, broker.mock_mode) {
         // Long-running native work runs on the blocking pool: driver
         // transfers/installs can hold a worker for the 30-minute budget, and
         // registry helper calls and screen post-processing selection waits
@@ -6983,6 +7001,18 @@ fn main() {
     } else {
         install_panic_hook();
     }
+    // Debug-only read-only A380 identity diagnostic: one categorical JSON
+    // report on stdout and exit before single-instance, profile/boot apply or
+    // any Tauri/WebView2 startup. It never acquires apply locks and never
+    // calls a waiver or setter.
+    #[cfg(debug_assertions)]
+    if std::env::args_os().skip(1).any(|argument| argument.to_string_lossy() == "--a380-identity-diagnostic") {
+        let report = arc_power_tauri::backend::services::a380_identity_diagnostic();
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{report}");
+        let _ = stdout.flush();
+        std::process::exit(0);
+    }
     let launch_args: Vec<String> = std::env::args().skip(1).collect();
     // Boot attribution: the first line in host.log proves the diagnostics path
     // works and dates the process, which a release build has no stderr for.
@@ -7257,6 +7287,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_blocking_pool_covers_profile_transfer_file_channels_and_existing_channels() {
+        for channel in [
+            "intel-driver-download-start",
+            "intel-driver-install",
+            "registry-catalog",
+            "registry-apply",
+            "recording-choose-folder",
+            "monitor-log-choose-folder",
+            "game-catalog-add",
+            "profiles-export-file",
+            "profiles-import-file",
+            "postprocess-sharpening:select-window",
+            "arc-super-resolution:set",
+        ] {
+            assert!(
+                native_invoke_uses_blocking_pool(channel, false),
+                "{channel} must use the blocking pool in non-mock mode"
+            );
+            assert!(
+                !native_invoke_uses_blocking_pool(channel, true),
+                "{channel} must not take the non-mock blocking branch in mock mode"
+            );
+        }
+        for channel in ["profiles-export", "profiles-import", "unknown"] {
+            assert!(
+                !native_invoke_uses_blocking_pool(channel, false),
+                "{channel} must keep its existing dispatch"
+            );
+        }
+    }
 
     #[test]
     fn shared_webview_browser_arguments_cannot_diverge() {

@@ -90,6 +90,12 @@ pub fn is_a380_pci(pci_device_id: Option<&str>) -> bool {
     normalize_pci_id(pci_device_id) == "56a5"
 }
 
+/// True for the A580 (DG2 PCI device 0x56a2), normalized through the same
+/// PCI-id parsing every other device row uses.
+pub(crate) fn is_a580_pci(pci_device_id: Option<&str>) -> bool {
+    normalize_pci_id(pci_device_id) == "56a2"
+}
+
 /// True for a DG2/Alchemist adapter (the A-series): PCI device id 0x56xx.
 /// Mirrors isAlchemistDeviceId in src/renderer/pure/device-limits.ts so an
 /// UNLISTED DG2/mobile/Pro row still keeps the -200 mV Alchemist floor while
@@ -382,5 +388,15 @@ mod tests {
         // B580 keeps its default row byte-identically (pinned above too).
         let b580 = device_limits_of(Some("0x0000e20b"), None, false);
         assert_eq!((pl(&b580), tl(&b580)), (Some(252.0), Some(90.0)));
+    }
+
+    #[test]
+    fn a580_pci_helper_normalizes_only_device_56a2() {
+        for id in [Some("0x000056a2"), Some("0x56a2"), Some("56A2"), Some(" 0x000056A2 ")] {
+            assert!(is_a580_pci(id), "{id:?}");
+        }
+        for id in [None, Some(""), Some("not-a-pci"), Some("0x123456789"), Some("0x0000e20b"), Some("0x000056a0"), Some("0x000056a1"), Some("0x000056a5"), Some("0x000056a6")] {
+            assert!(!is_a580_pci(id), "{id:?}");
+        }
     }
 }

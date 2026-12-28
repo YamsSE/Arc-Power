@@ -507,11 +507,12 @@ function renderPage(id: PageId) {
   // (e.g. Monitoring's FPS poll) before the next page renders.
   current?.leave?.();
   if (!samePage) {
-    // Drop the previous page's DOM immediately. Page modules also release
+    // Invalidate offsets while the old descendants are still attached, then
+    // drop the previous page's DOM immediately. Page modules also release
     // their timers, canvases and media in leave(); this guarantees the
     // detached tree is not kept alive by the shell.
-    clear(container);
     resetScrollPositions(container);
+    clear(container);
   }
   // Shared dropdown menus are portaled to document.body. Close the active
   // portal before replacing the page or device surface so stale options and
@@ -566,10 +567,11 @@ const SIDEBAR_MIN_WIDTH = 64;
 const SIDEBAR_MAX_WIDTH = 224;
 const SIDEBAR_DEFAULT_WIDTH = 184;
 const SIDEBAR_PRE_REDESIGN_DEFAULT_WIDTH = 224;
-// Dashboard is the widest navigation label; below this width the available
-// label column becomes too narrow, so switch to the icon layout before text
-// or the Arc Power wordmark starts clipping.
-const SIDEBAR_COMPACT_WIDTH = 136;
+// Compact at width <= 175. Expanded starts at 176px, where the content box
+// (sidebar width minus 20px padding) is 156px and holds Settings (~92px),
+// the gaps, the 24px snow circle, and a 24px version row. 153–165px still
+// let a wrapped update icon overlap the circle.
+const SIDEBAR_COMPACT_WIDTH = 175;
 
 function readSidebarWidth(): number {
   try {

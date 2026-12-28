@@ -31,7 +31,9 @@ use super::profile_store::{
     active_profile_entries, normalize_active_profile_ids, normalize_profile_gpu_key, profile_by_id,
 };
 use super::tuning_recovery::{
-    prove_stock, restore_stock, HeldWriteGates, RecoveryHardware, RecoveryTarget, StockVerdict,
+    prove_stock_logged, restore_stock_logged, ControlRead, FanSupport, HeldWriteGates,
+    MAX_RECOVERY_EVIDENCE_SEQ, RecoveryDriverResetRecord, RecoveryEvidenceLog, RecoveryHardware,
+    RecoveryReadResult, RecoveryTarget, RecoveryWitness, RecoveryWaiverRecord, StockVerdict, VfDefault,
 };
 
 /// The single documented acquisition order. It appears exactly once in the
@@ -318,6 +320,176 @@ impl ActiveProfileDisposition {
     }
 }
 
+const MAX_SAFE_SEQ: u64 = MAX_RECOVERY_EVIDENCE_SEQ;
+#[derive(Clone, Debug, PartialEq)] struct ReadAttempt { seq: u64, source: &'static str, phase: &'static str, device_key: String, error: Option<String> }
+#[derive(Clone, Debug, PartialEq)] struct StateRead { seq: u64, state: Value, verdict: Option<&'static str>, reason: Option<String> }
+impl StateRead {
+    fn new(seq: u64, state: Value, verdict: Option<&'static str>, reason: Option<String>) -> Result<Self, String> {
+        let valid = match (verdict, reason.as_deref()) {
+            (None | Some("stock"), None) => true,
+            (Some("not-stock" | "unprovable"), Some(reason)) => !reason.is_empty(),
+            _ => false,
+        };
+        if seq == 0 || seq > MAX_SAFE_SEQ || !valid { return Err("invalid state-read evidence".into()); }
+        Ok(Self { seq, state, verdict, reason })
+    }
+}
+#[derive(Clone, Debug, PartialEq)] struct RequestEvidence { kind: &'static str, expected_active_profile_id: Option<String> }
+#[derive(Clone, Debug, PartialEq)] struct TargetEvidence { device_key: String, bdf: String }
+#[derive(Clone, Debug, PartialEq)] struct LeaseEvidence { disposition: &'static str, inspected: &'static str, stage: Option<String>, run_id: Option<String>, clear: &'static str }
+#[derive(Clone, Debug, PartialEq)] enum FinalRead { Ok(Value), Error(String) }
+#[allow(dead_code)] #[derive(Clone, Debug, PartialEq)] enum DriverResetEvidence { Reset, Unavailable, Error(String) }
+#[allow(dead_code)] #[derive(Clone, Debug, PartialEq)] enum WaiverEvidence { Discarded, Unavailable }
+#[derive(Clone, Debug, PartialEq)] struct PartialResetWarning { state: &'static str, reason: String, read_seqs: Vec<u64>, stock_verdict: Option<&'static str> }
+impl PartialResetWarning {
+    #[allow(dead_code)]
+    fn new(state: &'static str, reason: &str, read_seqs: Vec<u64>, write_attempted: bool,
+        stock_verdict: Option<&'static str>, reads: Option<&[ReadAttempt]>) -> Result<Self, String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let seqs_ok = read_seqs.iter().all(|&seq| seq != 0 && seq <= MAX_SAFE_SEQ && seen.insert(seq)
+            && reads.is_some_and(|reads| reads.iter().any(|read| read.seq == seq)));
+        if !write_attempted || reads.is_none() || !matches!(state, "possible" | "unprovable")
+            || !matches!(stock_verdict, None | Some("not-stock" | "unprovable"))
+            || !seqs_ok || (read_seqs.is_empty() && (state != "unprovable" || stock_verdict.is_some())) {
+            return Err("invalid partial-reset warning evidence".into()); }
+        Ok(Self { state, reason: reason.to_owned(), read_seqs, stock_verdict })
+    }
+    fn to_json(&self) -> Value { json!({"state": self.state, "reason": &self.reason, "evidence": {
+        "readSeqs": &self.read_seqs, "writeAttempted": true, "stockVerdict": &self.stock_verdict}}) }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ReplyEvidence {
+    witness: Option<RecoveryWitness>, driver_reset: Option<DriverResetEvidence>, waiver: Option<WaiverEvidence>,
+    reads: Option<Vec<ReadAttempt>>, state_reads: Option<Vec<StateRead>>, target: Option<TargetEvidence>,
+    last_attempt_unix_ms: Option<u64>, lease: Option<LeaseEvidence>, partial_reset_warning: Option<PartialResetWarning>,
+    request: Option<RequestEvidence>, per_control: Option<std::collections::BTreeMap<String, Value>>, final_read: Option<FinalRead>, last_reported_w: Option<f64>,
+}
+impl ReplyEvidence {
+    fn new(request: &RecoveryRequest, target: &RecoveryTarget) -> Self {
+        let bdf = target.fingerprint().bdf; Self { request: Some(RequestEvidence { kind: match request.kind {
+                RecoveryKind::Reset => "reset", RecoveryKind::DeactivateReset => "deactivate-reset" },
+                expected_active_profile_id: request.expected_active_profile_id.clone() }),
+            target: Some(TargetEvidence { device_key: target.device_key().to_owned(),
+                bdf: format!("{}:{}.{}", bdf.0, bdf.1, bdf.2) }), ..Self::default() }
+    }
+    fn set_lease(&mut self, inspected: &'static str, record: Option<&Journal>, clear: &'static str, disposition: &'static str) {
+        self.lease = Some(LeaseEvidence { disposition, inspected, clear, stage: record.and_then(|r| r.stage.clone()), run_id: record.map(|r| r.run_id.clone()) });
+    }
+    fn merge_log(&mut self, log: RecoveryEvidenceLog) -> Result<(), String> {
+        let mut merged = self.clone();
+        let mut expected = match self.reads.as_ref().and_then(|reads| reads.last()) {
+            Some(last) if last.seq == 0 || last.seq > MAX_SAFE_SEQ => return Err("invalid existing read evidence".into()),
+            Some(last) => last.seq.checked_add(1).ok_or("recovery read sequence overflow")?,
+            None => 1,
+        };
+        let (mut attempts, mut state_reads) = (Vec::new(), Vec::new());
+        for record in log.reads() {
+            if record.seq == 0 || record.seq > MAX_SAFE_SEQ || record.seq != expected { return Err("invalid recovery evidence sequence".into()); }
+            expected = record.seq.checked_add(1).ok_or("recovery read sequence overflow")?;
+            let error = match &record.result {
+                RecoveryReadResult::Ok { state, verdict } => {
+                    state_reads.push(StateRead::new(record.seq, state.clone(), verdict.as_ref().map(|v| v.verdict()),
+                        verdict.as_ref().and_then(|v| v.reason()).map(str::to_owned))?); None
+                }
+                RecoveryReadResult::Error { error } => Some(error.clone()),
+            };
+            attempts.push(ReadAttempt { seq: record.seq, source: record.source.as_str(), phase: record.phase.as_str(),
+                device_key: record.device_key.clone(), error });
+        }
+        if log.next_seq() != expected { return Err("recovery evidence sequence does not continue".into()); }
+        if !attempts.is_empty() {
+            merged.reads.get_or_insert_with(Vec::new).extend(attempts);
+            merged.state_reads.get_or_insert_with(Vec::new).extend(state_reads);
+        }
+        if let Some(warning) = log.partial_reset_warning() {
+            if merged.partial_reset_warning.is_some() { return Err("duplicate partial-reset warning".into()); }
+            let mapped = PartialResetWarning::new(warning.state.as_str(), &warning.reason, warning.read_seqs.clone(),
+                warning.write_attempted, warning.stock_verdict.map(|v| v.as_str()), Some(merged.reads.as_deref().unwrap_or(&[])))?;
+            merged.partial_reset_warning = Some(mapped);
+        }
+        merged.witness = log.witness().cloned();
+        merged.driver_reset = log.driver_reset().map(|record| match record {
+            RecoveryDriverResetRecord::Reset => DriverResetEvidence::Reset, RecoveryDriverResetRecord::Unavailable => DriverResetEvidence::Unavailable,
+            RecoveryDriverResetRecord::Error(error) => DriverResetEvidence::Error(error.clone()),
+        });
+        merged.waiver = log.waiver().map(|record| match record {
+            RecoveryWaiverRecord::Discarded => WaiverEvidence::Discarded, RecoveryWaiverRecord::Unavailable => WaiverEvidence::Unavailable,
+        });
+        *self = merged; Ok(())
+    }
+    fn final_read(&mut self, target: &RecoveryTarget, result: Result<Value, String>) -> Option<Value> {
+        let next = match self.reads.as_ref().and_then(|reads| reads.last()) {
+            None => Some(1),
+            Some(last) => last.seq.checked_add(1).filter(|seq| *seq <= MAX_SAFE_SEQ),
+        };
+        let key = target.device_key().to_owned();
+        match result {
+            Ok(state) => {
+                if let Some(seq) = next {
+                    self.reads.get_or_insert_with(Vec::new).push(ReadAttempt { seq, source: "state", phase: "final-reply", device_key: key.clone(), error: None });
+                    if let Ok(read) = StateRead::new(seq, state.clone(), None, None) { self.state_reads.get_or_insert_with(Vec::new).push(read); }
+                    self.final_read = Some(FinalRead::Ok(state.clone()));
+                }
+                Some(state)
+            }
+            Err(error) => {
+                if let Some(seq) = next {
+                    self.reads.get_or_insert_with(Vec::new).push(ReadAttempt { seq, source: "state", phase: "final-reply", device_key: key, error: Some(error.clone()) });
+                    self.final_read = Some(FinalRead::Error(error));
+                }
+                None
+            }
+        }
+    }
+    fn to_json(&self, proven: bool) -> Value {
+        let mut map = Map::new();
+        if let Some(w) = &self.witness {
+            let controls: Map<String, Value> = w.controls.iter().map(|(key, read)| ((*key).into(), match read {
+                ControlRead::Unsupported => json!({"support": "unsupported"}),
+                ControlRead::Supported { default } => json!({"support": "supported", "default": default}) })).collect();
+            let vf = match &w.vf {
+                VfDefault::Unsupported => json!({"support": "unsupported"}),
+                VfDefault::Supported { stock } => json!({"support": "supported", "stock": stock.as_ref().map(|points|
+                    points.iter().map(|p| json!({"voltageV": p.voltage_v, "freqMhz": p.freq_mhz})).collect::<Vec<_>>())}) };
+            let fan = match w.fan { FanSupport::Unsupported => "unsupported", FanSupport::Supported => "supported" };
+            map.insert("witness".into(), json!({"deviceKey": &w.device_key, "ocSupported": w.oc_supported,
+                "controls": controls, "fan": fan, "vf": vf}));
+        }
+        if let Some(reset) = &self.driver_reset { map.insert("driverReset".into(), match reset {
+            DriverResetEvidence::Reset => json!({"outcome": "reset"}), DriverResetEvidence::Unavailable => json!({"outcome": "unavailable"}),
+            DriverResetEvidence::Error(error) => json!({"outcome": "error", "error": error}) }); }
+        if let Some(waiver) = &self.waiver { let outcome = match waiver { WaiverEvidence::Discarded => "discarded", WaiverEvidence::Unavailable => "unavailable" };
+            map.insert("waiver".into(), json!({"outcome": outcome})); }
+        if let Some(reads) = self.reads.as_ref().filter(|reads| !reads.is_empty()) {
+            map.insert("reads".into(), Value::Array(reads.iter().map(|read| {
+                let mut entry = json!({"seq": read.seq, "source": read.source, "phase": read.phase, "deviceKey": &read.device_key,
+                    "outcome": if read.error.is_some() { "error" } else { "ok" }});
+                if let Some(error) = &read.error { entry["error"] = json!(error); }
+                entry }).collect()));
+        }
+        if let Some(reads) = self.state_reads.as_ref().filter(|reads| !reads.is_empty()) {
+            map.insert("stateReads".into(), Value::Array(reads.iter().map(|read| {
+                let mut entry = json!({"seq": read.seq, "state": &read.state});
+                if let Some(verdict) = read.verdict { entry["verdict"] = json!(verdict); }
+                if let Some(reason) = &read.reason { entry["reason"] = json!(reason); }
+                entry }).collect()));
+        }
+        if let Some(target) = &self.target { map.insert("target".into(), json!({"deviceKey": &target.device_key, "bdf": &target.bdf})); }
+        if let Some(lease) = &self.lease { map.insert("lease".into(), json!({"disposition": lease.disposition, "inspected": lease.inspected,
+            "stage": &lease.stage, "runId": &lease.run_id, "clear": lease.clear})); }
+        if let Some(warning) = &self.partial_reset_warning { map.insert("partialResetWarning".into(), warning.to_json()); }
+        if let Some(request) = &self.request { map.insert("request".into(), json!({"kind": request.kind,
+            "expectedActiveProfileId": &request.expected_active_profile_id})); }
+        if let Some(read) = &self.final_read {
+            let final_read = match read { FinalRead::Ok(state) => json!({"outcome": "ok", "state": state}),
+                FinalRead::Error(error) => json!({"outcome": "error", "error": error}) };
+            map.insert("readBack".into(), json!({"proven": proven, "finalRead": final_read}));
+        }
+        // lastAttemptUnixMs, perControl and lastReportedW are intentionally never serialized in N1.1.
+        Value::Object(map)
+    }
+}
+
 /// The reply the bridge returns. `state` is the RAW identity-bound GPU state
 /// read back after the transaction (the same document the apply surface takes),
 /// or null when no read was possible.
@@ -331,6 +503,7 @@ pub struct RecoveryReply {
     pub journal: JournalDisposition,
     pub active_profile: ActiveProfileDisposition,
     pub steps: Value,
+    evidence: Option<ReplyEvidence>,
 }
 
 impl RecoveryReply {
@@ -371,8 +544,11 @@ impl RecoveryReply {
             journal,
             active_profile,
             steps,
+            evidence: None,
         }
     }
+
+    fn with_evidence(mut self, evidence: ReplyEvidence) -> Self { self.evidence = Some(evidence); self }
 
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
@@ -386,6 +562,10 @@ impl RecoveryReply {
         map.insert("journal".into(), json!(self.journal.as_str()));
         map.insert("activeProfile".into(), json!(self.active_profile.as_str()));
         map.insert("steps".into(), self.steps.clone());
+        if let Some(evidence) = &self.evidence {
+            let value = evidence.to_json(self.read_back_proven);
+            if value.as_object().is_some_and(|e| !e.is_empty()) { map.insert("recoveryEvidence".into(), value); }
+        }
         Value::Object(map)
     }
 }
@@ -541,7 +721,7 @@ fn execute_under_gates(
 ) -> Result<RecoveryReply, RecoveryReply> {
     let hardware = context.hardware;
     let gated = GatedHardware { hardware, held };
-    let mut steps = Steps::new(target);
+    let mut steps = Steps::new(target); let mut evidence = ReplyEvidence::new(request, target);
 
     // The ordinal was resolved before admission; another owner may have moved
     // the inventory while we waited. Revalidate under the gates.
@@ -566,7 +746,7 @@ fn execute_under_gates(
     let mut journal_disposition = JournalDisposition::None;
     match &inspected {
         PendingJournal::Unreadable(error) => {
-            steps.journal("unreadable", None, "kept");
+            steps.journal("unreadable", None, "kept"); evidence.set_lease("unreadable", None, "kept", "unknown");
             return Err(RecoveryReply::new(
                 RecoveryStatus::Refused,
                 Some(RecoveryCode::JournalUnreadable),
@@ -576,17 +756,17 @@ fn execute_under_gates(
                 JournalDisposition::Kept,
                 ActiveProfileDisposition::None,
                 steps.value(),
-            ));
+            ).with_evidence(evidence));
         }
         PendingJournal::None => {
-            steps.journal("none", None, "not-needed");
+            steps.journal("none", None, "not-needed"); evidence.set_lease("none", None, "not-needed", "none");
         }
         PendingJournal::Exact(journal) if journal_pending(journal) => {
             // An interactive reset is a NonBoot authority: a manual
             // tuning-revert lease belongs to the finalizer/boot and is left
             // untouched with no write.
             if !RecoveryAuthority::NonBoot.may_consume(journal) {
-                steps.journal("exact", Some(journal), "kept");
+                steps.journal("exact", Some(journal), "kept"); evidence.set_lease("exact", Some(journal), "kept", "kept");
                 return Err(RecoveryReply::new(
                     RecoveryStatus::Refused,
                     Some(RecoveryCode::ManualLease),
@@ -596,14 +776,14 @@ fn execute_under_gates(
                     JournalDisposition::Kept,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
             // The record must belong to THIS adapter: restoring one card
             // to stock and then clearing another card's sweep evidence
             // would destroy the only durable restore target it has.
             if !super::tuning_recovery::same_physical_device(
                 &journal.device_key, target.device_key()) {
-                steps.journal("exact", Some(journal), "kept");
+                steps.journal("exact", Some(journal), "kept"); evidence.set_lease("exact", Some(journal), "kept", "kept");
                 return Err(RecoveryReply::new(
                     RecoveryStatus::Refused,
                     Some(RecoveryCode::JournalChanged),
@@ -613,15 +793,15 @@ fn execute_under_gates(
                     JournalDisposition::Kept,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
-            steps.journal("exact", Some(journal), "pending");
+            steps.journal("exact", Some(journal), "pending"); evidence.set_lease("exact", Some(journal), "pending", "kept");
             journal_disposition = JournalDisposition::Kept;
             expected_record = Some(journal.clone());
         }
         PendingJournal::Exact(_completed) => {
             // A completed record is not pending: it is not this transaction's.
-            steps.journal("completed", None, "not-needed");
+            steps.journal("completed", None, "not-needed"); evidence.set_lease("completed", None, "not-needed", "none");
         }
     }
 
@@ -629,11 +809,13 @@ fn execute_under_gates(
     // The pre-prove is what lets the reply distinguish "already stock" from
     // "I reset it"; restore_stock still runs in both arms so its
     // two-consecutive-prove rule owns the VF cleanup latch.
-    let was_stock = match prove_stock(&gated, target) {
+    let mut log = RecoveryEvidenceLog::new();
+    let was_stock = match prove_stock_logged(&gated, target, &mut log) {
         Ok(StockVerdict::Stock) => true,
         Ok(_) => false,
         Err(error) => {
             steps.stock("unreadable", false);
+            let _ = evidence.merge_log(log);
             return Err(RecoveryReply::new(
                 RecoveryStatus::Failed,
                 Some(RecoveryCode::RestoreFailed),
@@ -643,14 +825,16 @@ fn execute_under_gates(
                 journal_disposition,
                 ActiveProfileDisposition::None,
                 steps.value(),
-            ));
+            ).with_evidence(evidence));
         }
     };
     if !was_stock {
         // restore_stock owns revalidation, the reset/patch arm and the
         // read-back proof. It never routes the patch through the apply worker
         // while the FIFO turn is held (GatedHardware carries the token).
-        match restore_stock(&gated, target) {
+        let restore = restore_stock_logged(&gated, target, &mut log);
+        let _ = evidence.merge_log(log);
+        match restore {
             Ok(StockVerdict::Stock) => {
                 steps.stock("restored", true);
             }
@@ -660,12 +844,12 @@ fn execute_under_gates(
                     RecoveryStatus::Failed,
                     Some(RecoveryCode::RestoreFailed),
                     format!("The GPU could not be proven at stock: {reason}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     false,
                     journal_disposition,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
             Err(error) => {
                 steps.stock("failed", false);
@@ -673,19 +857,21 @@ fn execute_under_gates(
                     RecoveryStatus::Failed,
                     Some(RecoveryCode::RestoreFailed),
                     format!("The GPU could not be restored to stock: {error}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     false,
                     journal_disposition,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
         }
     } else {
         // Run the shared restore anyway: it confirms stock with a second
         // consecutive prove and is the only owner allowed to clear the VF
         // cleanup latch.
-        match restore_stock(&gated, target) {
+        let restore = restore_stock_logged(&gated, target, &mut log);
+        let _ = evidence.merge_log(log);
+        match restore {
             Ok(StockVerdict::Stock) => steps.stock("already-stock", true),
             Ok(StockVerdict::NotStock(reason)) | Ok(StockVerdict::Unprovable(reason)) => {
                 steps.stock("failed", false);
@@ -693,12 +879,12 @@ fn execute_under_gates(
                     RecoveryStatus::Failed,
                     Some(RecoveryCode::RestoreFailed),
                     format!("The GPU could not be confirmed at stock: {reason}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     false,
                     journal_disposition,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
             Err(error) => {
                 steps.stock("failed", false);
@@ -706,12 +892,12 @@ fn execute_under_gates(
                     RecoveryStatus::Failed,
                     Some(RecoveryCode::RestoreFailed),
                     format!("The GPU could not be confirmed at stock: {error}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     false,
                     journal_disposition,
                     ActiveProfileDisposition::None,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
         }
     }
@@ -729,12 +915,12 @@ fn execute_under_gates(
                     RecoveryStatus::Failed,
                     Some(RecoveryCode::ProfileClearFailed),
                     format!("The saved profile state could not be read: {error}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     true,
                     journal_disposition,
                     ActiveProfileDisposition::Kept,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
         };
         let resolved = resolved_active_profile_id(
@@ -747,12 +933,12 @@ fn execute_under_gates(
                         RecoveryStatus::ProfileChanged,
                         Some(RecoveryCode::ProfileChanged),
                         "An active profile was found; use Deactivate & Revert.",
-                        hardware.read_state(target).ok(),
+                        evidence.final_read(target, hardware.read_state(target)),
                         true,
                         journal_disposition,
                         ActiveProfileDisposition::Kept,
                         steps.value(),
-                    ));
+                    ).with_evidence(evidence));
                 }
                 steps.profile("none", None, "none");
             }
@@ -764,12 +950,12 @@ fn execute_under_gates(
                         RecoveryStatus::ProfileChanged,
                         Some(RecoveryCode::ProfileChanged),
                         "The active profile changed; refresh the tuning page and try again.",
-                        hardware.read_state(target).ok(),
+                        evidence.final_read(target, hardware.read_state(target)),
                         true,
                         journal_disposition,
                         ActiveProfileDisposition::Kept,
                         steps.value(),
-                    ));
+                    ).with_evidence(evidence));
                 }
                 match clear_active_profile(
                     context.settings, target.device_key(), &documents, committed,
@@ -792,12 +978,12 @@ fn execute_under_gates(
                             RecoveryStatus::Failed,
                             Some(RecoveryCode::ProfileClearFailed),
                             error.message,
-                            hardware.read_state(target).ok(),
+                            evidence.final_read(target, hardware.read_state(target)),
                             true,
                             journal_disposition,
                             error.active_profile,
                             steps.value(),
-                        ));
+                        ).with_evidence(evidence));
                     }
                 }
             }
@@ -809,34 +995,34 @@ fn execute_under_gates(
     if let Some(expected) = expected_record.as_ref() {
         match context.journal.clear_if_matches(expected) {
             Ok(true) => {
-                steps.journal("exact", Some(expected), "cleared");
+                steps.journal("exact", Some(expected), "cleared"); evidence.set_lease("exact", Some(expected), "cleared", "cleared");
                 journal_disposition = JournalDisposition::Cleared;
             }
             Ok(false) => {
-                steps.journal("exact", Some(expected), "changed");
+                steps.journal("exact", Some(expected), "changed"); evidence.set_lease("exact", Some(expected), "changed", "kept");
                 return Err(RecoveryReply::new(
                     RecoveryStatus::JournalChanged,
                     Some(RecoveryCode::JournalChanged),
                     "The Auto-OC journal changed before it could be cleared.",
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     true,
                     JournalDisposition::Kept,
                     active_profile,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
             Err(error) => {
-                steps.journal("exact", Some(expected), "failed");
+                steps.journal("exact", Some(expected), "failed"); evidence.set_lease("exact", Some(expected), "failed", "kept");
                 return Err(RecoveryReply::new(
                     RecoveryStatus::JournalChanged,
                     Some(RecoveryCode::JournalChanged),
                     format!("The Auto-OC journal could not be cleared: {error}"),
-                    hardware.read_state(target).ok(),
+                    evidence.final_read(target, hardware.read_state(target)),
                     true,
                     JournalDisposition::Kept,
                     active_profile,
                     steps.value(),
-                ));
+                ).with_evidence(evidence));
             }
         }
     }
@@ -858,12 +1044,12 @@ fn execute_under_gates(
         status,
         None,
         message,
-        hardware.read_state(target).ok(),
+        evidence.final_read(target, hardware.read_state(target)),
         true,
         journal_disposition,
         active_profile,
         steps.value(),
-    ))
+    ).with_evidence(evidence))
 }
 
 /// The result of the profile-clear step.
@@ -1082,6 +1268,16 @@ impl RecoveryHardware for GatedHardware<'_> {
         // that does not forward would silently skip the host's guard drop.
         self.hardware.stock_proven(t)
     }
+    fn read_a380_power_pair(&self, t: &RecoveryTarget) -> Result<Option<super::tuning_recovery::A380PowerPair>, String> {
+        self.hardware.read_a380_power_pair(t)
+    }
+    fn restore_a380_stock_power(
+        &self,
+        t: &RecoveryTarget,
+        stock: &super::tuning_recovery::A380StockPowerRestore,
+    ) -> Result<(), String> {
+        self.hardware.restore_a380_stock_power(t, stock)
+    }
 }
 
 /// A small per-transaction step log so a failed reply still says how far the
@@ -1238,7 +1434,7 @@ mod tests {
     use super::super::auto_oc_journal::PendingJournal;
     use super::super::gpu_capabilities::DriverReset;
     use super::super::tuning_recovery::{
-        ControlRead, FanSupport, RecoveryEvidence, RecoveryWitness, VfDefault,
+        ControlRead, FanSupport, RecoveryEvidence, RecoveryWitness, VfDefault, VfPoint,
     };
 
     #[test]
@@ -1530,6 +1726,11 @@ mod tests {
         fan_supported: bool,
         /// What the guarded patch leaves behind (default: stock with fan auto).
         patch_state: Option<Value>,
+        inventory_calls: AtomicUsize,
+        inventory_override: Mutex<Option<Result<Vec<Value>, String>>>,
+        evidence_error: Option<String>,
+        core_offset: bool,
+        read_calls: AtomicUsize, read_failures: Mutex<BTreeMap<usize, String>>,
     }
 
     impl FakeHardware {
@@ -1546,11 +1747,14 @@ mod tests {
                 nested_patches: AtomicUsize::new(0),
                 wait_idle_calls: AtomicUsize::new(0),
                 stock_proven_calls: AtomicUsize::new(0),
+                read_calls: AtomicUsize::new(0), read_failures: Mutex::new(BTreeMap::new()),
                 write_fence: Arc::new(AtomicBool::new(false)),
                 post_reset: None,
                 patch_error: None,
                 fan_supported: false,
                 patch_state: None,
+                inventory_calls: AtomicUsize::new(0), inventory_override: Mutex::new(None),
+                evidence_error: None, core_offset: false,
             }
         }
 
@@ -1576,21 +1780,28 @@ mod tests {
 
         fn note(&self, call: &'static str) { self.calls.lock().unwrap().push(call); }
         fn calls(&self) -> Vec<&'static str> { self.calls.lock().unwrap().clone() }
+        fn fail_reads(&self, failures: &[(usize, &str)]) {
+            for (index, error) in failures { self.read_failures.lock().unwrap().insert(*index, (*error).to_owned()); }
+        }
 
         fn witness(&self) -> RecoveryWitness {
             let mut controls = BTreeMap::new();
-            controls.insert("powerLimitW", ControlRead::Supported { default: Some(100.0) });
+            controls.insert("powerLimitW", ControlRead::Supported { default: Some(if self.rows.iter().any(|row| row["pciDeviceId"] == "0x000056a5") { 43.0 } else { 100.0 }) });
             controls.insert("fan", if self.fan_supported {
                 ControlRead::Supported { default: Some(0.0) }
             } else {
                 ControlRead::Unsupported
             });
+            if self.core_offset {
+                controls.insert("gpuFreqOffsetMhz", ControlRead::Supported { default: Some(0.0) });
+            }
             RecoveryWitness {
                 device_key: self.key.clone(),
                 controls,
                 fan: if self.fan_supported { FanSupport::Supported } else { FanSupport::Unsupported },
                 vf: VfDefault::Unsupported,
                 oc_supported: false,
+                a380_stock_power: None,
             }
         }
     }
@@ -1598,14 +1809,19 @@ mod tests {
     impl RecoveryHardware for FakeHardware {
         fn inventory(&self) -> Result<Vec<Value>, String> {
             self.note("inventory");
+            let call = self.inventory_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call >= 2 { if let Some(result) = self.inventory_override.lock().unwrap().clone() { return result; } }
             Ok(self.rows.clone())
         }
         fn evidence(&self, _t: &RecoveryTarget) -> Result<RecoveryEvidence, String> {
             self.note("evidence");
+            if let Some(error) = &self.evidence_error { return Err(error.clone()); }
             Ok(RecoveryEvidence { witness: self.witness(), state: self.state.lock().unwrap().clone() })
         }
         fn read_state(&self, _t: &RecoveryTarget) -> Result<Value, String> {
             self.note("read-state");
+            let call = self.read_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(error) = self.read_failures.lock().unwrap().get(&call).cloned() { return Err(error); }
             Ok(self.state.lock().unwrap().clone())
         }
         fn driver_reset(&self, _t: &RecoveryTarget) -> Result<DriverReset, String> {
@@ -1638,6 +1854,14 @@ mod tests {
                 .unwrap_or_else(|| json!({"powerLimitW": 100.0, "fanMode": "auto"}));
             *self.state.lock().unwrap() = patched.clone();
             Ok(patched)
+        }
+        fn read_a380_power_pair(&self, _t: &RecoveryTarget) -> Result<Option<super::super::tuning_recovery::A380PowerPair>, String> {
+            if self.rows.iter().any(|row| row["pciDeviceId"] == "0x000056a5") {
+                self.note("read-a380-pair");
+                Ok(Some(super::super::tuning_recovery::A380PowerPair { sustained_w: 64.0, burst_w: 43.0 }))
+            } else {
+                Ok(None)
+            }
         }
         fn wait_idle(&self, _deadline: Duration) -> bool {
             self.wait_idle_calls.fetch_add(1, Ordering::SeqCst);
@@ -1746,6 +1970,7 @@ mod tests {
         /// (message, committed document): a post-commit failure reports the
         /// settings that already persisted.
         failure: Mutex<Option<(String, Option<Value>)>>,
+        load_failure: Mutex<Option<String>>,
     }
 
     impl FakeSettings {
@@ -1755,8 +1980,11 @@ mod tests {
                 saves: Mutex::new(Vec::new()),
                 published: Mutex::new(Vec::new()),
                 failure: Mutex::new(None),
+                load_failure: Mutex::new(None),
             }
         }
+
+        fn with_load_failure(self, error: &str) -> Self { *self.load_failure.lock().unwrap() = Some(error.to_owned()); self }
 
         fn failing(documents: SettingsDocuments) -> Self {
             let settings = Self::new(documents);
@@ -1780,6 +2008,7 @@ mod tests {
 
     impl RecoverySettingsIo for FakeSettings {
         fn load(&self) -> Result<SettingsDocuments, String> {
+            if let Some(error) = self.load_failure.lock().unwrap().clone() { return Err(error); }
             Ok(self.documents.lock().unwrap().clone())
         }
         fn save_deactivation(&self, patch: &Value) -> Result<Value, SettingsSaveFailure> {
@@ -1818,6 +2047,36 @@ mod tests {
 
     fn empty_settings() -> FakeSettings {
         FakeSettings::new(documents(active_settings(json!({}), Value::Null, false), Vec::new()))
+    }
+
+    #[test]
+    fn a380_stock_power_interactive_unverified_reset_keeps_journal() {
+        let key = "pci:0x00008086:0x000056a5@3:0.0";
+        let row = json!({"id": 1, "deviceKey": key, "deviceKeys": [key],
+            "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+            "bdf":{"bus":3,"device":0,"function":0}, "luid":"luid-a"});
+        let target = RecoveryTarget::resolve_in(&[row.clone()], key).unwrap();
+        let request = RecoveryRequest { kind: RecoveryKind::Reset,
+            expected_target: json!({"deviceKey": key, "physicalTarget": target.physical_target()}),
+            expected_active_profile_id: None };
+        let mut hardware = FakeHardware::new(json!({"powerLimitW":64.0}));
+        hardware.rows = vec![row];
+        hardware.key = key.into();
+        hardware.post_reset = Some(json!({"powerLimitW":43.0}));
+        let mut journal_record = sweep_record();
+        journal_record.device_key = key.into();
+        let (journal, log) = FakeJournal::new(PendingJournal::Exact(journal_record));
+        let settings = empty_settings();
+        let gates = FakeGates::new(log);
+        let reply = run_with(&hardware, &journal, &settings, &gates, &request);
+        assert_eq!(reply.status, RecoveryStatus::Failed, "{reply:?}");
+        assert!(!reply.read_back_proven);
+        assert!(reply.message.contains("reset attempted") && reply.message.contains("unverified"), "{reply:?}");
+        assert!(journal.clears().is_empty());
+        assert_eq!(hardware.held_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(hardware.held_patches.load(Ordering::SeqCst), 0);
+        assert_eq!(hardware.stock_proven_calls.load(Ordering::SeqCst), 0);
+        assert!(hardware.calls().iter().filter(|&&c| c == "read-a380-pair").count() >= 2);
     }
 
     #[test]
@@ -2353,5 +2612,255 @@ mod tests {
         assert!(types.contains("export interface RecoveryTransactionRequest"));
         assert!(types.contains("export interface RecoveryTransactionReply"));
     }
-}
 
+    #[test]
+    fn legacy_reply_and_early_steps_remain_compatible() {
+        assert_eq!(RecoveryReply::refused(Some(RecoveryCode::Mock), "nope").to_json(), json!({"status":"refused","code":"mock","message":"nope","state":null,"readBackProven":false,"journal":"none","activeProfile":"none","steps":{}}));
+        let failed = RecoveryReply::failed(None, "bad").to_json(); assert_eq!(failed, json!({"status":"failed","message":"bad","state":null,"readBackProven":false,"journal":"none","activeProfile":"none","steps":{}}));
+        assert!(failed.get("code").is_none() && failed.get("recoveryEvidence").is_none());
+        assert_eq!(RecoveryReply::timeout("late").to_json(), json!({"status":"timeout","code":"timeout","message":"late","state":null,"readBackProven":false,"journal":"kept","activeProfile":"kept","steps":{}}));
+        let steps = json!({"target":{"deviceKey":key_a(),"bdf":"3:0.0"},"journal":{"inspected":"none","stage":null,"runId":null,"clear":"not-needed"},"stock":{"verdict":"restored","readBackProven":true},"profile":{"resolvedId":null,"action":"none","disposition":"none"}});
+        let legacy = RecoveryReply::new(RecoveryStatus::StockProven, Some(RecoveryCode::Busy), "ok", Some(stock_state()), true, JournalDisposition::Cleared, ActiveProfileDisposition::None, steps.clone()).to_json();
+        assert_eq!(legacy, json!({"status":"stock-proven","code":"busy","message":"ok","state":stock_state(),"readBackProven":true,"journal":"cleared","activeProfile":"none","steps":steps}));
+        assert_eq!(legacy.as_object().unwrap().len(), 8); assert!(legacy.get("recoveryEvidence").is_none());
+    }
+    #[test]
+    fn eleven_final_reply_reads_preserve_state_and_explicit_errors() {
+        let build = |case: usize| -> (FakeHardware, FakeJournal, FakeSettings, FakeGates, RecoveryRequest) {
+            let stock = || FakeHardware::new(stock_state());
+            let settings = |map: Value, id: &str, profiles: Vec<Value>, failing: bool| { let docs = documents(active_settings(map, json!(id), false), profiles); if failing { FakeSettings::failing(docs) } else { FakeSettings::new(docs) } };
+            match case {
+                0 => { let (j, l) = FakeJournal::new(PendingJournal::Exact(sweep_record())); (FakeHardware::with_reset(tuned_state(), ResetBehaviour::Fail), j, empty_settings(), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                1 => { let hw = stock(); hw.fail_reads(&[(1, "confirmation read failed")]); let (j, l) = FakeJournal::new(PendingJournal::None); (hw, j, empty_settings(), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                2 => { let (j, l) = FakeJournal::new(PendingJournal::None); (stock(), j, empty_settings().with_load_failure("settings unreadable"), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                3 => { let (j, l) = FakeJournal::new(PendingJournal::None); (stock(), j, settings(json!({key_a():"p1"}), "p1", vec![profile("p1", Some(&key_a()))], false), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                4 => { let (j, l) = FakeJournal::new(PendingJournal::None); (stock(), j, settings(json!({key_a():"p2"}), "p2", vec![profile("p1", Some(&key_a())), profile("p2", Some(&key_a()))], false), FakeGates::new(l), request(RecoveryKind::DeactivateReset, Some("p1"))) }
+                5 => { let (j, l) = FakeJournal::new(PendingJournal::None); (stock(), j, settings(json!({key_a():"p1"}), "p1", vec![profile("p1", Some(&key_a()))], true), FakeGates::new(l), request(RecoveryKind::DeactivateReset, Some("p1"))) }
+                6 => { let (j, l) = FakeJournal::new(PendingJournal::Exact(sweep_record())); j.set_clear(ClearBehaviour::Changed); (stock(), j, empty_settings(), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                7 => { let (j, l) = FakeJournal::new(PendingJournal::Exact(sweep_record())); j.set_clear(ClearBehaviour::Fail("the journal file is locked".into())); (stock(), j, empty_settings(), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+                _ => { let (j, l) = FakeJournal::new(PendingJournal::Exact(sweep_record())); (FakeHardware::new(tuned_state()), j, empty_settings(), FakeGates::new(l), request(RecoveryKind::Reset, None)) }
+            }
+        };
+        let labels = ["676 restore error while not stock","709 restore error while already stock","732 settings load failure","750 plain reset active profile","767 deactivate profile mismatch","795 profile clear failure","821 journal clear changed","834 journal clear failure","861 success"];
+        for (case, label) in labels.iter().enumerate() {
+            let (hw, j, s, g, r) = build(case); let ok_reply = run_with(&hw, &j, &s, &g, &r);
+            let total = hw.read_calls.load(Ordering::SeqCst); let ok_json = ok_reply.to_json(); let raw = ok_json["state"].clone(); let ev = &ok_json["recoveryEvidence"];
+            assert!(total > 0 && !raw.is_null(), "{label}: final read");
+            let reads = ev["reads"].as_array().unwrap(); let last = reads.last().unwrap();
+            assert!(reads.iter().enumerate().all(|(i, read)| read["seq"] == json!(i as u64 + 1)), "{label}: one sequence from 1");
+            assert_eq!((last["source"].clone(), last["phase"].clone(), last["outcome"].clone()), (json!("state"), json!("final-reply"), json!("ok")), "{label}");
+            assert_eq!(last["deviceKey"], key_a(), "{label}");
+            let states = ev["stateReads"].as_array().unwrap(); let final_state = states.last().unwrap();
+            assert_eq!(final_state, &json!({"seq":last["seq"],"state":raw}), "{label}");
+            assert_eq!(ev["readBack"], json!({"proven":ok_reply.read_back_proven,"finalRead":{"outcome":"ok","state":raw}}), "{label}");
+            let (hw, j, s, g, r) = build(case); hw.fail_reads(&[(total, "final reply read failed")]);
+            let err_reply = run_with(&hw, &j, &s, &g, &r); let err_json = err_reply.to_json(); let ev = &err_json["recoveryEvidence"];
+            assert!(err_json["state"].is_null(), "{label}: state null on read error");
+            let reads = ev["reads"].as_array().unwrap(); let last = reads.last().unwrap();
+            assert!(reads.iter().enumerate().all(|(i, read)| read["seq"] == json!(i as u64 + 1)), "{label}: one sequence from 1");
+            assert_eq!(last, &json!({"seq":reads.len() as u64,"source":"state","phase":"final-reply","deviceKey":key_a(),"outcome":"error","error":"final reply read failed"}), "{label}");
+            assert!(!ev["stateReads"].as_array().is_some_and(|states| states.iter().any(|read| read["seq"] == last["seq"])), "{label}");
+            assert_eq!(ev["readBack"], json!({"proven":err_reply.read_back_proven,"finalRead":{"outcome":"error","error":"final reply read failed"}}), "{label}");
+            for key in ["status","code","message","readBackProven","journal","activeProfile","steps"] { assert_eq!(err_json.get(key), ok_json.get(key), "{label}: {key}"); }
+        }
+        let source = include_str!("recovery_transaction.rs"); // 663/696 defensive restore_stock arms pinned by the eleven-site count
+        assert!(!source.contains(&[".read_state(target)", ".ok()"].concat()) && source.matches(&["final_read(target, ", "hardware.read_state(target))"].concat()).count() == 11, "eleven explicit sites");
+    }
+    #[test]
+    fn reads_and_state_reads_empty_and_nonempty_follow_s2_oracle() {
+        let none = fixture_evidence().to_json(false); assert!(none.get("reads").is_none() && none.get("stateReads").is_none());
+        let mut e = fixture_evidence(); e.reads = Some(Vec::new()); e.state_reads = Some(Vec::new());
+        let empty = e.to_json(false); assert!(empty.get("reads").is_none() && empty.get("stateReads").is_none() && !empty.to_string().contains("[]"));
+        let mut only_reads = fixture_evidence(); only_reads.reads = Some(vec![ok_read(1)]); only_reads.state_reads = Some(Vec::new());
+        let v = only_reads.to_json(false);
+        assert_eq!(v["reads"], json!([{"seq":1,"source":"state","phase":"final-reply","deviceKey":key_a(),"outcome":"ok"}]));
+        assert_eq!(v["reads"].as_array().unwrap().len(), 1); assert!(v.get("stateReads").is_none());
+        let mut only_states = fixture_evidence(); only_states.reads = Some(Vec::new()); only_states.state_reads = Some(vec![state_read(1)]);
+        let v = only_states.to_json(false); assert!(v.get("reads").is_none()); assert_eq!(v["stateReads"], json!([{"seq":1,"state":stock_state()}]));
+        let mut linked = fixture_evidence(); linked.reads = Some(vec![ok_read(1)]); linked.state_reads = Some(vec![state_read(1)]);
+        let v = linked.to_json(false); assert_eq!(v["reads"][0]["seq"], v["stateReads"][0]["seq"]);
+        assert_eq!((v["reads"].as_array().unwrap().len(), v["stateReads"].as_array().unwrap().len()), (1, 1));
+    }
+    #[test]
+    fn per_control_empty_nonempty_and_retest_are_never_serialized() {
+        let mut e = fixture_evidence(); e.per_control = Some(BTreeMap::new()); assert!(e.to_json(false).get("perControl").is_none());
+        e.per_control = Some(BTreeMap::from([("powerLimitW".into(), json!({"outcome":"ok","requested":150.0,"readBack":100.0})), ("gpuFreqOffsetMhz".into(), json!({"outcome":"error","requested":50.0,"error":"refused"}))]));
+        let v = e.to_json(false); let text = v.to_string().to_lowercase();
+        assert!(v.get("perControl").is_none() && !text.contains("control") && !text.contains("retest") && !text.contains("150.0") && !text.contains("refused"));
+        assert_eq!(v.as_object().unwrap().len(), 2); assert!(v.get("request").is_some() && v.get("target").is_some());
+        assert_eq!(ReplyEvidence { per_control: e.per_control.clone(), ..ReplyEvidence::default() }.to_json(false), json!({}));
+    }
+    #[test]
+    fn witness_controls_empty_is_present_without_stock_inference() {
+        let mut e = fixture_evidence();
+        e.witness = Some(RecoveryWitness { device_key: key_a(), controls: BTreeMap::new(), fan: FanSupport::Unsupported, vf: VfDefault::Unsupported, oc_supported: false, a380_stock_power: None });
+        let v = e.to_json(false);
+        assert_eq!(v["witness"], json!({"deviceKey":key_a(),"ocSupported":false,"controls":{},"fan":"unsupported","vf":{"support":"unsupported"}}));
+        assert!(v["witness"]["controls"].as_object().is_some_and(|c| c.is_empty())); assert!(!v.to_string().to_lowercase().contains("stock"));
+        e.witness = Some(RecoveryWitness { device_key: key_a(), controls: BTreeMap::from([("powerLimitW", ControlRead::Supported { default: None }), ("tempLimitC", ControlRead::Unsupported)]), fan: FanSupport::Supported, vf: VfDefault::Unsupported, oc_supported: true, a380_stock_power: None });
+        let v = e.to_json(false);
+        assert_eq!(v["witness"]["controls"]["powerLimitW"], json!({"support":"supported","default":null}));
+        assert_eq!(v["witness"]["controls"]["tempLimitC"], json!({"support":"unsupported"})); assert_eq!((v["witness"]["fan"].clone(), v["witness"]["ocSupported"].clone()), (json!("supported"), json!(true)));
+    }
+    #[test]
+    fn supported_vf_stock_distinguishes_empty_null_and_unsupported() {
+        let vf = |value: VfDefault| {
+            let mut e = fixture_evidence();
+            e.witness = Some(RecoveryWitness { device_key: key_a(), controls: BTreeMap::new(), fan: FanSupport::Supported, vf: value, oc_supported: true, a380_stock_power: None });
+            e.to_json(false)["witness"]["vf"].clone()
+        };
+        let (empty, null) = (vf(VfDefault::Supported { stock: Some(vec![]) }), vf(VfDefault::Supported { stock: None }));
+        assert_eq!(empty, json!({"support":"supported","stock":[]})); assert_eq!(null, json!({"support":"supported","stock":null})); assert_ne!(empty, null);
+        let unsupported = vf(VfDefault::Unsupported); assert_eq!(unsupported, json!({"support":"unsupported"})); assert!(unsupported.get("stock").is_none());
+        assert_eq!(vf(VfDefault::Supported { stock: Some(vec![VfPoint { voltage_v: 0.8, freq_mhz: 2000.0 }]) }), json!({"support":"supported","stock":[{"voltageV":0.8,"freqMhz":2000.0}]}));
+    }
+    #[test]
+    fn warning_read_seqs_empty_and_possible_cross_field_rules() {
+        let reads = vec![ok_read(1)]; let mut e = fixture_evidence(); e.reads = Some(reads.clone());
+        e.partial_reset_warning = Some(PartialResetWarning::new("unprovable", "not enough evidence", vec![], true, None, Some(&reads)).unwrap());
+        let v = e.to_json(false); assert_eq!(v["partialResetWarning"], json!({"state":"unprovable","reason":"not enough evidence","evidence":{"readSeqs":[],"writeAttempted":true,"stockVerdict":null}})); assert_eq!(v["partialResetWarning"]["evidence"]["readSeqs"], json!([]));
+        let invalid: [(&str, Vec<u64>, bool, Option<&str>, Option<&[ReadAttempt]>); 5] = [
+            ("possible", vec![], true, None, Some(reads.as_slice())), ("unprovable", vec![], true, Some("not-stock"), Some(reads.as_slice())),
+            ("possible", vec![9], true, None, Some(reads.as_slice())), ("possible", vec![1], false, None, Some(reads.as_slice())),
+            ("possible", vec![1], true, None, None)];
+        for (state, read_seqs, write_attempted, stock_verdict, actual) in invalid {
+            assert!(PartialResetWarning::new(state, "r", read_seqs.clone(), write_attempted, stock_verdict, actual).is_err(), "{state}: must reject {read_seqs:?}");
+        }
+        e.partial_reset_warning = Some(PartialResetWarning::new("possible", "wrote", vec![1], true, Some("not-stock"), Some(&reads)).unwrap());
+        let v = e.to_json(false); assert_eq!(v["partialResetWarning"]["state"], "possible");
+        assert_eq!(v["partialResetWarning"]["evidence"], json!({"readSeqs":[1],"writeAttempted":true,"stockVerdict":"not-stock"}));
+    }
+    #[test]
+    fn request_target_lease_and_read_back_projections_are_exact() {
+        let target = fixture_target();
+        let parsed = RecoveryRequest::parse(&json!({"kind":"deactivate-reset","expectedTarget":expected_target(&key_a()),"expectedActiveProfileId":"p1"})).unwrap();
+        let evidence = ReplyEvidence::new(&parsed, &target).to_json(false);
+        assert_eq!(evidence["request"], json!({"kind":"deactivate-reset","expectedActiveProfileId":"p1"})); assert_eq!(evidence["target"], json!({"deviceKey":key_a(),"bdf":"3:0.0"}));
+        assert_eq!((evidence["request"].as_object().unwrap().len(), evidence["target"].as_object().unwrap().len()), (2, 2));
+        let text = evidence.to_string(); assert!(!["expectedTarget","physicalTarget","deviceKeys","ordinal"].iter().any(|key| text.contains(key)), "{text}");
+        assert_eq!(ReplyEvidence::new(&request(RecoveryKind::Reset, None), &target).to_json(false)["request"], json!({"kind":"reset","expectedActiveProfileId":null}));
+        let lease = |pending: PendingJournal, clear: Option<ClearBehaviour>, settings: FakeSettings, hardware: FakeHardware, req: RecoveryRequest| {
+            let (journal, log) = FakeJournal::new(pending); if let Some(clear) = clear { journal.set_clear(clear); }
+            run_with(&hardware, &journal, &settings, &FakeGates::new(log), &req).to_json()["recoveryEvidence"]["lease"].clone()
+        };
+        let mut done = sweep_record(); done.phase = "completed".into();
+        let cases = [
+            (PendingJournal::Unreadable("corrupt".into()), None, empty_settings(), FakeHardware::new(tuned_state()), json!({"disposition":"unknown","inspected":"unreadable","stage":null,"runId":null,"clear":"kept"})),
+            (PendingJournal::None, None, empty_settings(), FakeHardware::new(stock_state()), json!({"disposition":"none","inspected":"none","stage":null,"runId":null,"clear":"not-needed"})),
+            (PendingJournal::Exact(sweep_record()), None, empty_settings(), FakeHardware::new(stock_state()), json!({"disposition":"cleared","inspected":"exact","stage":"core","runId":"run-1","clear":"cleared"})),
+            (PendingJournal::Exact(manual_record()), None, empty_settings(), FakeHardware::new(tuned_state()), json!({"disposition":"kept","inspected":"exact","stage":"manual","runId":"manual-1","clear":"kept"})),
+            (PendingJournal::Exact(done), None, empty_settings(), FakeHardware::new(stock_state()), json!({"disposition":"none","inspected":"completed","stage":null,"runId":null,"clear":"not-needed"})),
+            (PendingJournal::Exact(sweep_record()), Some(ClearBehaviour::Changed), empty_settings(), FakeHardware::new(stock_state()), json!({"disposition":"kept","inspected":"exact","stage":"core","runId":"run-1","clear":"changed"})),
+            (PendingJournal::Exact(sweep_record()), Some(ClearBehaviour::Fail("the journal file is locked".into())), empty_settings(), FakeHardware::new(stock_state()), json!({"disposition":"kept","inspected":"exact","stage":"core","runId":"run-1","clear":"failed"})),
+            (PendingJournal::Exact(sweep_record()), None, FakeSettings::new(documents(active_settings(json!({key_a():"p1"}), json!("p1"), false), vec![profile("p1", Some(&key_a()))])), FakeHardware::new(stock_state()), json!({"disposition":"kept","inspected":"exact","stage":"core","runId":"run-1","clear":"pending"})),
+        ];
+        for (pending, clear, settings, hardware, expected) in cases { assert_eq!(lease(pending, clear, settings, hardware, request(RecoveryKind::Reset, None)), expected); }
+        let rb_error = ReplyEvidence { final_read: Some(FinalRead::Error("boom".into())), ..ReplyEvidence::default() };
+        assert_eq!(rb_error.to_json(true), json!({"readBack":{"proven":true,"finalRead":{"outcome":"error","error":"boom"}}}));
+        let rb_ok = ReplyEvidence { final_read: Some(FinalRead::Ok(stock_state())), ..ReplyEvidence::default() };
+        assert_eq!(rb_ok.to_json(false), json!({"readBack":{"proven":false,"finalRead":{"outcome":"ok","state":stock_state()}}}));
+    }
+    #[test]
+    fn unavailable_and_forbidden_leaves_are_omitted() {
+        let none = RecoveryReply::new(RecoveryStatus::AlreadyStock, None, "ok", Some(stock_state()), true, JournalDisposition::None, ActiveProfileDisposition::None, json!({})).with_evidence(ReplyEvidence::default()).to_json();
+        assert!(none.get("recoveryEvidence").is_none(), "no-leaf evidence omits recoveryEvidence");
+        let mut e = fixture_evidence(); e.last_attempt_unix_ms = Some(1_700_000_000_000); e.last_reported_w = Some(123.5);
+        e.per_control = Some(BTreeMap::from([("powerLimitW".into(), json!(150.0))])); let v = e.to_json(true);
+        assert_eq!(v.as_object().unwrap().len(), 2); assert!(v.get("request").is_some() && v.get("target").is_some());
+        let text = v.to_string(); for bad in ["lastAttemptUnixMs","lastReportedW","perControl","1700000000000","123.5"] { assert!(!text.contains(bad), "{bad} must never be serialized"); }
+        let (hw, (journal, log)) = (FakeHardware::new(tuned_state()), FakeJournal::new(PendingJournal::Exact(sweep_record())));
+        let json = run_with(&hw, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None)).to_json(); let evidence = json["recoveryEvidence"].as_object().unwrap();
+        assert!(evidence.get("witness").is_some() && evidence.get("driverReset").is_some() && evidence.get("waiver").is_some());
+        for bad in ["partialResetWarning","lastAttemptUnixMs","lastReportedW","perControl"] { assert!(!evidence.contains_key(bad), "{bad} must be absent"); }
+        let text = Value::Object(evidence.clone()).to_string().to_lowercase();
+        for bad in ["partialreset","lastattempt","lastreported","percontrol","stockverdict","lkg","retest","expectedtarget","physicaltarget"] { assert!(!text.contains(bad), "{bad} fabricated"); }
+    }
+    #[test]
+    fn waiver_serializer_allows_only_discarded_or_unavailable() {
+        for (outcome, expected) in [(WaiverEvidence::Discarded, "discarded"), (WaiverEvidence::Unavailable, "unavailable")] {
+            match &outcome { WaiverEvidence::Discarded | WaiverEvidence::Unavailable => {} }
+            let value = ReplyEvidence { waiver: Some(outcome), ..ReplyEvidence::default() }.to_json(false);
+            assert_eq!(value, json!({"waiver":{"outcome":expected}})); assert_eq!(value["waiver"].as_object().unwrap().len(), 1);
+        }
+        for (reset, expected) in [(DriverResetEvidence::Reset, json!({"outcome":"reset"})), (DriverResetEvidence::Unavailable, json!({"outcome":"unavailable"})), (DriverResetEvidence::Error("boom".into()), json!({"outcome":"error","error":"boom"}))] {
+            assert_eq!(ReplyEvidence { driver_reset: Some(reset), ..ReplyEvidence::default() }.to_json(false)["driverReset"], expected);
+        }
+    }
+    #[test]
+    fn n1_2_wires_logged_prove_and_restore_evidence_into_recovery_reply() {
+        let mut a770 = FakeHardware::a770(tuned_state()); a770.core_offset = true;
+        let post_reset = json!({"powerLimitW":100.0,"fanMode":"curve","gpuFreqOffsetMhz":0.0}); let patched = json!({"powerLimitW":100.0,"fanMode":"auto","gpuFreqOffsetMhz":0.0});
+        a770.post_reset = Some(post_reset.clone()); a770.patch_state = Some(patched.clone());
+        let mut record = sweep_record(); record.device_key = a770_key(); let (journal, log) = FakeJournal::new(PendingJournal::Exact(record));
+        let reply = run_with(&a770, &journal, &empty_settings(), &FakeGates::new(log), &a770_request()); assert_eq!(reply.status, RecoveryStatus::StockProven, "{reply:?}");
+        let json = reply.to_json(); let ev = &json["recoveryEvidence"]; let reason = "powerLimitW is 150, stock default is 100";
+        let read = |seq: u64, source: &str, phase: &str| json!({"seq":seq,"source":source,"phase":phase,"deviceKey":a770_key(),"outcome":"ok"});
+        assert_eq!(ev["reads"], json!([read(1,"evidence","initial-prove"),read(2,"evidence","restore-initial"),read(3,"state","post-reset"),read(4,"state","fan-patch"),read(5,"state","confirmation"),read(6,"state","core-offset"),read(7,"state","final-reply")]));
+        assert_eq!(ev["stateReads"], json!([{"seq":1,"state":tuned_state(),"verdict":"not-stock","reason":reason},{"seq":2,"state":tuned_state(),"verdict":"not-stock","reason":reason},{"seq":3,"state":post_reset,"verdict":"not-stock","reason":"fan mode is curve, stock is auto"},{"seq":4,"state":patched,"verdict":"stock"},{"seq":5,"state":patched,"verdict":"stock"},{"seq":6,"state":patched},{"seq":7,"state":patched}]));
+        assert_eq!(ev["witness"], json!({"deviceKey":a770_key(),"ocSupported":false,"controls":{"fan":{"support":"supported","default":0.0},"gpuFreqOffsetMhz":{"support":"supported","default":0.0},"powerLimitW":{"support":"supported","default":100.0}},"fan":"supported","vf":{"support":"unsupported"}}));
+        assert_eq!((ev["driverReset"].clone(),ev["waiver"].clone(),ev["request"].clone(),ev["target"].clone()), (json!({"outcome":"reset"}),json!({"outcome":"discarded"}),json!({"kind":"reset","expectedActiveProfileId":null}),json!({"deviceKey":a770_key(),"bdf":"3:0.0"})));
+        assert_eq!(ev["lease"], json!({"disposition":"cleared","inspected":"exact","stage":"core","runId":"run-1","clear":"cleared"}));
+        assert_eq!((ev["readBack"].clone(),json["state"].clone(),json["readBackProven"].clone()), (json!({"proven":true,"finalRead":{"outcome":"ok","state":patched}}),patched.clone(),json!(true)));
+        assert_eq!(ev["readBack"]["finalRead"]["state"], json["state"]); assert_eq!(ev.as_object().unwrap().len(), 9); assert!(ev["readBack"].get("stockVerdict").is_none() && ev["readBack"].get("reason").is_none());
+        for bad in ["perControl","lastAttemptUnixMs","lastReportedW","partialResetWarning"] { assert!(ev.get(bad).is_none(), "{bad}"); }
+        let text = ev.to_string().to_lowercase(); for bad in ["percontrol","lastattempt","lastreported","retest","lkg","stockverdict"] { assert!(!text.contains(bad), "{bad}"); }
+        let mut warned = FakeHardware::a770(tuned_state()); warned.patch_state = Some(json!({"powerLimitW":100.0,"fanMode":"curve"}));
+        let (journal, log) = FakeJournal::new(PendingJournal::None); let json = run_with(&warned, &journal, &empty_settings(), &FakeGates::new(log), &a770_request()).to_json(); let ev = &json["recoveryEvidence"];
+        assert_eq!(ev["partialResetWarning"], json!({"state":"possible","reason":"recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto); the GPU may be partly reset","evidence":{"readSeqs":[4],"writeAttempted":true,"stockVerdict":"not-stock"}}));
+        assert_eq!((ev["reads"].as_array().unwrap().len(),ev["reads"][3]["seq"].clone(),ev["reads"][3]["phase"].clone(),ev["reads"][4]["phase"].clone(),ev["driverReset"].clone(),ev["waiver"].clone()), (5,json!(4),json!("fan-patch"),json!("final-reply"),json!({"outcome":"reset"}),json!({"outcome":"discarded"})));
+        let mut unreadable = FakeHardware::new(tuned_state()); unreadable.evidence_error = Some("evidence read failed".into());
+        let (journal, log) = FakeJournal::new(PendingJournal::None); let reply = run_with(&unreadable, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None));
+        assert_eq!((reply.status,reply.code,reply.state.clone()), (RecoveryStatus::Failed,Some(RecoveryCode::RestoreFailed),None));
+        let json = reply.to_json(); let ev = &json["recoveryEvidence"];
+        assert_eq!(ev["reads"], json!([{"seq":1,"source":"evidence","phase":"initial-prove","deviceKey":key_a(),"outcome":"error","error":"evidence read failed"}]));
+        assert!(ev.get("stateReads").is_none() && ev.get("readBack").is_none() && ev.get("witness").is_none()); assert_eq!((ev["request"].clone(),ev["target"].clone()), (json!({"kind":"reset","expectedActiveProfileId":null}),json!({"deviceKey":key_a(),"bdf":"3:0.0"})));
+        let failed = FakeHardware::with_reset(tuned_state(), ResetBehaviour::Fail); let (journal, log) = FakeJournal::new(PendingJournal::None);
+        let reply = run_with(&failed, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None)); let json = reply.to_json(); let ev = &json["recoveryEvidence"];
+        assert_eq!(json["message"], "The GPU could not be restored to stock: the driver refused the reset"); assert_eq!((ev["driverReset"].clone(),ev["waiver"].clone()), (json!({"outcome":"error","error":"the driver refused the reset"}),json!({"outcome":"unavailable"})));
+        assert_eq!(ev["reads"], json!([{"seq":1,"source":"evidence","phase":"initial-prove","deviceKey":key_a(),"outcome":"ok"},{"seq":2,"source":"evidence","phase":"restore-initial","deviceKey":key_a(),"outcome":"ok"},{"seq":3,"source":"state","phase":"final-reply","deviceKey":key_a(),"outcome":"ok"}]));
+        assert_eq!(ev["stateReads"], json!([{"seq":1,"state":tuned_state(),"verdict":"not-stock","reason":reason},{"seq":2,"state":tuned_state(),"verdict":"not-stock","reason":reason},{"seq":3,"state":tuned_state()}])); assert_eq!(ev["readBack"], json!({"proven":false,"finalRead":{"outcome":"ok","state":tuned_state()}}));
+        let inventory_error = FakeHardware::new(tuned_state()); *inventory_error.inventory_override.lock().unwrap() = Some(Err("inventory failed under gates".into()));
+        let (journal, log) = FakeJournal::new(PendingJournal::None); let json = run_with(&inventory_error, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None)).to_json();
+        assert_eq!((json["status"].clone(),json["steps"].clone(),json.get("recoveryEvidence").is_some()), (json!("failed"),json!({}),false));
+        let revalidation = FakeHardware::new(tuned_state()); *revalidation.inventory_override.lock().unwrap() = Some(Ok(vec![gpu_row(0, 4, "luid-b")]));
+        let (journal, log) = FakeJournal::new(PendingJournal::None); let json = run_with(&revalidation, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None)).to_json();
+        assert_eq!((json["status"].clone(),json["code"].clone(),json["steps"].clone(),json.get("recoveryEvidence").is_some()), (json!("refused"),json!("identity"),json!({}),false));
+        let timeout = RecoveryReply::timeout("late").to_json(); assert_eq!(timeout["steps"], json!({})); assert!(timeout.get("recoveryEvidence").is_none());
+    }
+    #[test]
+    fn n1_2_rejects_unlinked_or_duplicated_warning_seqs_and_invalid_state_verdict_pairs() {
+        let reads = vec![ok_read(1), ok_read(2)]; let max = MAX_RECOVERY_EVIDENCE_SEQ;
+        for (state, seqs, verdict) in [("possible", vec![1], Some("not-stock")), ("possible", vec![1, 2], None), ("unprovable", vec![], None), ("unprovable", vec![1], Some("not-stock")), ("unprovable", vec![1], Some("unprovable")), ("unprovable", vec![1], None)] { let w = PartialResetWarning::new(state, "r", seqs.clone(), true, verdict, Some(&reads)).unwrap(); assert_eq!((w.state, w.read_seqs, w.stock_verdict), (state, seqs, verdict)); }
+        for (state, seqs, write, verdict) in [("possible", vec![1, 1], true, Some("not-stock")), ("unprovable", vec![1, 1], true, None), ("possible", vec![9], true, None), ("unprovable", vec![9], true, None), ("possible", vec![0], true, None), ("unprovable", vec![0], true, None), ("possible", vec![max + 1], true, None), ("unprovable", vec![max + 1], true, None), ("possible", vec![], true, None), ("unprovable", vec![], true, Some("not-stock")), ("possible", vec![1], false, None), ("unprovable", vec![1], false, None), ("other", vec![1], true, None), ("possible", vec![1], true, Some("other"))] { assert!(PartialResetWarning::new(state, "r", seqs.clone(), write, verdict, Some(&reads)).is_err(), "{state} {seqs:?} {write} {verdict:?}"); }
+        let invalid: [(u64, Option<&'static str>, Option<&str>); 7] = [(1, Some("stock"), Some("r")), (1, Some("not-stock"), None), (1, Some("unprovable"), Some("")), (1, None, Some("r")), (1, Some("other"), None), (0, None, None), (max + 1, None, None)];
+        for (seq, verdict, reason) in invalid { assert!(StateRead::new(seq, stock_state(), verdict, reason.map(str::to_owned)).is_err(), "{seq} {verdict:?}"); }
+        for (verdict, reason) in [(None, None), (Some("stock"), None), (Some("not-stock"), Some("differs")), (Some("unprovable"), Some("unknown"))] { let read = StateRead::new(1, stock_state(), verdict, reason.map(str::to_owned)).unwrap(); assert_eq!((read.seq, read.verdict, read.reason.as_deref()), (1, verdict, reason)); }
+        let mut evidence = fixture_evidence(); let before = evidence.to_json(false); assert!(evidence.merge_log(RecoveryEvidenceLog::starting_at(2).unwrap()).is_err()); assert_eq!(evidence.to_json(false), before);
+        let mut invalid = fixture_evidence(); invalid.reads = Some(reads.clone()); invalid.partial_reset_warning = PartialResetWarning::new("possible", "r", vec![1, 1], true, Some("not-stock"), Some(&reads)).ok();
+        assert!(invalid.partial_reset_warning.is_none() && invalid.to_json(false).get("partialResetWarning").is_none());
+    }
+    #[test]
+    fn n1_2_sequence_exhaustion_fails_closed_before_final_read_without_panic() {
+        let max = MAX_RECOVERY_EVIDENCE_SEQ; let target = fixture_target(); let mut direct = fixture_evidence(); direct.reads = Some(vec![ok_read(max)]); let before = direct.to_json(false);
+        let hardware = FakeHardware::new(stock_state()); let raw = hardware.read_state(&target).unwrap(); assert_eq!(direct.final_read(&target, Ok(raw.clone())), Some(raw.clone())); assert_eq!(hardware.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(direct.reads.as_ref().unwrap().len(), 1); assert!(direct.state_reads.is_none() && direct.final_read.is_none()); assert_eq!(direct.to_json(false), before);
+        let mut evidence = fixture_evidence(); evidence.reads = Some(vec![ok_read(max - 1)]); let mut log = RecoveryEvidenceLog::starting_at(max).unwrap();
+        assert_eq!(prove_stock_logged(&FakeHardware::new(stock_state()), &target, &mut log), Ok(StockVerdict::Stock)); assert_eq!(log.next_seq(), max + 1);
+        evidence.merge_log(log).unwrap(); let reads_before = evidence.reads.clone(); let states_before = evidence.state_reads.clone();
+        let hardware = FakeHardware::new(stock_state()); let raw = hardware.read_state(&target).unwrap(); assert_eq!(evidence.final_read(&target, Ok(raw.clone())), Some(raw.clone())); assert_eq!(hardware.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!((evidence.reads.clone(), evidence.state_reads.clone(), evidence.final_read.clone()), (reads_before.clone(), states_before.clone(), None)); assert_eq!(evidence.witness.as_ref().unwrap().device_key.as_str(), key_a()); let json = evidence.to_json(false); assert!(json.get("readBack").is_none() && json.get("witness").is_some() && json.get("reads").is_some());
+        let seqs: Vec<u64> = evidence.reads.as_ref().unwrap().iter().map(|r| r.seq).collect(); assert_eq!(seqs, vec![max - 1, max]); assert!(seqs.iter().all(|seq| *seq <= max)); assert!(evidence.state_reads.as_ref().unwrap().iter().all(|r| r.seq <= max));
+        let hardware = FakeHardware::new(stock_state()); hardware.fail_reads(&[(1, "final reply read failed")]); assert_eq!(evidence.final_read(&target, hardware.read_state(&target)), None); assert_eq!(hardware.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!((evidence.reads.clone(), evidence.state_reads.clone(), evidence.final_read.clone()), (reads_before, states_before, None));
+        let mut available = fixture_evidence(); available.reads = Some(vec![ok_read(max - 2)]); let mut log = RecoveryEvidenceLog::starting_at(max - 1).unwrap();
+        assert_eq!(prove_stock_logged(&FakeHardware::new(stock_state()), &target, &mut log), Ok(StockVerdict::Stock)); assert_eq!(log.next_seq(), max); available.merge_log(log).unwrap();
+        let hardware = FakeHardware::new(stock_state()); let raw = hardware.read_state(&target).unwrap(); assert_eq!(available.final_read(&target, Ok(raw.clone())), Some(raw.clone())); assert_eq!(hardware.read_calls.load(Ordering::SeqCst), 1);
+        let seqs: Vec<u64> = available.reads.as_ref().unwrap().iter().map(|r| r.seq).collect(); assert_eq!(seqs, vec![max - 2, max - 1, max]); let last_state = available.state_reads.as_ref().unwrap().last().unwrap();
+        assert_eq!((last_state.seq, last_state.state.clone()), (max, raw.clone())); assert!(last_state.verdict.is_none() && last_state.reason.is_none()); assert_eq!(available.to_json(true)["readBack"], json!({"proven":true,"finalRead":{"outcome":"ok","state":raw}}));
+    }
+
+    fn fixture_target() -> RecoveryTarget { RecoveryTarget::resolve_in(&rows(), &key_a()).unwrap() }
+    fn fixture_evidence() -> ReplyEvidence { ReplyEvidence::new(&request(RecoveryKind::Reset, None), &fixture_target()) }
+    fn ok_read(seq: u64) -> ReadAttempt { ReadAttempt { seq, source: "state", phase: "final-reply", device_key: key_a(), error: None } }
+    fn state_read(seq: u64) -> StateRead { StateRead { seq, state: stock_state(), verdict: None, reason: None } }
+}

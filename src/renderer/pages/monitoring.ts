@@ -22,6 +22,7 @@
 
 import { el, clear } from '../dom.ts';
 import { temperatureSeverity, type ThermalSeverity } from '../pure/thermal.ts';
+import { DEFAULT_THEME } from '../pure/theme.ts';
 import type { AppState, Page, PageContext } from '../router.ts';
 import { consumeOverlayViewRequest } from '../router.ts';
 import { api } from '../ipc.ts';
@@ -157,7 +158,7 @@ const graphPaletteCache = createGraphPaletteCache();
  * repaint) - never once per animation frame.
  */
 function graphPalette(): GraphPalette {
-  const themeKey = document.documentElement.dataset.theme ?? 'dark';
+  const themeKey = document.documentElement.dataset.theme ?? DEFAULT_THEME;
   return graphPaletteCache.get(themeKey, (name) => getComputedStyle(document.documentElement).getPropertyValue(name));
 }
 

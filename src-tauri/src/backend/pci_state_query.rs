@@ -220,32 +220,48 @@ fn pci_state_error_reply(target: &Target, error: PciStateError, source: &str,
     }
 }
 
+/// Validation outcome for the speed fields, independent of the link status.
+enum CurrentSpeed {
+    Valid(Speed),
+    Missing,
+    Invalid,
+    UncorroboratedGen1x1,
+}
+
+fn observe_current_speed(gen: i32, width: i32, max: Option<Speed>) -> CurrentSpeed {
+    if gen == -1 || width == -1 { return CurrentSpeed::Missing; }
+    let current = Speed { gen, width };
+    if !current.valid() { return CurrentSpeed::Invalid; }
+    // A 1x1 reading may be the idle/downtrained link OR an unpopulated
+    // default; keep it only when a wider maximum corroborates it.
+    if current.gen == 1 && current.width == 1
+        && !max.is_some_and(|value| value.gen > 1 || value.width > 1) {
+        return CurrentSpeed::UncorroboratedGen1x1;
+    }
+    CurrentSpeed::Valid(current)
+}
+
 fn interpret_reading(target: &Target, reading: PciStateReading, max_raw: Option<(i32, i32)>,
     source: &str, captured_at: u64) -> Value {
     let max = valid_max(max_raw);
+    let speed = observe_current_speed(reading.gen, reading.width, max);
     if reading.status == 1 {
         if !pci_status_flags_consistent(reading.status, reading.quality_issues, reading.stability_issues) {
             return unknown_reply(target, "inconsistent-status-flags", max, source, captured_at);
         }
-        let current = Speed { gen: reading.gen, width: reading.width };
-        if reading.gen == -1 || reading.width == -1 {
-            return match max {
+        let current = match speed {
+            CurrentSpeed::Valid(current) => current,
+            CurrentSpeed::Missing => return match max {
                 Some(max) => max_only_reply(target, max, source, captured_at),
                 None => unknown_reply(target, "current-unknown", None, source, captured_at),
-            };
-        }
-        if !current.valid() {
-            return match max {
+            },
+            CurrentSpeed::Invalid => return match max {
                 Some(max) => max_only_reply(target, max, source, captured_at),
                 None => unknown_reply(target, "invalid-current", None, source, captured_at),
-            };
-        }
-        // A 1x1 reading may be the idle/downtrained link OR an unpopulated
-        // default; keep it only when a wider maximum corroborates it.
-        if current.gen == 1 && current.width == 1
-            && !max.is_some_and(|value| value.gen > 1 || value.width > 1) {
-            return unknown_reply(target, "uncorroborated-gen1x1", None, source, captured_at);
-        }
+            },
+            CurrentSpeed::UncorroboratedGen1x1 =>
+                return unknown_reply(target, "uncorroborated-gen1x1", None, source, captured_at),
+        };
         let max_kept = max.filter(|value| value.at_least(current));
         let mut reply = reply_base("ok", target, source, captured_at);
         reply["status"] = json!("good");
@@ -265,7 +281,22 @@ fn interpret_reading(target: &Target, reading: PciStateReading, max_raw: Option<
     }
     let mut reply = reply_base("status", target, source, captured_at);
     reply["status"] = json!(status);
-    if let Some(max) = max { reply["max"] = max.json(); }
+    // Status and speed are independent observations. UNKNOWN, QUALITY_ISSUES
+    // and STABILITY_ISSUES keep a validated current speed; LINK_ERROR never
+    // reports a current link, and a missing/invalid speed is never filled
+    // from the maximum.
+    let current = if reading.status == 4 { None } else {
+        match speed {
+            CurrentSpeed::Valid(current) => Some(current),
+            CurrentSpeed::Missing | CurrentSpeed::Invalid | CurrentSpeed::UncorroboratedGen1x1 => None,
+        }
+    };
+    if let Some(current) = current {
+        reply["current"] = current.json();
+        if let Some(max) = max.filter(|value| value.at_least(current)) { reply["max"] = max.json(); }
+    } else if let Some(max) = max {
+        reply["max"] = max.json();
+    }
     reply
 }
 
@@ -588,22 +619,73 @@ mod tests {
     }
 
     #[test]
-    fn non_good_statuses_never_yield_a_current_link_and_bad_status_is_invalid() {
+    fn non_good_statuses_keep_a_validated_current_and_bad_status_is_invalid() {
         let target = Target::from_request(&CheckRequest::parse(&valid_request()).unwrap());
         for (status, expected) in [(0u32, "unknown"), (2, "quality-issues"),
-            (3, "stability-issues"), (4, "link-error")] {
+            (3, "stability-issues")] {
             let reply = interpret_reading(&target, reading(status, 0, 0, 4, 8),
                 Some((4, 16)), "sysman", 70 + status as u64);
             assert_eq!(reply["kind"], json!("status"));
             assert_eq!(reply["status"], json!(expected));
-            assert!(reply.get("current").is_none());
+            assert_eq!(reply["current"], json!({"gen": 4, "width": 8}));
             assert_eq!(reply["max"], json!({"gen": 4, "width": 16}));
+            assert!(reply.get("reason").is_none());
         }
+        let link_error = interpret_reading(&target, reading(4, 0, 0, 4, 8),
+            Some((4, 16)), "sysman", 74);
+        assert_eq!(link_error["kind"], json!("status"));
+        assert_eq!(link_error["status"], json!("link-error"));
+        assert!(link_error.get("current").is_none());
+        assert_eq!(link_error["max"], json!({"gen": 4, "width": 16}));
         let invalid = interpret_reading(&target, reading(7, 0, 0, 4, 8), None, "sysman", 80);
         assert_eq!(invalid["kind"], json!("unknown"));
         assert_eq!(invalid["reason"], json!("invalid-status"));
         let contradictory = interpret_reading(&target, reading(2, 0, 1, 4, 8), Some((4, 16)), "sysman", 81);
         assert_eq!(contradictory["reason"], json!("inconsistent-status-flags"));
+    }
+
+    #[test]
+    fn unknown_and_issue_statuses_emit_current_only_for_a_valid_speed() {
+        let target = Target::from_request(&CheckRequest::parse(&valid_request()).unwrap());
+        // Unknown status with a valid speed keeps the current observation.
+        let unknown = interpret_reading(&target, reading(0, 0, 0, 3, 8),
+            Some((4, 8)), "sysman", 82);
+        assert_eq!(unknown["kind"], json!("status"));
+        assert_eq!(unknown["status"], json!("unknown"));
+        assert_eq!(unknown["current"], json!({"gen": 3, "width": 8}));
+        assert_eq!(unknown["max"], json!({"gen": 4, "width": 8}));
+        // Unknown speed (-1) keeps no current and never promotes max or adds a reason.
+        let missing = interpret_reading(&target, reading(0, 0, 0, -1, -1),
+            Some((4, 8)), "sysman", 83);
+        assert_eq!(missing["kind"], json!("status"));
+        assert_eq!(missing["status"], json!("unknown"));
+        assert!(missing.get("current").is_none());
+        assert!(missing.get("reason").is_none());
+        assert_eq!(missing["max"], json!({"gen": 4, "width": 8}));
+        // A link error keeps no current even when the speed fields are valid.
+        let link_error = interpret_reading(&target, reading(4, 0, 0, 3, 8),
+            Some((4, 8)), "sysman", 84);
+        assert_eq!(link_error["kind"], json!("status"));
+        assert_eq!(link_error["status"], json!("link-error"));
+        assert!(link_error.get("current").is_none());
+        assert_eq!(link_error["max"], json!({"gen": 4, "width": 8}));
+        // A current speed above a known valid max drops max, never the current.
+        let above_max = interpret_reading(&target, reading(0, 0, 0, 4, 16),
+            Some((4, 8)), "sysman", 85);
+        assert_eq!(above_max["kind"], json!("status"));
+        assert_eq!(above_max["status"], json!("unknown"));
+        assert_eq!(above_max["current"], json!({"gen": 4, "width": 16}));
+        assert!(above_max.get("max").is_none());
+        assert!(above_max.get("reason").is_none());
+        // The existing speed validation still applies to a non-good status.
+        let invalid_speed = interpret_reading(&target, reading(0, 0, 0, 7, 8),
+            Some((4, 16)), "sysman", 86);
+        assert_eq!(invalid_speed["kind"], json!("status"));
+        assert!(invalid_speed.get("current").is_none());
+        let uncorroborated = interpret_reading(&target, reading(0, 0, 0, 1, 1),
+            Some((1, 1)), "sysman", 87);
+        assert_eq!(uncorroborated["kind"], json!("status"));
+        assert!(uncorroborated.get("current").is_none());
     }
 
     #[test]
