@@ -361,7 +361,9 @@ type DashboardPulseLane = {
   gpuLabel: string;
   vramCapacityGiB: number | null;
   history: TelemetrySample[];
+  selectedMetric: DashboardPulseId;
   valueNodes: Map<DashboardPulseId, HTMLElement>;
+  railValueNodes: Map<DashboardPulseId, HTMLElement>;
   pathNodes: Map<DashboardPulseId, SVGPathElement>;
   areaPathNodes: Map<DashboardPulseId, SVGPathElement>;
   hoverNodes: Map<DashboardPulseId, { surface: HTMLElement; crosshair: HTMLElement; tooltip: HTMLElement; ratio: number | null }>;
@@ -424,7 +426,9 @@ function pulseLaneFor(key: string): DashboardPulseLane {
     gpuLabel: '',
     vramCapacityGiB: null,
     history: [],
+    selectedMetric: 'gpu-util',
     valueNodes: new Map(),
+    railValueNodes: new Map(),
     pathNodes: new Map(),
     areaPathNodes: new Map(),
     hoverNodes: new Map(),
@@ -706,11 +710,18 @@ function updatePulseLane(lane: DashboardPulseLane, sample: TelemetrySample | nul
   rememberDashboardSample(lane, sample);
   const display = laneDisplaySeries(lane);
   for (const metric of DASHBOARD_PULSE) {
+    const displayValue = pulseDisplayValue(metric.id, sample);
+    const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;
+    const unknown = typeof latest !== 'number' || !Number.isFinite(latest);
     const valueNode = lane.valueNodes.get(metric.id);
     if (valueNode) {
-      valueNode.textContent = pulseDisplayValue(metric.id, sample);
-      const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;
-      valueNode.classList.toggle('text-unknown', typeof latest !== 'number' || !Number.isFinite(latest));
+      valueNode.textContent = displayValue;
+      valueNode.classList.toggle('text-unknown', unknown);
+    }
+    const railValueNode = lane.railValueNodes.get(metric.id);
+    if (railValueNode) {
+      railValueNode.textContent = displayValue;
+      railValueNode.classList.toggle('text-unknown', unknown);
     }
     const shownPoints = display.byId.get(metric.id) ?? [];
     updatePulsePath(lane, metric.id, metric.label, shownPoints);
@@ -762,6 +773,7 @@ function pulseLaneElement(
   lane.vramCapacityGiB = vramCapacityGiB;
   lane.gpuLabel = gpuLabel;
   lane.valueNodes.clear();
+  lane.railValueNodes.clear();
   lane.pathNodes.clear();
   lane.areaPathNodes.clear();
   lane.hoverNodes.clear();
@@ -776,6 +788,10 @@ function pulseLaneElement(
   lane.dotNodes.clear();
   lane.statusNodes.clear();
   lane.labelCache.clear();
+  const selectedMetric: DashboardPulseId = DASHBOARD_PULSE.some((metric) => metric.id === lane.selectedMetric)
+    ? lane.selectedMetric
+    : 'gpu-util';
+  lane.selectedMetric = selectedMetric;
   const pulseCards = DASHBOARD_PULSE.map((metric) => {
     const area = svgEl('path', {
       class: 'dashboard-sparkline-area',
@@ -872,7 +888,7 @@ function pulseLaneElement(
       el('span', {}, [el('span', { class: 'dashboard-sparkline-range-label', text: 'Min' }), rangeMinNode]),
       el('span', {}, [el('span', { class: 'dashboard-sparkline-range-label', text: 'Max' }), rangeMaxNode]),
     ]);
-    return el('div', { class: 'dashboard-pulse-metric', dataset: { pulseMetric: metric.id } }, [
+    const metricEl = el('div', { class: 'dashboard-pulse-metric', dataset: { pulseMetric: metric.id } }, [
       el('div', { class: 'dashboard-pulse-metric-head' }, [
         el('span', { class: 'dashboard-pulse-label', text: metric.label }),
         el('span', { class: 'dashboard-pulse-inline-value' }, [valueNode, el('span', { class: 'dashboard-pulse-unit', text: metric.unit })]),
@@ -880,7 +896,45 @@ function pulseLaneElement(
       surface,
       range,
     ]);
+    metricEl.hidden = metric.id !== selectedMetric;
+    return metricEl;
   });
+  // Option I: the rail buttons mirror each metric's live value and switch
+  // which single graph is visible. Hidden metrics stay mounted so their
+  // sparkline paths and hover state keep updating in place.
+  function selectPulseMetric(index: number): void {
+    const metric = DASHBOARD_PULSE[index];
+    if (!metric) return;
+    lane.selectedMetric = metric.id;
+    railButtons.forEach((button, buttonIndex) => button.setAttribute('aria-pressed', String(buttonIndex === index)));
+    pulseCards.forEach((card, cardIndex) => { card.hidden = cardIndex !== index; });
+    window.dispatchEvent(new Event('resize'));
+  }
+  const railButtons = DASHBOARD_PULSE.map((metric, index) => {
+    const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;
+    const railValueNode = el('strong', { class: 'dashboard-pulse-rail-value', text: pulseDisplayValue(metric.id, sample) });
+    railValueNode.classList.toggle('text-unknown', typeof latest !== 'number' || !Number.isFinite(latest));
+    lane.railValueNodes.set(metric.id, railValueNode);
+    return el('button', {
+      class: 'dashboard-pulse-rail-button',
+      type: 'button',
+      dataset: { pulseMetric: metric.id },
+      'aria-pressed': metric.id === selectedMetric ? 'true' : 'false',
+      onClick: () => selectPulseMetric(index),
+    }, [
+      el('span', { class: 'dashboard-pulse-rail-dot', 'aria-hidden': 'true' }),
+      el('span', { class: 'dashboard-pulse-rail-label', text: metric.label }),
+      el('span', { class: 'dashboard-pulse-rail-measure' }, [
+        railValueNode,
+        el('span', { class: 'dashboard-pulse-rail-unit', text: metric.unit }),
+      ]),
+    ]);
+  });
+  const metricRail = el('div', {
+    class: 'dashboard-pulse-rail',
+    role: 'group',
+    'aria-label': `${gpuLabel} metrics`,
+  }, railButtons);
   const retailArt = dashboardRetailArt(retailVariant, `${gpuLabel} ${retailVariant} GPU artwork`);
   const retailAsset = gpuRetailAsset
     ? el('img', {
@@ -907,7 +961,7 @@ function pulseLaneElement(
   return el('section', { class: 'dashboard-pulse-lane', dataset: { deviceKey: lane.key } }, [
     el('div', { class: 'dashboard-pulse-hud' }, [
       visualColumn,
-      el('div', { class: 'dashboard-pulse-grid' }, pulseCards),
+      el('div', { class: 'dashboard-pulse-grid' }, [metricRail, ...pulseCards]),
     ]),
   ]);
 }

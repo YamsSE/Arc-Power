@@ -10501,3 +10501,157 @@ html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar
 }
 html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-footer-settings { flex: 0 1 auto; }
 html[data-theme="classic"] #app-body:not([data-sidebar-compact="true"]) .sidebar-version-group { margin-left: 0; }
+
+/* Live Monitoring Option I: a vertical metric rail of live value buttons
+   beside one selected graph inside a single panel. All six themes restyle it
+   through the existing theme and --pulse-metric-color tokens. */
+html #app .dashboard-pulse-grid {
+  display: grid;
+  grid-template-columns: minmax(190px, 29%) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+  align-content: start;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-elev) 84%, var(--bg));
+}
+html #app .dashboard-pulse-rail {
+  grid-column: 1;
+  grid-row: 1;
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-width: 0;
+  padding-right: 12px;
+  border-right: 1px solid var(--border);
+}
+html #app .dashboard-pulse-rail-button {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: 500 12px var(--font);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+html #app .dashboard-pulse-rail-button:hover:not([aria-pressed="true"]) {
+  background: var(--bg-inset);
+  color: var(--text);
+}
+html #app .dashboard-pulse-rail-button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent-strong) 65%, var(--border));
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg-elev));
+  color: var(--text);
+}
+html #app .dashboard-pulse-rail-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* Per-metric dot colours mirror the existing .dashboard-pulse-metric token
+   assignments, including the dark/classic and Arctic Light tuned hues. */
+.dashboard-pulse-rail-button { --pulse-metric-color: var(--accent); }
+.dashboard-pulse-rail-button[data-pulse-metric="temperature"] { --pulse-metric-color: var(--warn); }
+.dashboard-pulse-rail-button[data-pulse-metric="power"] { --pulse-metric-color: var(--error); }
+.dashboard-pulse-rail-button[data-pulse-metric="vram"] { --pulse-metric-color: var(--success); }
+html[data-theme="dark"] .dashboard-pulse-rail-button,
+html[data-theme="classic"] .dashboard-pulse-rail-button { --pulse-metric-color: #38C5FF; }
+html[data-theme="dark"] .dashboard-pulse-rail-button[data-pulse-metric="temperature"],
+html[data-theme="classic"] .dashboard-pulse-rail-button[data-pulse-metric="temperature"] { --pulse-metric-color: #FFB86B; }
+html[data-theme="dark"] .dashboard-pulse-rail-button[data-pulse-metric="power"],
+html[data-theme="classic"] .dashboard-pulse-rail-button[data-pulse-metric="power"] { --pulse-metric-color: #A78BFA; }
+html[data-theme="dark"] .dashboard-pulse-rail-button[data-pulse-metric="vram"],
+html[data-theme="classic"] .dashboard-pulse-rail-button[data-pulse-metric="vram"] { --pulse-metric-color: #67E8F9; }
+html[data-theme="light"] .dashboard-pulse-rail-button[data-pulse-metric="gpu-util"] { --pulse-metric-color: #0878b2; }
+html[data-theme="light"] .dashboard-pulse-rail-button[data-pulse-metric="temperature"] { --pulse-metric-color: #a45a00; }
+html[data-theme="light"] .dashboard-pulse-rail-button[data-pulse-metric="power"] { --pulse-metric-color: #6c49b2; }
+html[data-theme="light"] .dashboard-pulse-rail-button[data-pulse-metric="vram"] { --pulse-metric-color: #087b60; }
+html #app .dashboard-pulse-rail-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pulse-metric-color);
+}
+html #app .dashboard-pulse-rail-label {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-weight: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html #app .dashboard-pulse-rail-button[aria-pressed="true"] .dashboard-pulse-rail-label { font-weight: 600; }
+html #app .dashboard-pulse-rail-measure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+html #app .dashboard-pulse-rail-value {
+  color: var(--text);
+  font: 600 12px var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+html #app .dashboard-pulse-rail-value.text-unknown { color: var(--text-dim); }
+html #app .dashboard-pulse-rail-unit { color: var(--text-muted); font: 500 11px var(--mono); }
+html #app .dashboard-pulse-metric {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  padding: 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+html #app .dashboard-pulse-metric[hidden] { display: none; }
+html #app .dashboard-pulse-metric::before { display: none; }
+html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 110px; }
+@media (prefers-reduced-motion: reduce) {
+  html #app .dashboard-pulse-rail-button { transition: none; }
+}
+/* Narrow lanes: the rail moves above the selected graph as a 2x2 grid so the
+   four values stay reachable without starving the graph of width. */
+@container (max-width: 620px) {
+  html #app .dashboard-pulse-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
+  }
+  html #app .dashboard-pulse-rail {
+    grid-column: 1;
+    grid-row: 1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-right: 0;
+    padding-bottom: 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  html #app .dashboard-pulse-rail-button {
+    grid-template-columns: 8px minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    gap: 2px 6px;
+    padding: 6px 8px;
+  }
+  html #app .dashboard-pulse-rail-dot { grid-column: 1; grid-row: 1; }
+  html #app .dashboard-pulse-rail-label { grid-column: 2; grid-row: 1; }
+  html #app .dashboard-pulse-rail-measure { grid-column: 2; grid-row: 2; }
+  html #app .dashboard-pulse-metric {
+    grid-column: 1;
+    grid-row: 2;
+    padding: 2px 0 0;
+  }
+  html #app .dashboard-pulse-grid .dashboard-sparkline-surface { height: 84px; }
+}
