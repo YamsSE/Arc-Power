@@ -197,6 +197,8 @@ contextBridge.exposeInMainWorld('arcPower', {
   arcSleepStateGet: () => ipcRenderer.invoke('arc-sleep-state-get'),
   profilesExport: () => ipcRenderer.invoke('profiles-export'),
   profilesImport: (payload) => ipcRenderer.invoke('profiles-import', payload),
+  profilesExportFile: () => ipcRenderer.invoke('profiles-export-file'),
+  profilesImportFile: () => ipcRenderer.invoke('profiles-import-file'),
   // Developer-only Auto-OC gate and live-sweep journal (native host only).
   autoOcGate: () => ipcRenderer.invoke('auto-oc-gate'),
   recoveredRetestStatus: () => ipcRenderer.invoke('recovered-retest-status'),

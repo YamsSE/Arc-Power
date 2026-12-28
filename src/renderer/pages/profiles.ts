@@ -51,6 +51,20 @@ import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/p
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
 import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
 import { effectiveFanModes } from '../pure/fan-modes.ts';
+import {
+  PROFILE_TRANSFER_EXPORT_ARIA,
+  PROFILE_TRANSFER_EXPORT_TITLE,
+  PROFILE_TRANSFER_IMPORT_ARIA,
+  PROFILE_TRANSFER_IMPORT_TITLE,
+  profileTransferButtonState,
+  profileTransferExportOutcome,
+  profileTransferImportOutcome,
+  profileTransferMockToast,
+  profileTransferMode,
+  profileTransferRejection,
+  type ProfileTransferButtonView,
+  type ProfileTransferOutcome,
+} from '../pure/profile-transfer-ui.ts';
 import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint } from '../pure/curve.ts';
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
 import { createFanPlotInteraction } from '../components/fan-plot-interaction.ts';
@@ -889,35 +903,123 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (monitor.changes.length > 0) driverWarning = `${monitor.changes.length} physical GPU driver change${monitor.changes.length === 1 ? '' : 's'} detected.`;
   } catch { /* driver monitoring is best effort and must not gate profiles */ }
 
-  const exportProfiles = async (): Promise<void> => {
-    try {
-      const payload = await api.profilesExport();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'Arc-Power-Profile.json';
-      link.click();
-      URL.revokeObjectURL(url);
-      toast('success', 'Profiles exported', 'The export contains no credentials or machine paths.');
-    } catch (err) { toast('error', 'Profile export failed', err instanceof Error ? err.message : String(err)); }
+  let transferBusy: 'export' | 'import' | null = null;
+  let transferStatusText: string | null = null;
+
+  const transferModeNow = (): 'native' | 'mock' => profileTransferMode({
+    backend: ctx.store.get().health?.backend ?? null,
+    hasExportFile: typeof api.profilesExportFile === 'function',
+    hasImportFile: typeof api.profilesImportFile === 'function',
+  });
+
+  const paintTransferButtons = (busy: 'export' | 'import' | null): void => {
+    const state = profileTransferButtonState(busy);
+    const apply = (selector: string, button: ProfileTransferButtonView): void => {
+      const node = root.querySelector(selector);
+      if (!(node instanceof HTMLButtonElement)) return;
+      node.textContent = button.label;
+      node.classList.toggle('is-busy', button.busy);
+      if (button.ariaDisabled) node.setAttribute('aria-disabled', 'true');
+      else node.removeAttribute('aria-disabled');
+    };
+    apply('.profile-export', state.exportButton);
+    apply('.profile-import', state.importButton);
   };
 
-  const importProfiles = (): void => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/json,.json';
-    input.onchange = () => {
-      const file = input.files?.[0];
-      if (!file) return;
-      void file.text().then(async (text) => {
-        const result = await api.profilesImport(JSON.parse(text));
-        envelope = result;
-        toast('success', 'Profiles imported', `${result.imported} profile${result.imported === 1 ? '' : 's'} merged.`);
+  const focusTransferTrigger = (action: 'export' | 'import'): void => {
+    const node = root.querySelector(action === 'export' ? '.profile-export' : '.profile-import');
+    if (!(node instanceof HTMLElement)) return;
+    node.focus();
+  };
+
+  const announceTransfer = (outcome: ProfileTransferOutcome): void => {
+    const status = root.querySelector('.profile-transfer-status');
+    if (status instanceof HTMLElement) status.textContent = outcome.statusText ?? '';
+    if (outcome.kind === 'reject' && outcome.toast) {
+      toast('error', outcome.toast.title, outcome.toast.message);
+    } else if (outcome.toast) {
+      toast(outcome.toast.kind, outcome.toast.title, outcome.toast.message);
+    }
+    focusTransferTrigger(outcome.focus);
+  };
+
+  const beginTransfer = (action: 'export' | 'import'): void => {
+    transferBusy = action;
+    transferStatusText = null;
+    const status = root.querySelector('.profile-transfer-status');
+    if (status instanceof HTMLElement) status.textContent = '';
+    paintTransferButtons(action);
+  };
+
+  const transferErrorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
+
+  const exportProfiles = async (): Promise<void> => {
+    if (transferBusy) return;
+    if (transferModeNow() === 'mock') {
+      const notice = profileTransferMockToast('export');
+      toast(notice.kind, notice.title, notice.message);
+      return;
+    }
+    beginTransfer('export');
+    try {
+      const reply = await api.profilesExportFile();
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      const outcome = profileTransferExportOutcome(reply);
+      transferBusy = null;
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    } catch (err) {
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      transferBusy = null;
+      const outcome = profileTransferRejection('export', transferErrorMessage(err));
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    }
+  };
+
+  const importProfiles = async (): Promise<void> => {
+    if (transferBusy) return;
+    if (transferModeNow() === 'mock') {
+      const notice = profileTransferMockToast('import');
+      toast(notice.kind, notice.title, notice.message);
+      return;
+    }
+    beginTransfer('import');
+    try {
+      const reply = await api.profilesImportFile();
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      const outcome = profileTransferImportOutcome(reply);
+      transferBusy = null;
+      transferStatusText = outcome.statusText;
+      if (outcome.refresh && reply.canceled === false) {
+        envelope = { profiles: reply.profiles, settings: reply.settings };
         renderList();
-      }).catch((err) => toast('error', 'Profile import failed', err instanceof Error ? err.message : String(err)));
-    };
-    input.click();
+      } else {
+        paintTransferButtons(null);
+      }
+      announceTransfer(outcome);
+    } catch (err) {
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      transferBusy = null;
+      const outcome = profileTransferRejection('import', transferErrorMessage(err));
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    }
   };
 
   // R11: shared segmented helper, bespoke classes preserved. Same-value
@@ -1369,10 +1471,26 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       className: `profile-list-body collapsible-card-body${listCollapsed ? ' is-hidden' : ''}`,
       hidden: listCollapsed,
       children: [
-        el('div', { class: 'profile-browser-toolbar' }, [
+        el('div', { class: 'profile-browser-toolbar', dataset: { transferMode: transferModeNow() } }, ((transferButtons) => [
           el('button', { class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile +', onClick: () => void onCreate() }),
-          el('button', { class: 'btn btn-ghost btn-sm', text: 'Export', onClick: () => void exportProfiles() }),
-          el('button', { class: 'btn btn-ghost btn-sm', text: 'Import', onClick: importProfiles }),
+          el('button', {
+            class: `btn btn-ghost btn-sm profile-export${transferButtons.exportButton.busy ? ' is-busy' : ''}`,
+            type: 'button',
+            text: transferButtons.exportButton.label,
+            'aria-label': PROFILE_TRANSFER_EXPORT_ARIA,
+            title: PROFILE_TRANSFER_EXPORT_TITLE,
+            'aria-disabled': transferButtons.exportButton.ariaDisabled ? 'true' : undefined,
+            onClick: () => void exportProfiles(),
+          }),
+          el('button', {
+            class: `btn btn-ghost btn-sm profile-import${transferButtons.importButton.busy ? ' is-busy' : ''}`,
+            type: 'button',
+            text: transferButtons.importButton.label,
+            'aria-label': PROFILE_TRANSFER_IMPORT_ARIA,
+            title: PROFILE_TRANSFER_IMPORT_TITLE,
+            'aria-disabled': transferButtons.importButton.ariaDisabled ? 'true' : undefined,
+            onClick: () => void importProfiles(),
+          }),
           el('label', { class: 'profile-filter-label', text: 'Show' }),
           buildDropdown(showFilter, [
             { value: 'all', label: 'All Profiles' },
@@ -1387,7 +1505,13 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
             el('button', { class: `btn btn-ghost btn-sm${cardMode === 'grid' ? ' active' : ''}`, text: 'Grid', onclick: () => { cardMode = 'grid'; renderList(); } }),
             el('button', { class: `btn btn-ghost btn-sm${cardMode === 'list' ? ' active' : ''}`, text: 'List', onclick: () => { cardMode = 'list'; renderList(); } }),
           ]),
-        ]),
+          el('span', {
+            class: 'profile-transfer-status sr-only',
+            role: 'status',
+            'aria-live': 'polite',
+            text: transferStatusText ?? '',
+          }),
+        ])(profileTransferButtonState(transferBusy))),
         filtered.length === 0
           ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
           : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(

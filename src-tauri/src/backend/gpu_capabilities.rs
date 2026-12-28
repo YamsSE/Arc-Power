@@ -187,6 +187,82 @@ pub(crate) fn open_for_identity(
     Ok((igcl, raw_index, device))
 }
 
+/// Strict A380 V2 opener: complete enumeration, target re-resolved by its
+/// physical identity, fresh raw index, V2 evidence rows and the target's
+/// same-handle ctlPciGetProperties probe outcome. No handle from an earlier
+/// enumeration is reused.
+pub(crate) struct A380V2Opened {
+    pub(crate) igcl: ReadOnlyIgcl,
+    pub(crate) raw_index: usize,
+    pub(crate) device: Value,
+    pub(crate) evidence: super::legacy_igcl::V2PciEvidence,
+}
+
+fn v2_pci_rows(adapters: &[super::igcl_read_only::AdapterInfo]) -> Vec<super::legacy_igcl::V2PciObservation> {
+    adapters.iter().map(|adapter| {
+        let has_bdf = adapter.bdf.bus != 0 || adapter.bdf.device != 0 || adapter.bdf.function != 0;
+        super::legacy_igcl::V2PciObservation {
+            pci_vendor_id: adapter.pci_vendor_id,
+            pci_device_id: adapter.pci_device_id,
+            bdf: has_bdf.then_some(adapter.bdf),
+            luid: super::gpu_devices::canonical_luid(adapter.luid.as_deref()),
+        }
+    }).collect()
+}
+
+pub(crate) fn open_a380_v2_identity(
+    dll_path: &Path,
+    expected: &super::gpu_apply_identity::ApplyIdentity,
+) -> Result<A380V2Opened, String> {
+    let mut igcl = ReadOnlyIgcl::load(dll_path).map_err(|error| error.to_string())?;
+    let adapters = match igcl.enumerate_adapters_complete() {
+        Ok(adapters) => adapters,
+        Err(error) => { let _ = igcl.close(); return Err(error.to_string()); }
+    };
+    let sorted = map_adapters(&adapters, registry_vram_bytes);
+    let rows = match sorted.as_array() {
+        Some(rows) => rows,
+        None => { let _ = igcl.close(); return Err("native GPU inventory is unavailable".into()); }
+    };
+    let index = match super::gpu_apply_identity::unique_target_index(rows, expected) {
+        Ok(index) => index,
+        Err(error) => { let _ = igcl.close(); return Err(error); }
+    };
+    let device = rows[index].clone();
+    let current = match super::gpu_apply_identity::identity_from_row(&device) {
+        Ok(identity) => identity,
+        Err(error) => { let _ = igcl.close(); return Err(error); }
+    };
+    if let Err(error) = super::gpu_apply_identity::ensure_same_target(expected, &current) {
+        let _ = igcl.close();
+        return Err(error);
+    }
+    let raw_index = match unique_adapter_index(&adapters, &device) {
+        Ok(index) => index,
+        Err(error) => { let _ = igcl.close(); return Err(error); }
+    };
+    let target = match igcl.pci_address_probe(raw_index) {
+        Ok(target) => target,
+        Err(error) => { let _ = igcl.close(); return Err(error.to_string()); }
+    };
+    let evidence = super::legacy_igcl::V2PciEvidence {
+        target,
+        rows: v2_pci_rows(&adapters),
+    };
+    Ok(A380V2Opened { igcl, raw_index, device, evidence })
+}
+
+/// Collection-only form used by the refresh/diagnostic paths: complete V2
+/// evidence is read and the session closed before returning.
+pub(crate) fn a380_v2_evidence(
+    dll_path: &Path,
+    expected: &super::gpu_apply_identity::ApplyIdentity,
+) -> Result<super::legacy_igcl::V2PciEvidence, String> {
+    let mut opened = open_a380_v2_identity(dll_path, expected)?;
+    let _ = opened.igcl.close();
+    Ok(opened.evidence)
+}
+
 /// Reject ambiguous physical identities instead of silently selecting the
 /// first same-model adapter when a driver reports duplicate BDFs.
 fn unique_adapter_index(adapters: &[super::igcl_read_only::AdapterInfo], device: &Value) -> Result<usize, String> {
@@ -355,6 +431,22 @@ fn persist_fan_probe(device: &Value, result: FanProbe) {
     let _ = std::fs::write(path, payload.to_string());
 }
 
+/// A580 Advanced capability exception: expose the table Advanced power ceiling
+/// only when the table is listed and the raw W witness has a valid min/max/step
+/// grid. The raw witness is never rewritten and stock keeps its existing clamp.
+fn a580_advanced_power_ceiling(raw: &Value, limits: &DeviceLimits) -> Option<f64> {
+    if !limits.listed { return None; }
+    let ceiling = limits.power_limit_w.and_then(|limit| limit.max)?;
+    if !ceiling.is_finite() || ceiling <= 0.0 { return None; }
+    let power = raw.get("powerLimitW")?;
+    if power.get("units").and_then(Value::as_str) != Some("W") { return None; }
+    let min = power.get("min").and_then(Value::as_f64)?;
+    let max = power.get("max").and_then(Value::as_f64)?;
+    let step = power.get("step").and_then(Value::as_f64)?;
+    (min.is_finite() && max.is_finite() && step.is_finite()
+        && min >= 0.0 && max > min && step > 0.0 && ceiling > min).then_some(ceiling)
+}
+
 fn finalize_ranges_with_witness(
     ranges: &mut Map<String, Value>,
     limits: &DeviceLimits,
@@ -369,6 +461,16 @@ fn finalize_ranges_with_witness(
     if advanced && super::device_limits::is_a380_pci(pci_device_id) {
         if let Some(ceiling) = witness.get("powerLimitW")
             .and_then(super::apply_gates::a380_v1_power_ceiling) {
+            if let Some(power) = ranges.get_mut("powerLimitW") {
+                power["max"] = json!(ceiling);
+            }
+        }
+    }
+    // A580 Advanced exposes its table ceiling instead of the driver clamp,
+    // but only for a structurally valid raw W witness; every other field and
+    // the raw driverRanges witness stay untouched.
+    if advanced && super::device_limits::is_a580_pci(pci_device_id) {
+        if let Some(ceiling) = a580_advanced_power_ceiling(&Value::Object(witness.clone()), limits) {
             if let Some(power) = ranges.get_mut("powerLimitW") {
                 power["max"] = json!(ceiling);
             }
@@ -720,6 +822,25 @@ mod tests {
     use super::*;
     use crate::backend::igcl_raw::ctl_oc_vf_pair_t;
 
+    fn a580_power(min: f64, max: f64, step: f64, default: f64) -> Value {
+        json!({"min":min,"max":max,"step":step,"default":default,"units":"W"})
+    }
+
+    fn a580_ranges(power: Value) -> Map<String, Value> {
+        Map::from_iter([
+            ("powerLimitW".into(), power),
+            ("tempLimitC".into(), json!({"min":40,"max":90,"step":1,"default":66,"units":"C"})),
+            ("gpuVoltOffsetV".into(), json!({"min":0,"max":0.250,"step":0.005,"default":0,"units":"V"})),
+        ])
+    }
+
+    fn finalize_a580(raw: &Map<String, Value>, advanced: bool) -> (Map<String, Value>, Map<String, Value>) {
+        let limits = device_limits_of(Some("0x000056a2"), None, advanced);
+        let mut ranges = raw.clone();
+        let witness = finalize_ranges_with_witness(&mut ranges, &limits, advanced, Some("0x000056a2"));
+        (ranges, witness)
+    }
+
     #[test]
     fn native_device_identity_requires_a_unique_vendor_device_and_bdf() {
         use crate::backend::igcl_read_only::{AdapterBdf, AdapterInfo};
@@ -823,6 +944,112 @@ mod tests {
             "policy ceiling follows min + floor((75-min)/step)*step, not the raw V2 max");
         assert_eq!(ranges["powerLimitW"]["default"], 31.0,
             "the driver default remains the profile/UI default");
+    }
+
+    #[test]
+    fn a580_advanced_restores_300w_table_ceiling_without_raising_stock() {
+        let raw = a580_ranges(a580_power(50.0, 180.0, 1.0, 180.0));
+        let mut baseline = raw.clone();
+        apply_device_limits(&mut baseline, &device_limits_of(Some("0x000056a2"), None, true), true);
+        let (ranges, witness) = finalize_a580(&raw, true);
+        assert_eq!(ranges["powerLimitW"]["max"], 300.0, "A580 advanced exposes the table ceiling");
+        assert_eq!(witness["powerLimitW"]["max"], 180.0, "raw witness keeps the driver max");
+        assert_eq!(ranges["powerLimitW"]["default"], 180.0);
+        assert_eq!((ranges["powerLimitW"]["min"].clone(), ranges["powerLimitW"]["step"].clone()), (json!(50.0), json!(1.0)));
+        assert_eq!(ranges["tempLimitC"], baseline["tempLimitC"], "temp range unchanged");
+        assert_eq!(ranges["gpuVoltOffsetV"], baseline["gpuVoltOffsetV"], "voltage range unchanged");
+        let mut expected = baseline;
+        expected["powerLimitW"]["max"] = json!(300.0);
+        assert_eq!(ranges, expected, "only powerLimitW.max changes");
+        let (stock, stock_witness) = finalize_a580(&raw, false);
+        assert_eq!((stock["powerLimitW"]["max"].clone(), stock_witness["powerLimitW"]["max"].clone()), (json!(180.0), json!(180.0)), "stock A580 is not raised");
+    }
+
+    #[test]
+    fn a580_advanced_raw_below_and_above_table_ceiling() {
+        for raw_max in [150.0, 350.0] {
+            let raw = a580_ranges(a580_power(50.0, raw_max, 1.0, raw_max));
+            let mut baseline = raw.clone();
+            apply_device_limits(&mut baseline, &device_limits_of(Some("0x000056a2"), None, true), true);
+            let (ranges, witness) = finalize_a580(&raw, true);
+            assert_eq!(ranges["powerLimitW"]["max"], 300.0, "raw max {raw_max}");
+            assert_eq!(witness["powerLimitW"]["max"], raw_max, "raw witness unchanged");
+            let mut expected = baseline;
+            expected["powerLimitW"]["max"] = json!(300.0);
+            assert_eq!(ranges, expected, "no other range changed for raw max {raw_max}");
+            let (stock, _) = finalize_a580(&raw, false);
+            let mut stock_baseline = raw;
+            apply_device_limits(&mut stock_baseline, &device_limits_of(Some("0x000056a2"), None, false), false);
+            assert_eq!(stock, stock_baseline, "stock exact baseline for raw max {raw_max}");
+            assert_eq!(stock["powerLimitW"]["max"], raw_max.min(180.0));
+        }
+    }
+
+    #[test]
+    fn a580_advanced_invalid_raw_power_witness_is_unchanged() {
+        let invalid = [
+            ("missing max", json!({"min":50,"step":1,"default":100,"units":"W"})), ("non-numeric max", json!({"min":50,"max":"180","step":1,"default":100,"units":"W"})),
+            ("null max", json!({"min":50,"max":null,"step":1,"default":100,"units":"W"})), ("missing min", json!({"max":180,"step":1,"default":100,"units":"W"})),
+            ("missing step", json!({"min":50,"max":180,"default":100,"units":"W"})), ("negative max", json!({"min":50,"max":-10,"step":1,"default":0,"units":"W"})),
+            ("max <= min", json!({"min":50,"max":50,"step":1,"default":50,"units":"W"})), ("zero step", json!({"min":50,"max":180,"step":0,"default":100,"units":"W"})), ("negative step", json!({"min":50,"max":180,"step":-1,"default":100,"units":"W"})),
+            ("non-W units", json!({"min":50,"max":180,"step":1,"default":100,"units":"mW"})), ("unit mismatch", json!({"min":50,"max":180,"step":1,"default":100,"units":"C"})),
+            ("missing units", json!({"min":50,"max":180,"step":1,"default":100})), ("malformed object", json!("not-a-range")),
+            ("malformed array", json!([50,180,1])), ("null range", json!(null)),
+        ];
+        let limits = device_limits_of(Some("0x000056a2"), None, true);
+        for (label, power) in invalid {
+            let raw = a580_ranges(power);
+            let mut baseline = raw.clone();
+            apply_device_limits(&mut baseline, &limits, true);
+            let mut ranges = raw.clone();
+            let witness = finalize_ranges_with_witness(&mut ranges, &limits, true, Some("0x000056a2"));
+            assert_eq!(ranges, baseline, "{label}");
+            assert_eq!(witness, raw, "{label}: witness preserved");
+        }
+        let mut missing = a580_ranges(a580_power(50.0, 180.0, 1.0, 100.0));
+        missing.remove("powerLimitW");
+        let mut baseline = missing.clone();
+        apply_device_limits(&mut baseline, &limits, true);
+        let mut ranges = missing;
+        finalize_ranges_with_witness(&mut ranges, &limits, true, Some("0x000056a2"));
+        assert_eq!(ranges, baseline, "missing powerLimitW");
+    }
+
+    #[test]
+    fn a580_power_ceiling_helper_requires_table_ceiling_and_valid_witness() {
+        let raw = json!({"powerLimitW": {"min":50,"max":180,"step":1,"units":"W"}});
+        let base = device_limits_of(Some("0x000056a2"), None, true);
+        let with = |listed: bool, max: Option<f64>| DeviceLimits { listed, power_limit_w: Some(crate::backend::device_limits::ControlLimit { max, ..Default::default() }), ..base };
+        assert_eq!(a580_advanced_power_ceiling(&raw, &with(true, Some(300.0))), Some(300.0));
+        for (listed, max) in [(false, Some(300.0)), (true, None), (true, Some(-300.0)), (true, Some(0.0)), (true, Some(50.0)), (true, Some(f64::INFINITY)), (true, Some(f64::NAN))] {
+            assert_eq!(a580_advanced_power_ceiling(&raw, &with(listed, max)), None, "{listed} {max:?}");
+        }
+    }
+
+    #[test]
+    fn a580_exception_leaves_a770_a750_a380_and_b580_policies_unchanged() {
+        let mut a770 = a580_ranges(a580_power(50.0, 247.4, 1.0, 200.0));
+        let witness = finalize_ranges_with_witness(&mut a770, &device_limits_of(Some("0x000056a0"), Some("Acer"), true), true, Some("0x000056a0"));
+        assert_eq!((a770["powerLimitW"]["max"].clone(), witness["powerLimitW"]["max"].clone()), (json!(247.4), json!(247.4)), "A770 keeps driver cap");
+        assert_eq!(a770["tempLimitC"]["max"], 115.0);
+        for (raw_max, expected) in [(200.0, 200.0), (300.0, 270.0)] {
+            let mut a750 = a580_ranges(a580_power(50.0, raw_max, 1.0, 200.0));
+            let witness = finalize_ranges_with_witness(&mut a750, &device_limits_of(Some("0x000056a1"), Some("ASRock"), true), true, Some("0x000056a1"));
+            assert_eq!((a750["powerLimitW"]["max"].clone(), witness["powerLimitW"]["max"].clone()), (json!(expected), json!(raw_max)), "A750 raw {raw_max}");
+            assert_eq!(a750["tempLimitC"]["max"], 115.0);
+        }
+        let mut a380 = a580_ranges(a580_power(21.0, 43.0, 1.0, 31.0));
+        let witness = finalize_ranges_with_witness(&mut a380, &device_limits_of(Some("0x000056a5"), None, true), true, Some("0x000056a5"));
+        assert_eq!((a380["powerLimitW"]["max"].clone(), a380["powerLimitW"]["default"].clone()), (json!(75.0), json!(31.0)), "A380 grid ceiling preserved");
+        assert_eq!(witness["powerLimitW"], json!({"min":21.0,"max":43.0,"step":1.0,"default":31.0,"units":"W"}));
+        assert_eq!(a380["tempLimitC"]["max"], 90.0);
+        let mut b580 = a580_ranges(a580_power(50.0, 180.0, 1.0, 180.0));
+        let limits = device_limits_of(Some("0x0000e20b"), Some("ASRock"), true);
+        assert!(!limits.listed, "B580 remains unlisted");
+        let witness = finalize_ranges_with_witness(&mut b580, &limits, true, Some("0x0000e20b"));
+        assert_eq!((b580["powerLimitW"]["max"].clone(), witness["powerLimitW"]["max"].clone()), (json!(180.0), json!(180.0)), "B580 never gets the A580 ceiling");
+        assert_eq!(b580["tempLimitC"]["max"], 115.0);
+        assert_eq!((b580["gpuVoltOffsetV"]["min"].clone(), b580["gpuVoltOffsetV"]["step"].clone()), (json!(-0.8), json!(0.001)));
     }
 
     #[test]

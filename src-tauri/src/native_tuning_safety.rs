@@ -1111,6 +1111,28 @@ impl RecoveryHardware for BrokerHardware<'_> {
         // own, so drop the mask instead of showing the stale offset.
         services::forget_frequency_offset_guard(t.device_key());
     }
+
+    fn read_a380_power_pair(
+        &self,
+        t: &RecoveryTarget,
+    ) -> Result<Option<tuning_recovery::A380PowerPair>, String> {
+        self.host()?;
+        services::read_a380_power_pair_for_target(&t.expected_target()["physicalTarget"])
+    }
+
+    fn restore_a380_stock_power(
+        &self,
+        t: &RecoveryTarget,
+        stock: &tuning_recovery::A380StockPowerRestore,
+    ) -> Result<(), String> {
+        self.host()?;
+        // Same-thread recursive apply mutex. Do not take the apply FIFO:
+        // restore_stock through GatedHardware already holds that non-reentrant
+        // turn, and an interactive reset does not. Hold the mutex across the
+        // Sysman pair write and the one IGCL write.
+        let _lock = apply_lock::acquire()?;
+        services::restore_a380_stock_power_for_target(&t.expected_target()["physicalTarget"], stock)
+    }
 }
 
 /// The production write-gate owner for the Auto Tuning recovery transaction.

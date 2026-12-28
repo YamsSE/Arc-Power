@@ -613,6 +613,21 @@ export interface ArcPowerApi {
   arcSleepStateGet(): Promise<ArcSleepSnapshot | null>;
   profilesExport(): Promise<Record<string, unknown>>;
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
+  /** No-argument native dialogs. Cancel is a result; host failures reject. Neither result includes a path. */
+  profilesExportFile(): Promise<{ canceled: true } | { canceled: false }>;
+  profilesImportFile(): Promise<
+    | { canceled: true }
+    | {
+        canceled: false;
+        profiles: Profile[];
+        settings: ProfileSettingsState;
+        applied: string[];
+        skipped: string[];
+        orphaned: string[];
+        identityWarnings: Array<Record<string, unknown>>;
+        imported: number;
+      }
+  >;
   /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
   recoveredRetestStatus(): Promise<RecoveredRetestStatus>;

@@ -78,6 +78,9 @@ pub mod igcl_read_only;
 pub mod profile_store;
 pub mod profile_write;
 pub mod profile_transfer;
+pub(crate) mod profile_transfer_channels;
+#[allow(dead_code)] // Native helpers used by profile transfer file channels.
+pub(crate) mod profile_transfer_files;
 pub mod settings;
 pub mod settings_write;
 pub mod settings_store;

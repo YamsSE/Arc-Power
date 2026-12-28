@@ -516,4 +516,17 @@ mod tests {
         assert_eq!(caps["extendedControls"]["powerLimitW"], false);
         assert_eq!(caps["ranges"]["powerLimitW"]["units"], "%");
     }
+
+    #[test]
+    fn a580_mock_advanced_matches_native_300w_range() {
+        let raw_ranges = || json!({
+            "powerLimitW": {"min": 50, "max": 180, "step": 1, "default": 180, "units": "W"},
+        });
+        let mut advanced = json!({"pciDeviceId": "0x000056a2", "ranges": raw_ranges()});
+        finalize_caps(&mut advanced, "advanced");
+        assert_eq!(advanced["ranges"]["powerLimitW"]["max"], 300.0);
+        let mut stock = json!({"pciDeviceId": "0x000056a2", "ranges": raw_ranges()});
+        finalize_caps(&mut stock, "stock");
+        assert_eq!(stock["ranges"]["powerLimitW"]["max"], 180.0);
+    }
 }
