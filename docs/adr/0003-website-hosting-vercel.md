@@ -24,8 +24,8 @@ root `README.md` website link still point at the GitHub Pages host.
 - Make the apex `arcpower.xyz` the canonical host; `www.arcpower.xyz` returns
   a 308 redirect to the apex.
 - Point `og:url`, `og:image` and the `README.md` website link at the apex.
-  Social previews use absolute apex URLs because Vercel preview domains are
-  not indexed.
+  Social previews use the stable absolute apex URLs because preview
+  deployment URLs are per-deploy and may be protected or noindex.
 - Ignore local Vercel CLI link state with `.vercel/` in `.gitignore`.
 - The first cutover is CLI-only: no Vercel Git integration yet.
 
@@ -48,11 +48,15 @@ root `README.md` website link still point at the GitHub Pages host.
 
 ## Redeploy
 
-Run in a worktree that has `main` checked out at the release to publish
+Start from any worktree that can check out `main` at the release to publish
 (the website directory is `website/` inside that worktree):
 
 ```powershell
 git -C <worktree with main> switch main
 git -C <worktree with main> pull --ff-only
-npx --yes vercel@69.10.0 deploy --prod --yes --cwd <path to website dir>
+npx --yes vercel@69.10.0 deploy --prod --yes --project arc-power-website --create-if-missing --cwd "<path to website dir>"
 ```
+
+`.vercel/` link state is local to each directory and git-ignored, so a fresh
+worktree or clone is not linked; `--project arc-power-website` targets the
+project explicitly without it.
