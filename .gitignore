@@ -72,3 +72,5 @@ native-1.3-dist/
 /docs/design/
 /_recording-shots/
 
+# Vercel CLI local link state (never committed)
+.vercel/

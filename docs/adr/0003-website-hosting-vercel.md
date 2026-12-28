@@ -1,0 +1,58 @@
+# ADR 0003: Website hosted on Vercel at arcpower.xyz
+
+- Status: Accepted
+- Date: 2026-12-28
+- Related: [GitHub Pages workflow](../../.github/workflows/pages.yml),
+  [website/](../../website/index.html)
+
+## Context
+
+The Arc Power website is a plain static site in `website/`: 11 tracked files
+(`index.html`, `style.css`, `script.js` and `assets/`), no build step and no
+`package.json`. Today it is published only by `.github/workflows/pages.yml`
+to GitHub Pages at `https://yamsse.github.io/Arc-Power/`.
+
+`arcpower.xyz` is owned at Vercel and already delegated to Vercel nameservers,
+but no Vercel project serves it yet. The site's `og:url`, `og:image` and the
+root `README.md` website link still point at the GitHub Pages host.
+
+## Decision
+
+- Host the site as Vercel project `arc-power-website`: production deployments
+  publish `website/` from `main` with the pinned CLI
+  `npx --yes vercel@69.10.0 deploy --prod`.
+- Make the apex `arcpower.xyz` the canonical host; `www.arcpower.xyz` returns
+  a 308 redirect to the apex.
+- Point `og:url`, `og:image` and the `README.md` website link at the apex.
+  Social previews use absolute apex URLs because Vercel preview domains are
+  not indexed.
+- Ignore local Vercel CLI link state with `.vercel/` in `.gitignore`.
+- The first cutover is CLI-only: no Vercel Git integration yet.
+
+## Alternatives Considered
+
+- **GitHub Pages only** - keeps the existing workflow but leaves
+  `arcpower.xyz` without a site.
+- **Both hosts without a canonical apex** - the same page stays reachable on
+  two host names with no declared canonical host.
+- **Vercel Git integration or an Actions deploy workflow** - deferred; the
+  first cutover stays a manual pinned-CLI deploy.
+
+## Consequences
+
+- `.github/workflows/pages.yml` still deploys `website/` to GitHub Pages until
+  it is retired, so two hosts coexist and the GitHub Pages copy also carries
+  the apex `og:` tags.
+- Production publishing is a manual CLI step until CI is added.
+- `--force` domain moves require a human.
+
+## Redeploy
+
+Run in a worktree that has `main` checked out at the release to publish
+(the website directory is `website/` inside that worktree):
+
+```powershell
+git -C <worktree with main> switch main
+git -C <worktree with main> pull --ff-only
+npx --yes vercel@69.10.0 deploy --prod --yes --cwd <path to website dir>
+```
