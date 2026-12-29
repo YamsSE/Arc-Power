@@ -451,13 +451,13 @@ function updateTuningTelemetry(sample: TelemetrySample | null): void {
   const power = sample?.powerW;
   tuningTelemetryNodes.fan.textContent = Number.isFinite(rpm)
     ? `${Math.round(rpm as number).toLocaleString('en-US')} RPM`
-    : '— RPM';
+    : '- RPM';
   tuningTelemetryNodes.temperature.textContent = Number.isFinite(temperature)
     ? `${Math.round(temperature as number)} °C`
-    : '— °C';
+    : '- °C';
   tuningTelemetryNodes.power.textContent = Number.isFinite(power)
     ? `${Math.round(power as number)} W`
-    : '— W';
+    : '- W';
 }
 
 function editableNumber(value: number, range: RangeInfo, decimalsOverride?: number): string {
@@ -479,7 +479,7 @@ function controlRangeText(key: string, range: RangeInfo, deviceName: string): st
     const precision = Math.min(6, Math.max(3, display.decimals));
     return value.toFixed(precision).replace(/\.?0+$/, '');
   };
-  return `${number(visible.min)} – ${number(visible.max)} ${display.units} · step ${number(visible.step)}`;
+  return `${number(visible.min)}-${number(visible.max)} ${display.units} · step ${number(visible.step)}`;
 }
 
 function resetPageState(state: DeviceState, caps: Capabilities) {
@@ -606,12 +606,12 @@ function fanModeLabel(): string {
 
 function fanToggleName(): string {
   const label = fanModeLabel();
-  return label ? `Fan Curve \u2014 ${label}` : 'Fan Curve';
+  return label ? `Fan Curve - ${label}` : 'Fan Curve';
 }
 
 function paintFanHeadingState(): void {
   const label = fanModeLabel();
-  if (fanHeadingModeNode) fanHeadingModeNode.textContent = label ? ` \u2014 ${label}` : '';
+  if (fanHeadingModeNode) fanHeadingModeNode.textContent = label ? ` - ${label}` : '';
   const dirty = fanEditorDraftDirty();
   if (fanPendingDotNode) fanPendingDotNode.hidden = !dirty;
   if (fanPendingSrNode) fanPendingSrNode.hidden = !dirty;
@@ -747,7 +747,7 @@ function buildStressTestOptInToggle(): HTMLElement {
   input.disabled = applying || tuningSuperviseBlocksWrites(supervise);
   return el('label', {
     class: 'tuning-stress-toggle',
-    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s ${STABILITY_TEST_NAME} - the same window Auto Tuning's final stability test runs. It reverts to your last verified tuning on any failure. Leave it off to apply only: no stability test run, no countdown window, no validation claim.`,
+    title: `After this apply, run the ${TUNING_SOAK_DURATION_SEC} s ${STABILITY_TEST_NAME} - the same window Auto Tuning's final stability test runs. On any failure it reverts to your last verified tuning. Leave it off to apply only: no stability test, no countdown, no validation claim.`,
   }, [
     input,
     el('span', { class: 'tuning-stress-toggle-label', text: TUNING_STRESS_TEST_OPT_IN_LABEL }),
@@ -763,8 +763,8 @@ function setCardResult(key: string, ok: boolean, text: string, warning: boolean 
   node.textContent = text;
   if (key === 'gpuFreqOffsetMhz' && text.endsWith('· Adjusted by Intel')) {
     explanation = text.startsWith('Already active')
-      ? 'This request previously produced the LIVE curve shown by Intel’s driver. That verified result is still active; no new curve write was sent.'
-      : 'Intel’s driver adjusted the requested points. The curve shows the validated LIVE values returned by the driver.';
+      ? "This request previously produced the LIVE curve shown by Intel's driver. That verified result is still active; no new curve write was sent."
+      : "Intel's driver adjusted the requested points. The curve shows the validated LIVE values returned by the driver.";
   }
   if (!explanation) return;
   const id = `tuning-result-explanation-${++resultExplanationId}`;
@@ -1048,7 +1048,7 @@ function refreshCard(key: string) {
     const unknownDiffNode = diffNodes.get(key);
     const unknownInput = cards.get(key)?.querySelector<HTMLInputElement>('input[type="range"]');
     const unknownValueInput = valueInputs.get(key);
-    if (unknownValueNode) unknownValueNode.textContent = '—';
+    if (unknownValueNode) unknownValueNode.textContent = '-';
     if (unknownDriverNode) unknownDriverNode.textContent = 'Driver unavailable';
     if (unknownDiffNode) {
       unknownDiffNode.textContent = 'Driver unavailable';
@@ -1708,7 +1708,7 @@ async function resetSupervisedTuning(): Promise<void> {
     // the reset replaced (the reset reply alone leaves them on screen).
     void reReadTuningAfterSupervisedRevert(supervise);
     toast('success', 'Reset to defaults', wasVfLatched
-      ? 'The driver reports stock tuning on this GPU. Stock VF curve applied — VF editing unlocked.'
+      ? 'The driver reports stock tuning on this GPU. Stock VF curve applied - VF editing unlocked.'
       : 'The driver reports stock tuning on this GPU.');
   } catch (caught) {
     toast('error', 'Reset to defaults failed', caught instanceof Error ? caught.message : String(caught));
@@ -1780,7 +1780,7 @@ export const tuningPage: Page = {
       return;
     }
     if (!caps || !state) {
-      container.append(el('p', { class: 'page-subtitle', text: 'Loading device capabilities…' }));
+      container.append(el('p', { class: 'page-subtitle', text: 'Loading device capabilities...' }));
       return;
     }
 
@@ -1931,7 +1931,7 @@ export const tuningPage: Page = {
         class: 'btn btn-primary floating-apply',
         text: FLOATING_APPLY_TEXT,
         hidden: true,
-        title: 'Apply the pending power limit, temperature, core/VRAM offsets and VF curve in one transaction. Fan, GPU Lock and Auto Tuning are not included - use their own controls.',
+        title: 'Apply the pending power limit, temperature, core/VRAM offsets and VF curve in one transaction. Fan, GPU Lock and Auto Tuning are not included; use their own controls.',
         onClick: () => {
           if (applying) return;
           void apply(ctx);
@@ -2346,17 +2346,17 @@ export const tuningPage: Page = {
         ? caps.controlStatus.vfCurve.reason
         : null;
       const vfProbeNote = vfRuntimeRefusal
-        ? ` The initial IGCL curve-read probe was refused: ${vfRuntimeRefusal}. Applying performs fresh stable curve checks before any write.`
+        ? ` The initial IGCL curve-read probe was refused: ${vfRuntimeRefusal}. Applying runs fresh stable curve checks before any write.`
         : '';
       // Keep the instructions and everything above the chart independent of
       // draft/read-back status so editing cannot move the plotting surface.
-      const curveHelpLead = el('p', { class: 'vf-curve-help-lead', text: `Hover a point for values; click to edit voltage or frequency. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}–${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}–${Math.round(curveBounds.freqMaxMhz)} MHz.` });
+      const curveHelpLead = el('p', { class: 'vf-curve-help-lead', text: `Hover a point for values. Click it to edit voltage or frequency. Voltage ${vfVoltageMv(curveBounds.voltageMinV)}-${vfVoltageMv(curveBounds.voltageMaxV)} mV · frequency ${Math.round(curveBounds.freqMinMhz)}-${Math.round(curveBounds.freqMaxMhz)} MHz.` });
       const curveHelpNode = el('div', { class: 'card-note vf-curve-help' }, [
         curveHelpLead,
         el('ul', { class: 'vf-curve-help-constraints', 'aria-label': 'Curve apply constraints' }, [
-          el('li', { text: 'point count fixed' }),
-          el('li', { text: 'zero offsets required' }),
-          el('li', { text: 'no curve + offsets together' }),
+          el('li', { text: 'Point count is fixed' }),
+          el('li', { text: 'Offsets must be zero' }),
+          el('li', { text: 'No curve and offsets together' }),
         ]),
       ]);
       if (hasLinkedVfTerminalPlateau(vfCurveDefault, curveBounds, isBattlemageGpuName(caps.deviceName))) {
@@ -2368,16 +2368,16 @@ export const tuningPage: Page = {
         dataset: { normalizationMode: 'bounded' },
       }, [
         el('strong', { text: 'Bounded normalization.' }),
-        ' The driver may normalize a point by up to 10 MHz or 1 mV; the verified effective curve is then adopted as your clean draft.',
+        ' The driver may normalize a point by up to 10 MHz or 1 mV. The verified effective curve is then adopted as your clean draft.',
       ]);
       const vfLatchModeNote = el('p', {
         class: 'card-note vf-latch-mode-note', role: 'status', hidden: true,
-        text: "Bounded normalization doesn't unlock VF while cleanup is pending.",
+        text: 'Bounded normalization does not unlock VF while cleanup is pending.',
       });
-      const vfLatchTitleNode = el('span', { class: 'vf-latch-title', text: 'VF cleanup pending — custom curve locked' });
+      const vfLatchTitleNode = el('span', { class: 'vf-latch-title', text: 'VF cleanup pending - custom curve locked' });
       const vfLatchBodyNode = el('span', {
         class: 'vf-latch-body',
-        text: "Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply won't write a custom curve.",
+        text: 'Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply will not write a custom curve.',
       });
       const vfLatchStageButton = el('button', {
         class: 'btn btn-ghost btn-sm',
@@ -2392,7 +2392,7 @@ export const tuningPage: Page = {
       const refreshCurveButton = el('button', {
         class: 'btn btn-ghost btn-sm',
         text: 'Refresh from driver',
-        title: 'Read the current LIVE and STOCK curves. This is unavailable while the curve editor has an unapplied draft.',
+        title: 'Read the current LIVE and STOCK curves. Unavailable while the curve editor has an unapplied draft.',
         disabled: vfCurveDirty(),
       });
       const discardCurveButton = el('button', {
@@ -2427,7 +2427,7 @@ export const tuningPage: Page = {
         const refreshGeneration = ++vfCurveRefreshGeneration;
         vfCurveRefreshBusy = true;
         refreshCurveButton.disabled = true;
-        refreshCurveButton.textContent = 'Reading…';
+        refreshCurveButton.textContent = 'Reading...';
         refreshCard('gpuFreqOffsetMhz');
         
         updateVfCurveEditorNote?.();
@@ -2547,13 +2547,13 @@ export const tuningPage: Page = {
         vfLatchBannerNode.hidden = !latchedNow;
         vfLatchModeNote.hidden = !latchedNow;
         if (latchedNow && stagedStock) {
-          vfLatchTitleNode.textContent = 'Stock curve staged — not written yet';
-          vfLatchBodyNode.textContent = 'Nothing has been written to the GPU. Press “Apply stock curve” to confirm writing stock.';
+          vfLatchTitleNode.textContent = 'Stock curve staged - not written yet';
+          vfLatchBodyNode.textContent = 'Nothing has been written to the GPU. Press "Apply stock curve" to confirm writing stock.';
           vfLatchStageButton.textContent = 'Stock staged';
           vfLatchStageButton.disabled = true;
         } else if (latchedNow) {
-          vfLatchTitleNode.textContent = 'VF cleanup pending — custom curve locked';
-          vfLatchBodyNode.textContent = "Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply won't write a custom curve.";
+          vfLatchTitleNode.textContent = 'VF cleanup pending - custom curve locked';
+          vfLatchBodyNode.textContent = 'Arc Power is waiting for a verified stock recovery. Your draft is kept, but Apply will not write a custom curve.';
           vfLatchStageButton.textContent = 'Stage stock recovery';
           vfLatchStageButton.disabled = applying || vfCurveStale || vfCurveRefreshBusy;
         }
@@ -2562,9 +2562,9 @@ export const tuningPage: Page = {
         discardCurveButton.hidden = !vfCurveDirty();
         discardCurveButton.disabled = applying || vfCurveRefreshBusy;
         if (vfCurveStale) {
-          curveNoteNode.textContent = `The driver’s LIVE or STOCK curve changed while this page was open. This chart and any staged reset are preserved as a snapshot, but are stale and cannot be edited, applied, or reset.${vfCurveDirty() ? ' Discard draft and refresh to load the current curves.' : ' Refresh from driver to load current curves.'}${vfProbeNote}`;
+          curveNoteNode.textContent = `The driver's LIVE or STOCK curve changed while this page was open. This chart and any staged reset are kept as a stale snapshot and cannot be edited, applied, or reset.${vfCurveDirty() ? ' Discard draft and refresh to load the current curves.' : ' Refresh from driver to load current curves.'}${vfProbeNote}`;
         } else if (vfCurveNativeApplyDraft !== null) {
-          curveNoteNode.textContent = `STOCK reset staged \u2014 not yet applied. Apply will write the driver STOCK curve and repeat the safety checks.${vfProbeNote}`;
+          curveNoteNode.textContent = `STOCK reset staged - not yet applied. Apply will write the driver STOCK curve and repeat the safety checks.${vfProbeNote}`;
         } else if (vfCurveDisplaySource === 'stock-reference') {
           curveNoteNode.textContent = `LIVE VF curve is unavailable. Showing the driver's STOCK curve for reference. Editing is paused until LIVE can be read; Reset to default can still be staged and Apply will repeat the safety checks.${vfProbeNote}`;
         } else if (vfCurveDisplaySource === 'draft-unverified') {
@@ -2578,7 +2578,7 @@ export const tuningPage: Page = {
         }
         if (vfCurveDisplaySource === 'live' && !vfCurveStale) curveNoteNode.textContent += refreshOriginNote;
         if (vfCurveApplyPending) {
-          curveNoteNode.textContent = 'Applying — requested curve pending verification; not yet applied.'
+          curveNoteNode.textContent = 'Applying - requested curve pending verification; not yet applied.'
             + (curveNoteNode.textContent ? ' ' + curveNoteNode.textContent : '');
         }
         useEffectiveButton.hidden = !vfRequestedOverlayActive();
@@ -2589,7 +2589,7 @@ export const tuningPage: Page = {
           } else {
             const normalizedCount = countNormalizedVfPoints(vfCurveRequested, vfCurveVerifiedEffective);
             curveNoteNode.textContent += ' Solid: driver accepted · Dashed: requested'
-              + (normalizedCount > 0 ? ' — ' + normalizedCount + (normalizedCount === 1 ? ' point normalized.' : ' points normalized.') : '.')
+              + (normalizedCount > 0 ? ' - ' + normalizedCount + (normalizedCount === 1 ? ' point normalized.' : ' points normalized.') : '.')
               + ' The verified effective curve is your clean applied draft.';
           }
         }
@@ -2844,7 +2844,7 @@ export const tuningPage: Page = {
                 values['gpuVoltOffsetV'] = snapToRange(0, caps.ranges['gpuVoltOffsetV']);
                 applied['gpuFreqOffsetMhz'] = 0;
                 applied['gpuVoltOffsetV'] = 0;
-                toast('success', 'Core + voltage offsets reset', 'The core and voltage offsets are back to 0; the GPU lock API was never written.');
+                toast('success', 'Core + voltage offsets reset', 'The core and voltage offsets are back to 0. The GPU lock API was not written.');
                 ctx.store.set({ caps: { ...caps, waiverAccepted: true } });
                 lastDetail = 'Core + voltage offsets reset';
               } else {
@@ -2937,7 +2937,7 @@ export const tuningPage: Page = {
         lockEditorEl = el('div', { class: 'gpu-lock-editor', hidden: !lockMode }, [
           el('p', {
             class: 'gpu-lock-warning',
-            text: 'Warning: gpuLock seems to fully ignore in-place Power Limits and CAN draw up to 400W. Only use if you know what you are doing',
+            text: 'Warning: gpuLock seems to ignore in-place Power Limits entirely and can draw up to 400W. Use it only if you know what you are doing.',
           }),
           el('div', { class: 'gpu-lock-fields' }, [
             el('label', { class: 'gpu-lock-field' }, [
@@ -3678,7 +3678,7 @@ export const tuningPage: Page = {
     ]);
 
     const metric = (key: 'fan' | 'temperature' | 'power', label: string): HTMLElement => {
-      const value = el('strong', { class: 'tuning-telemetry-value', text: '—' });
+      const value = el('strong', { class: 'tuning-telemetry-value', text: '-' });
       if (!tuningTelemetryNodes) tuningTelemetryNodes = { fan: value, temperature: value, power: value };
       tuningTelemetryNodes[key] = value;
       return el('div', { class: `tuning-telemetry-metric tuning-telemetry-${key}` }, [
@@ -3892,7 +3892,7 @@ export const tuningPage: Page = {
       // lock-mode branch - the floating apply is force-hidden in Lock mode).
       if (only === 'vfCurve' && !canApplyVfCurve()) {
         if (vfLatchActive && vfCurveNativeApplyDraft === null) {
-          toast('error', 'VF cleanup pending — custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
+          toast('error', 'VF cleanup pending - custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
           return;
         }
         if (vfCurveStale) {
@@ -3925,7 +3925,7 @@ export const tuningPage: Page = {
         const curveRequested = keys.includes('vfCurve');
         if (curveRequested && !canApplyVfCurve()) {
           if (vfLatchActive && vfCurveNativeApplyDraft === null) {
-            toast('error', 'VF cleanup pending — custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
+            toast('error', 'VF cleanup pending - custom curve locked', 'Stage stock recovery in the VF banner, apply stock, then retry.');
           } else if (vfCurveStale) {
             toast('info', 'VF curve snapshot is stale', 'Refresh from driver before applying this curve.');
           } else {
@@ -4190,8 +4190,8 @@ export const tuningPage: Page = {
               unverified ? 'Unverified' : driverKeptCurve ? keptNotice : driverAdjustedCurve ? 'Draft kept; LIVE differs' : 'Not applied',
               unverified ? 'neutral' : driverKeptCurve ? 'neutral' : driverAdjustedCurve,
               vfOutcome?.rejectText ?? notRestoredVoltage ?? (unverified
-                ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied; refresh after the driver settles and re-check this card.'
-                : driverKeptCurve ? 'Intel’s driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied.' : undefined),
+                ? 'The driver accepted the write but its read-back could not confirm it. The value may or may not be applied. Refresh after the driver settles and re-check this card.'
+                : driverKeptCurve ? "Intel's driver kept the current LIVE curve. Your requested draft is still editable; it has not been confirmed as applied." : undefined),
               notRestoredVoltage ? 'Explain voltage result' : 'Explain Intel curve result',
             );
           } else {
@@ -4249,7 +4249,7 @@ export const tuningPage: Page = {
               updateVfCurveEditorNote?.();
               updateFloating();
               if (vfStockUnlockToast && !batchToast) {
-                toast('success', 'Stock VF curve applied — VF editing unlocked', '');
+                toast('success', 'Stock VF curve applied - VF editing unlocked', '');
               } else if (vfOutcome?.notice && !batchToast) {
                 toast('info', 'VF curve applied', vfOutcome.notice);
               }

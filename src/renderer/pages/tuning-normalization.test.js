@@ -6,8 +6,8 @@ import { withVfNormalizationMode } from '../pure/vf-normalization-mode.ts';
 const source = readFileSync(new URL('./tuning.ts', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
 
-const STATIC_NOTE = 'The driver may normalize a point by up to 10 MHz or 1 mV; the verified effective curve is then adopted as your clean draft.';
-const LATCH_NOTE = "Bounded normalization doesn't unlock VF while cleanup is pending.";
+const STATIC_NOTE = 'The driver may normalize a point by up to 10 MHz or 1 mV. The verified effective curve is then adopted as your clean draft.';
+const LATCH_NOTE = 'Bounded normalization does not unlock VF while cleanup is pending.';
 const LEGACY_HINT = 'Saved with an older normalization option';
 
 function sliceFrom(text, start, end) {
@@ -41,7 +41,7 @@ test('the VF card has one static Bounded note and no mode controls', () => {
   assert.match(note, /class:\s*'card-note vf-normalization-status'/);
   assert.match(note, /normalizationMode:\s*'bounded'|'data-normalization-mode':\s*'bounded'/);
   assert.match(note, /el\('strong',\s*\{\s*text:\s*'Bounded normalization\.'\s*\}/);
-  assert.match(note, /The driver may normalize a point by up to 10 MHz or 1 mV; the verified effective curve is then adopted as your clean draft\./);
+  assert.match(note, /The driver may normalize a point by up to 10 MHz or 1 mV\. The verified effective curve is then adopted as your clean draft\./);
   assert.equal(note.includes(STATIC_NOTE), true);
   assert.doesNotMatch(note, /role:|aria-|tabindex|\(default\)|type:\s*'radio'|fieldset|legend/);
   assert.doesNotMatch(editor, /name:\s*'vf-normalization-mode'|el\('fieldset'|el\('legend'|vf-normalization-group|vf-normalization-option|vf-normalization-subtitle/);

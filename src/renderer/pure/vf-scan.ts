@@ -72,7 +72,7 @@ export function vfCurveLiftCopy(
     ? 'all ' + lifted + ' points lifted'
     : lifted + ' of ' + lifts.length + ' points lifted';
   const steep = lifts[0] > lifts[lifts.length - 1] ? ', low rungs steeper' : '';
-  return prefix + ', +' + min + '…+' + max + ' MHz' + steep;
+  return prefix + ', +' + min + '...+ ' + max + ' MHz' + steep;
 }
 
 /** Compare the OC mode read-back against the pre-sweep mode. */
@@ -81,7 +81,7 @@ export function vfModeRestoreVerdict(
   target: 'stock' | 'advanced',
 ): { restored: boolean; message: string | null } {
   if (observed === target) return { restored: true, message: null };
-  return { restored: false, message: 'OC mode: read-back ' + observed + ' != ' + target + '.' };
+  return { restored: false, message: 'OC mode read-back was ' + observed + ', expected ' + target + '.' };
 }
 
 /** True for a payload that only shifts voltages and leaves every frequency unchanged. */

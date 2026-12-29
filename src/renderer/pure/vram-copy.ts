@@ -9,22 +9,22 @@ export type VramStepBackCause =
 
 export function vramStepBackHeadline(cause: VramStepBackCause, value: number, lastGood: number, samples = 0, checks = 0): string {
   const next = 'going back to ' + lastGood + ' MHz and retesting for 60 s.';
-  if (cause === 'artifact') return 'Artifact spotted at ' + value + ' MHz — ' + next;
-  if (cause === 'tdr') return 'A TDR was detected at ' + value + ' MHz — ' + next;
-  if (cause === 'whea') return 'A WHEA error was detected at ' + value + ' MHz — ' + next;
-  if (cause === 'thermal') return 'Over-temperature at ' + value + ' MHz — ' + next;
-  if (cause === 'workload-hung') return 'Device hang suspected at ' + value + ' MHz — ' + next;
-  if (cause === 'no-samples') return value + ' MHz failed the health check (0 samples) — ' + next;
+  if (cause === 'artifact') return 'Artifact spotted at ' + value + ' MHz - ' + next;
+  if (cause === 'tdr') return 'A TDR was detected at ' + value + ' MHz - ' + next;
+  if (cause === 'whea') return 'A WHEA error was detected at ' + value + ' MHz - ' + next;
+  if (cause === 'thermal') return 'Over-temperature at ' + value + ' MHz - ' + next;
+  if (cause === 'workload-hung') return 'Device hang suspected at ' + value + ' MHz - ' + next;
+  if (cause === 'no-samples') return value + ' MHz failed the health check (0 samples) - ' + next;
   if (cause === 'health') {
     return value + ' MHz failed the health check (' + samples + ' sample' + (samples === 1 ? '' : 's')
-      + ', ' + checks + ' check' + (checks === 1 ? '' : 's') + ') — ' + next;
+      + ', ' + checks + ' check' + (checks === 1 ? '' : 's') + ') - ' + next;
   }
-  if (cause === 'allocation') return value + ' MHz did not reach the workload allocation target — ' + next;
-  return value + ' MHz failed its 8 s check — ' + next;
+  if (cause === 'allocation') return value + ' MHz did not reach the workload allocation target - ' + next;
+  return value + ' MHz failed its 8 s check - ' + next;
 }
 
 export function vramNoStepHeadline(stock: number): string {
-  return 'No VRAM step held up — keeping stock ' + stock + ' MHz and validating the rest of the tuning for 60 s.';
+  return 'No VRAM step held up - keeping stock ' + stock + ' MHz and validating the rest of the tuning for 60 s.';
 }
 
 export interface VramRowFacts {

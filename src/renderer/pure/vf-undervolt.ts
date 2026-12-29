@@ -236,7 +236,7 @@ export function vfUndervoltSessionSeconds(
     + 30;
   if (seconds > VF_UNDERVOLT_SESSION_MAX_SEC) {
     throw new Error('The Undervolt session budget (' + seconds + ' s) exceeds the host cap of '
-      + VF_UNDERVOLT_SESSION_MAX_SEC + ' s; re-derive the plan instead of truncating the session.');
+      + VF_UNDERVOLT_SESSION_MAX_SEC + ' s. Re-derive the plan instead of truncating the session.');
   }
   return seconds;
 }

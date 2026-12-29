@@ -53,7 +53,7 @@ export function stabilityOutcomeLabel(
 }
 
 export const STABILITY_UNKNOWN_RUN_NOTE =
-  'This run is no longer tracked by the host. The last saved report is shown instead.';
+  'The host no longer tracks this run. Showing the last saved report instead.';
 
 /**
  * Copy for the abort reasons the native runtime names on its own. A reason the
@@ -61,19 +61,19 @@ export const STABILITY_UNKNOWN_RUN_NOTE =
  * honest, inventing a cause is not.
  */
 export const STABILITY_ABORT_REASON_COPY: Readonly<Record<string, string>> = {
-  'gpu-temperature': 'Aborted — GPU reached its safety temperature limit',
-  'whea': 'Aborted — a WHEA hardware error was recorded during the run',
-  'tdr': 'Aborted — GPU hang/TDR: Windows reset the display driver',
-  'artifact-error': 'Aborted — artifact readback mismatch in the workload output',
-  'workload-error': 'Aborted — the stress workload failed',
-  'workload-hung': 'Aborted — GPU hang: the workload stopped retiring work for 1.5 s',
-  'workload-stalled': 'Aborted — GPU stopped retiring work and the workload made no progress',
-  'not-stressing': 'Aborted — the GPU was not stressed by the workload',
-  'driver-fault': 'Aborted — a display driver fault was reported',
-  'sysman-reset-required': 'Aborted — Sysman required a device reset',
-  'sysman-memory-degraded': 'Aborted — Sysman reported degraded memory',
-  'tdr-policy-unsafe': 'Aborted — TDR policy unsafe (Windows waits ~60 s for a GPU hang)',
-  'tdr-reboot-pending': 'Aborted — the TDR policy change is pending a Windows restart',
+  'gpu-temperature': 'Aborted - GPU reached its safety temperature limit',
+  'whea': 'Aborted - a WHEA hardware error was recorded during the run',
+  'tdr': 'Aborted - GPU hang/TDR: Windows reset the display driver',
+  'artifact-error': 'Aborted - artifact readback mismatch in the workload output',
+  'workload-error': 'Aborted - the stress workload failed',
+  'workload-hung': 'Aborted - GPU hang: the workload stopped retiring work for 1.5 s',
+  'workload-stalled': 'Aborted - GPU stopped retiring work and the workload made no progress',
+  'not-stressing': 'Aborted - the GPU was not stressed by the workload',
+  'driver-fault': 'Aborted - a display driver fault was reported',
+  'sysman-reset-required': 'Aborted - Sysman required a device reset',
+  'sysman-memory-degraded': 'Aborted - Sysman reported degraded memory',
+  'tdr-policy-unsafe': 'Aborted - TDR policy unsafe (Windows waits ~60 s for a GPU hang)',
+  'tdr-reboot-pending': 'Aborted - the TDR policy change is pending a Windows restart',
 };
 
 /** Exact copy for a known abort reason; anything else is a bare "Aborted". */
@@ -83,12 +83,12 @@ export function stabilityAbortReasonCopy(reason: string | null | undefined, abor
     const numberText = (value: unknown): string =>
       typeof value === 'number' && Number.isFinite(value) ? String(value) : 'unknown';
     if (details.failedFloor === 'checksPerSec') {
-      return "Aborted — the workload's stability checks did not run often enough ("
+      return "Aborted - the workload's stability checks did not run often enough ("
         + numberText(details.checks) + ' checks, ' + numberText(details.checksPerSec)
         + '/s; the workload can sustain about 3/s)';
     }
     if (details.failedFloor === 'meanPowerW') {
-      return 'Aborted — the card drew ' + numberText(details.meanPowerW) + ' W of its '
+      return 'Aborted - the card drew ' + numberText(details.meanPowerW) + ' W of its '
         + numberText(details.powerLimitW) + ' W limit; the workload is memory-bound and typically sits near half';
     }
   }
@@ -120,7 +120,7 @@ export function revertSuffix(revert: StabilityRevert | null | undefined): string
   // A failure is error-severity EVERYWHERE: it outranks any reverted flag a
   // contradictory reply might also carry.
   if (revert.revertState === 'failed') {
-    return ' Revert FAILED — reset the tuning manually'
+    return ' Revert FAILED - reset the tuning manually'
       + (typeof revert.revertError === 'string' && revert.revertError.length > 0
         ? ' (' + revert.revertError + ')'
         : '');
@@ -131,7 +131,7 @@ export function revertSuffix(revert: StabilityRevert | null | undefined): string
     // The host says it reverted but names no target: say only that much.
     return ' Tuning was reverted.';
   }
-  if (revert.revertState === 'pending') return ' Reverting the tuning now…';
+  if (revert.revertState === 'pending') return ' Reverting the tuning now...';
   return '';
 }
 
@@ -328,7 +328,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: 'not-measured',
       label: 'Not measured',
-      copy: 'No segment evidence was recorded for this autonomous run \u2014 the result was not measured, not passed.',
+      copy: 'No segment evidence was recorded for this autonomous run - the result was not measured, not passed.',
       segmented: true,
       ...counts,
     };
@@ -337,7 +337,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: 'failed',
       label: 'Failed',
-      copy: 'Failed \u2014 ' + failCount + ' of ' + list.length + ' segments did not pass (' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ').',
+      copy: 'Failed - ' + failCount + ' of ' + list.length + ' segments did not pass (' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ').',
       segmented: true,
       ...counts,
     };
@@ -346,7 +346,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: 'inconclusive',
       label: 'Inconclusive',
-      copy: 'Inconclusive \u2014 the run reported no outcome, so all-pass segments cannot be called a pass.',
+      copy: 'Inconclusive - the run reported no outcome, so all-pass segments cannot be called a pass.',
       segmented: true,
       ...counts,
     };
@@ -356,7 +356,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: dialog,
       label: stabilityOutcomeLabel(runOutcome, sampleCount, thresholdBreaches),
-      copy: 'The run ended as ' + dialog + ' \u2014 segment evidence collected before it ended is not a pass.',
+      copy: 'The run ended as ' + dialog + ' - segment evidence collected before it ended is not a pass.',
       segmented: true,
       ...counts,
     };
@@ -365,7 +365,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: 'inconclusive',
       label: 'Inconclusive',
-      copy: 'Inconclusive \u2014 ' + inconclusiveCount + ' of ' + list.length + ' segments produced no trustworthy verdict, so the run cannot be called passed.',
+      copy: 'Inconclusive - ' + inconclusiveCount + ' of ' + list.length + ' segments produced no trustworthy verdict, so the run cannot be called passed.',
       segmented: true,
       ...counts,
     };
@@ -374,7 +374,7 @@ export function stabilitySegmentOutcome(
     return {
       verdict: 'warning',
       label: 'Warning',
-      copy: 'Warning \u2014 every segment passed, but the run reported threshold breaches.',
+      copy: 'Warning - every segment passed, but the run reported threshold breaches.',
       segmented: true,
       ...counts,
     };
@@ -382,7 +382,7 @@ export function stabilitySegmentOutcome(
   return {
     verdict: 'passed',
     label: 'Passed',
-    copy: 'Passed \u2014 ' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ' across ' + passCount + ' segments.',
+    copy: 'Passed - ' + STABILITY_AUTONOMOUS_COVERAGE_COPY + ' across ' + passCount + ' segments.',
     segmented: true,
     ...counts,
   };
