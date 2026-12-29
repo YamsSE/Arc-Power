@@ -106,7 +106,7 @@ export interface ActiveProfileSwitchState {
   checked: boolean;
   disabled: boolean;
   busy: boolean;
-  busyLabel: 'Applying…' | 'Deactivating…';
+  busyLabel: 'Applying...' | 'Deactivating...';
   action: 'activate' | 'deactivate';
   ariaLabel: string;
   title: string;
@@ -115,9 +115,9 @@ export interface ActiveProfileSwitchState {
   refusal: string | null;
 }
 
-export const DUPLICATE_ACTIVE_PROFILE_MESSAGE = 'Cannot change the active profile while profile IDs are duplicated; deleting one removes every profile with that ID.';
+export const DUPLICATE_ACTIVE_PROFILE_MESSAGE = 'Cannot change the active profile while profile IDs are duplicated. Deleting one removes every profile with that ID.';
 export const GPU_NOT_CONNECTED_MESSAGE = 'GPU not connected.';
-export const LEGACY_GLOBAL_PROFILE_HINT = 'This legacy profile is active on every GPU. Deactivating clears it for every GPU; GPU settings stay as they are.';
+export const LEGACY_GLOBAL_PROFILE_HINT = 'This legacy profile is active on every GPU. Deactivating clears it on every GPU. GPU settings stay as they are.';
 
 export function activeProfileSwitchState(input: ActiveProfileSwitchInput): ActiveProfileSwitchState {
   const checked = resolveActiveProfile(input.settings, input.profiles, input.targetDeviceKey)?.id === input.profile.id;
@@ -139,13 +139,13 @@ export function activeProfileSwitchState(input: ActiveProfileSwitchInput): Activ
   const actionTitle = checked
     ? (globalLegacy
       ? 'Deactivate globally; this legacy profile is active on every GPU. GPU settings stay as they are.'
-      : `Deactivate on ${gpu}; GPU settings stay as they are.`)
+      : `Deactivate on ${gpu} - GPU settings stay as they are.`)
     : `Apply this profile and make it active on ${gpu}`;
   return {
     checked,
     disabled: reason !== null || busy || input.pageBusy === true,
     busy,
-    busyLabel: checked ? 'Deactivating…' : 'Applying…',
+    busyLabel: checked ? 'Deactivating...' : 'Applying...',
     action,
     ariaLabel: `${checked ? 'Deactivate' : 'Activate'} ${input.profile.name} on ${gpu}`,
     title: reason ?? actionTitle,

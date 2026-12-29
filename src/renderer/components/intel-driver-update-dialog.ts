@@ -65,13 +65,13 @@ export function showIntelDriverUpdateDialog(
     root.replaceChildren();
   };
   const install = async () => {
-    status.textContent = 'Launching Intel’s interactive installer…';
+    status.textContent = "Launching Intel's interactive installer...";
     setButtonsDisabled(true);
     try {
       await driverApi.intelDriverInstall(kind, release.version);
       close();
     } catch {
-      status.textContent = 'Could not launch the Intel driver installer. Please try again.';
+      status.textContent = 'Could not launch the Intel driver installer. Try again.';
       setButtonsDisabled(false);
     }
   };
@@ -97,11 +97,11 @@ export function showIntelDriverUpdateDialog(
   };
   const intelPageLink = el('a', {
     class: 'intel-driver-license-link', href: '#intel-driver-page',
-    text: 'Review Intel’s official driver page',
+    text: "Review Intel's official driver page",
     onClick: async (event: MouseEvent) => {
       event.preventDefault();
       try { await driverApi.openIntelDriverDownloadPage(kind, release.version); }
-      catch { status.textContent = 'Could not open Intel’s driver page. Please try again.'; }
+      catch { status.textContent = "Could not open Intel's driver page. Try again."; }
     },
   });
 
@@ -144,20 +144,20 @@ export function showIntelDriverUpdateDialog(
     ? renderIntelDriverChangelog(release)
     : el('p', { class: 'modal-text intel-driver-changelog-empty', text: 'No release highlights are available.' }));
 
-  const license = el('input', { type: 'checkbox', class: 'intel-driver-license-checkbox', 'aria-label': 'I accept Intel’s Software License Agreement' }) as HTMLInputElement;
+  const license = el('input', { type: 'checkbox', class: 'intel-driver-license-checkbox', 'aria-label': "I accept Intel's Software License Agreement" }) as HTMLInputElement;
   const download = el('button', {
     class: 'btn btn-primary', type: 'button', text: 'Download', disabled: true,
     onClick: async () => {
       if (!license.checked || downloading) return;
       downloading = true;
-      status.textContent = 'Starting driver download…';
+      status.textContent = 'Starting driver download...';
       actions.replaceChildren(el('button', { class: 'btn', type: 'button', text: 'Cancel download', onClick: close }));
       unsubscribe = driverApi.onIntelDriverDownloadProgress((progress) => {
         if (closed || progress.kind !== kind || progress.version !== release.version) return;
         const percent = Math.max(0, Math.min(100, Number.isFinite(progress.percent) ? progress.percent : 0));
         progressBar.value = percent;
         progressLabel.textContent = `${Math.round(percent)}%`;
-        status.textContent = `Downloading Intel driver… ${Math.round(percent)}%`;
+        status.textContent = `Downloading Intel driver... ${Math.round(percent)}%`;
       });
       try {
         await driverApi.intelDriverDownloadStart(kind, release.version, true);
@@ -167,7 +167,7 @@ export function showIntelDriverUpdateDialog(
         downloading = false;
         unsubscribe?.();
         unsubscribe = null;
-        status.textContent = 'The Intel driver download failed. Please try again.';
+        status.textContent = 'The Intel driver download failed. Try again.';
         actions.replaceChildren(el('button', { class: 'btn', type: 'button', text: 'Cancel', onClick: close }), download);
       }
     },
@@ -198,9 +198,9 @@ export function showIntelDriverUpdateDialog(
   ]));
   downloadPanel.append(
     intelPageLink,
-    el('label', { class: 'intel-driver-license-label' }, [license, ' I accept Intel’s Software License Agreement']),
+    el('label', { class: 'intel-driver-license-label' }, [license, " I accept Intel's Software License Agreement"]),
     el('div', { class: 'intel-driver-progress-row' }, [progressBar, progressLabel]),
-    el('p', { class: 'modal-text intel-driver-dialog-note', text: 'Your PC manufacturer (OEM) may provide a driver tailored for your system. Driver installation is interactive; Arc Power will not install silently.' }),
+    el('p', { class: 'modal-text intel-driver-dialog-note', text: 'Your PC manufacturer (OEM) may offer a driver tailored to your system. Installation is interactive; Arc Power will not install silently.' }),
     status,
     actions,
   );

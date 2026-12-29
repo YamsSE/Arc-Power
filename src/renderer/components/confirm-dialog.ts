@@ -13,7 +13,7 @@
 import { showConfirmModal } from './modal-dialog.ts';
 
 export const ADVANCED_MODE_WARNING =
-  'Advanced OC Mode exposes power and temperature limits beyond Intel\u2019s standard limit. Whether the card accepts them depends on the card, the driver and the power supply (the Acer BiFrost profile used 300 W). Enable Advanced OC Mode?';
+  "Advanced OC Mode lets you set power and temperature limits beyond Intel's standard limit. Whether the card accepts them depends on the card, the driver and the power supply (the Acer BiFrost profile used 300 W). Enable Advanced OC Mode?";
 
 export function showAdvancedModeConfirm(deviceName: string): Promise<boolean> {
   return showConfirmModal({

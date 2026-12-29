@@ -6,8 +6,8 @@ export const PROFILE_TRANSFER_EXPORT_TITLE = 'Export tuning profiles to a JSON f
 export const PROFILE_TRANSFER_IMPORT_TITLE = 'Import tuning profiles from a JSON file using the Windows open dialog';
 export const PROFILE_TRANSFER_EXPORT_LABEL = 'Export';
 export const PROFILE_TRANSFER_IMPORT_LABEL = 'Import';
-export const PROFILE_TRANSFER_EXPORTING_LABEL = 'Exporting\u2026';
-export const PROFILE_TRANSFER_IMPORTING_LABEL = 'Importing\u2026';
+export const PROFILE_TRANSFER_EXPORTING_LABEL = 'Exporting...';
+export const PROFILE_TRANSFER_IMPORTING_LABEL = 'Importing...';
 
 const UNEXPECTED_REPLY = 'Unexpected profile transfer reply.';
 

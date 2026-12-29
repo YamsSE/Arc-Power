@@ -373,7 +373,7 @@ export const PREVIEW_CHANGELOG: ChangelogLatest & { notice: string } = {
   name: null,
   htmlUrl: null,
   publishedAt: null,
-  notice: 'Preview only — these are example notes, not a published release.',
+  notice: 'Preview only - these are example notes, not a published release.',
   body: [
     '## Added',
     '- [Example] A **new** example capability with `exampleCode` inline.',

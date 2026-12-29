@@ -12,10 +12,10 @@ export const ALWAYS_VISIBLE_TAB_IDS = ['dashboard', 'tuning', 'settings'] as con
 
 export const HIDEABLE_TABS: readonly HideableTab[] = [
   { id: 'graphics', label: 'Graphics', description: 'Sharpening, frame generation and display controls.' },
-  { id: 'arc-sleep', label: 'Arc Sleep', description: 'Idle and foreground frame-limit policy.' },
-  { id: 'monitoring', label: 'Monitoring', description: 'Live telemetry charts, metrics and the overlay entry.' },
+  { id: 'arc-sleep', label: 'Arc Sleep', description: 'Frame limits while idle and in the foreground.' },
+  { id: 'monitoring', label: 'Monitoring', description: 'Live telemetry charts, metrics and the overlay view.' },
   { id: 'recording', label: 'Recording', description: 'Capture settings, Instant Replay and the clip library.' },
-  { id: 'profiles', label: 'Profiles', description: 'Saved tuning presets and game profiles.' },
+  { id: 'profiles', label: 'Profiles', description: 'Your saved tuning presets and game profiles.' },
   { id: 'tweaks', label: 'Tweaks', description: 'Registry and system preference tweaks.' },
 ];
 

@@ -6,7 +6,7 @@ export function showIntelDriverDownloadDeleteConfirm(version: string): Promise<b
     title: 'Delete downloaded Intel driver file?',
     titleId: 'intel-driver-download-delete-title',
     subtitle: `Intel Graphics Driver ${version}`,
-    body: 'This permanently deletes the downloaded installer file. It does not uninstall the driver currently installed on your PC.',
+    body: 'Deletes the downloaded installer file permanently. It does not uninstall the driver installed on your PC.',
     bodyId: 'intel-driver-download-delete-description',
     describedById: 'intel-driver-download-delete-description',
     confirmLabel: 'Delete Downloaded File',

@@ -54,10 +54,10 @@ export async function promptWaiverAtBoot(deviceId: number, deviceName: string, d
   if (decision === 'cancelled') return 'cancelled';
   try {
     const result = await api.waiverAccept(deviceId, gpuApplyTargetOptions(device).expectedTarget);
-    if (result.accepted !== true) throw new Error('The selected GPU no longer requires a waiver. Refresh its settings.');
+    if (result.accepted !== true) throw new Error('This GPU no longer needs a waiver. Refresh its settings.');
     return 'accepted';
   } catch (err) {
-    toast('error', 'Waiver could not be saved', err instanceof Error ? err.message : String(err));
+    toast('error', 'Could not save the waiver', err instanceof Error ? err.message : String(err));
     return 'cancelled';
   }
 }
@@ -76,12 +76,12 @@ export async function ensureWaiver(deviceId: number, waiverAccepted: boolean, de
   if (decision === 'cancelled') return 'cancelled';
   try {
     const result = await api.waiverAccept(deviceId, gpuApplyTargetOptions(device).expectedTarget);
-    if (result.accepted !== true) throw new Error('The selected GPU no longer requires a waiver. Refresh its settings.');
+    if (result.accepted !== true) throw new Error('This GPU no longer needs a waiver. Refresh its settings.');
     // `decision` was already 'accepted' when we got here - the persisted
     // acceptance is the only thing left to do.
     return 'accepted';
   } catch (err) {
-    toast('error', 'Waiver could not be saved', err instanceof Error ? err.message : String(err));
+    toast('error', 'Could not save the waiver', err instanceof Error ? err.message : String(err));
     return 'cancelled';
   }
 }
