@@ -8,11 +8,41 @@
   --status: #34d399;
 }
 
+/* Classic is colour-identical to the default dark toast palette
+   (styles.css: [data-theme="classic"] mirrors :root token-for-token), so
+   this block is explicit rather than a new hue. */
+:root[data-theme="classic"] {
+  --surface: #151923;
+  --border: #33405c;
+  --text: #e8ebf2;
+  --muted: #a5aec0;
+  --status: #34d399;
+}
+
 :root[data-theme="midnight"] {
   --surface: #111a33;
   --border: #33427a;
   --text: #e6ebf7;
   --muted: #a8b5d4;
+}
+
+/* Red/Yellow mirror the midnight/light block style with each theme's own
+   palette tokens from styles.css: surface = --bg-elev, border =
+   --border-strong, text = --text, muted = --text-muted, status = --success. */
+:root[data-theme="red"] {
+  --surface: #241217;
+  --border: #6b2a39;
+  --text: #f6e7ea;
+  --muted: #c098a1;
+  --status: #4ade80;
+}
+
+:root[data-theme="yellow"] {
+  --surface: #26200c;
+  --border: #7b6218;
+  --text: #f8f0d6;
+  --muted: #c7b87c;
+  --status: #67e8a3;
 }
 
 :root[data-theme="light"] {

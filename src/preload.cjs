@@ -70,10 +70,15 @@ contextBridge.exposeInMainWorld('arcPower', {
     return () => ipcRenderer.removeListener('fan-resume:status', listener);
   },
   resetToDefaults: (deviceId) => ipcRenderer.invoke('reset-to-defaults', deviceId),
+  recoveryTransaction: (deviceId, request) => ipcRenderer.invoke('tuning-recovery-transaction', deviceId, request),
   waiverGet: (deviceId) => ipcRenderer.invoke('waiver-get', deviceId),
-  waiverAccept: (deviceId, expectedTarget) => expectedTarget === undefined
+  // The native handler validates deviceId AND uses expectedTarget for its
+  // same-target proof in Installed/Portable builds (it refuses when identity
+  // is unavailable), so the preload must forward it. Callers that have no
+  // target yet keep the one-argument form.
+  waiverAccept: (deviceId, expectedTarget) => (expectedTarget === undefined
     ? ipcRenderer.invoke('waiver-accept', deviceId)
-    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget),
+    : ipcRenderer.invoke('waiver-accept', deviceId, expectedTarget)),
   telemetryStart: (deviceId, options) => ipcRenderer.invoke('telemetry-start', deviceId, options),
   telemetryLatest: (deviceId) => ipcRenderer.invoke('telemetry-latest', deviceId),
   // Basic Overlay secondary adapters; the selected main-device lane remains
@@ -83,7 +88,13 @@ contextBridge.exposeInMainWorld('arcPower', {
   telemetryStop: (deviceId, options) => ipcRenderer.invoke('telemetry-stop', deviceId, options),
   stabilityRunStart: (payload) => ipcRenderer.invoke('stability-run-start', payload),
   stabilityRunStatus: (runId) => ipcRenderer.invoke('stability-run-status', runId),
-  stabilityRunCancel: (runId) => ipcRenderer.invoke('stability-run-cancel', runId),
+  stabilityRunCancel: (runId, options) => options === undefined
+    ? ipcRenderer.invoke('stability-run-cancel', runId)
+    : ipcRenderer.invoke('stability-run-cancel', runId, options),
+  // Answer a run/generation-bound liveness challenge. An ack proves the
+  // runner is alive, not that the window was stable.
+  stabilityRunLivenessAck: (acknowledgement) =>
+    ipcRenderer.invoke('stability-run-liveness-ack', acknowledgement),
   stabilityReportsList: () => ipcRenderer.invoke('stability-reports-list'),
   stabilityReportLatest: () => ipcRenderer.invoke('stability-report-latest'),
   overlayLayoutsList: () => ipcRenderer.invoke('overlay-layouts-list'),
@@ -108,6 +119,8 @@ contextBridge.exposeInMainWorld('arcPower', {
   rtssStartupGet: () => ipcRenderer.invoke('rtssStartupGet'),
   rtssStartupSet: (enabled) => ipcRenderer.invoke('rtssStartupSet', enabled),
   sysinfo: () => ipcRenderer.invoke('sysinfo:get'),
+  // Explicit one-shot read-only Intel-driver PCIe state query. Never polled.
+  pcieCheckLink: (request) => ipcRenderer.invoke('pcie:check-link', request),
   // M17d: the vendor-lane static info ({ vramBytes, computeCores } - the
   // no-Intel dashboard VRAM/Compute rows' source; honest nulls when no
   // vendor adapter resolves). No payload.
@@ -121,6 +134,24 @@ contextBridge.exposeInMainWorld('arcPower', {
   // via shell.openExternal (STRICTLY validated in ipc-core.js: https: +
   // github.com + the /YamsSE/Arc-Power path).
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  // RGB MVP: the renderer supplies only a vendor key, never a path or URL;
+  // the native seam resolves the app (or its fixed page) host-side.
+  rgbVendorStatus: (vendor) => ipcRenderer.invoke('rgb-vendor-status', vendor),
+  rgbVendorOpen: (vendor) => ipcRenderer.invoke('rgb-vendor-open', vendor),
+  // Intel A770 LE native RGB: no path/serial ever crosses the bridge;
+  // the native seam enumerates the controller host-side.
+  intelRgbStatus: () => ipcRenderer.invoke('intel-rgb-status'),
+  intelRgbSet: (payload) => ipcRenderer.invoke('intel-rgb-set', payload),
+  intelRgbEffectPlay: (payload) => ipcRenderer.invoke('intel-rgb-effect-play', payload),
+  intelRgbEffectStop: () => ipcRenderer.invoke('intel-rgb-effect-stop'),
+  intelRgbEffectStatus: () => ipcRenderer.invoke('intel-rgb-effect-status'),
+  // Intel LE RGB profiles live in Arc Power (host sidecar), never on
+  // the card; these wrappers carry names/zones only, no file paths.
+  rgbProfileList: () => ipcRenderer.invoke('rgb-profile-list'),
+  rgbProfileSave: (payload) => ipcRenderer.invoke('rgb-profile-save', payload),
+  rgbProfileRename: (payload) => ipcRenderer.invoke('rgb-profile-rename', payload),
+  rgbProfileDelete: (payload) => ipcRenderer.invoke('rgb-profile-delete', payload),
+  rgbProfileSetStartup: (payload) => ipcRenderer.invoke('rgb-profile-set-startup', payload),
   intelDriverUpdateCheck: () => ipcRenderer.invoke('intel-driver-update-check'),
   intelDriverLibrary: (kind) => ipcRenderer.invoke('intel-driver-library', kind),
   intelDriverRelease: (kind, version) => ipcRenderer.invoke('intel-driver-release', kind, version),
@@ -166,11 +197,17 @@ contextBridge.exposeInMainWorld('arcPower', {
   arcSleepStateGet: () => ipcRenderer.invoke('arc-sleep-state-get'),
   profilesExport: () => ipcRenderer.invoke('profiles-export'),
   profilesImport: (payload) => ipcRenderer.invoke('profiles-import', payload),
+  profilesExportFile: () => ipcRenderer.invoke('profiles-export-file'),
+  profilesImportFile: () => ipcRenderer.invoke('profiles-import-file'),
   // Developer-only Auto-OC gate and live-sweep journal (native host only).
   autoOcGate: () => ipcRenderer.invoke('auto-oc-gate'),
+  recoveredRetestStatus: () => ipcRenderer.invoke('recovered-retest-status'),
+  startRecoveredRetest: (request) => ipcRenderer.invoke('recovered-retest-start', request),
   autoOcJournalGet: () => ipcRenderer.invoke('auto-oc-journal-get'),
   autoOcJournalWrite: (journal) => ipcRenderer.invoke('auto-oc-journal-write', journal),
-  autoOcJournalClear: () => ipcRenderer.invoke('auto-oc-journal-clear'),
+  autoOcJournalClear: (options) => options === undefined
+    ? ipcRenderer.invoke('auto-oc-journal-clear')
+    : ipcRenderer.invoke('auto-oc-journal-clear', options),
   driverMonitorStatus: () => ipcRenderer.invoke('driver-monitor-status'),
   driverMonitorCheck: () => ipcRenderer.invoke('driver-monitor-check'),
   gamesScan: () => ipcRenderer.invoke('games-scan'),

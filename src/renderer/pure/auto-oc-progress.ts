@@ -6,12 +6,26 @@
 // of the active row, not a planned percentage.
 
 import {
+  AUTO_OC_CADENCE_MS,
   AUTO_OC_FINAL_VALIDATION_SEC,
   AUTO_OC_FINAL_VALIDATION_STEP_DOWNS,
+  AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
   AUTO_OC_VRAM_SETTLE_SEC,
+  type AutoOcOffsetStatus,
   type AutoOcStageName,
   type AutoOcStagedPlan,
 } from './auto-oc.ts';
+import { formatAutoTuningSummary } from './window-verdict.ts';
+import { stabilityTestSummary } from './stability-copy.ts';
+
+/** The final stability test's REAL request values: the shared summary line. */
+const FINAL_VALIDATION_PARAMS = {
+  durationSec: AUTO_OC_FINAL_VALIDATION_SEC,
+  loadProfile: 'autonomous' as const,
+  cadenceMs: AUTO_OC_CADENCE_MS,
+};
+/** The final stability test row's user-facing name (one workload, one name). */
+const FINAL_VALIDATION_LABEL = 'final stability test';
 
 /** Structural view of one `AutoOcRunStep` (the runner type is not imported). */
 export interface AutoOcProgressRow {
@@ -34,7 +48,9 @@ export interface AutoOcPlannedRows {
   validationRows: number;
   /** Always zero now that VRAM has one combined validation, not confirmations. */
   confirmRows: number;
-  /** Reserved reverted-tuple retests: worst case one per axis (3 x 60 s). */
+  /** Reserved reverted-tuple retests the plan shape can emit: the VRAM
+   *  escalation ladder plus the core-failure retest, or the one explicit
+   *  crash-recovery retest row. */
   retestRows: number;
   /** Reserved zero-check retests: one per PL/voltage stage that can run. */
   windowRetryRows: number;
@@ -42,9 +58,12 @@ export interface AutoOcPlannedRows {
   total: number;
 }
 
-export function autoOcPlannedRows(plan: AutoOcStagedPlan | null | undefined): AutoOcPlannedRows {
+export function autoOcPlannedRows(
+  plan: AutoOcStagedPlan | null | undefined,
+  retest = false,
+): AutoOcPlannedRows {
   if (!plan) {
-    return { stageRows: 0, validationRows: 0, confirmRows: 0, retestRows: 0, windowRetryRows: 0, total: 1 };
+    return { stageRows: 0, validationRows: 0, confirmRows: 0, retestRows: retest ? 1 : 0, windowRetryRows: 0, total: 1 };
   }
   let stageRows = 0;
   for (const stage of plan.stages) {
@@ -59,7 +78,10 @@ export function autoOcPlannedRows(plan: AutoOcStagedPlan | null | undefined): Au
   // confirmations; the no-VRAM core path still reserves its real step-downs.
   const validationRows = coreCanRun ? (vramCanRun ? 1 : 1 + AUTO_OC_FINAL_VALIDATION_STEP_DOWNS) : 0;
   const confirmRows = 0;
-  const retestRows = coreCanRun ? 3 : 0;
+  // Only rows the shape can emit: a VRAM plan reserves its escalation rungs
+  // plus the core-failure retest; a plan without VRAM emits none of them. An
+  // explicit crash-recovery retest reserves its one row.
+  const retestRows = (vramCanRun ? 3 : 0) + (retest ? 1 : 0);
   // A PL or voltage window that measures no artifact check is retested once;
   // the dial reserves that extra window up front so a retest cannot push a run
   // past 100 %.
@@ -159,6 +181,24 @@ export function autoOcStepText(resolved: number, total: number): string {
   return numerator + ' / ' + denominator + ' steps';
 }
 
+/**
+ * The denominator to DISPLAY: the planned upper bound while a run is in
+ * flight, the resolved count once the phase is terminal, so a finished run
+ * reads n / n instead of n / planned. This only changes the count text: the
+ * credit and its 99 % cap keep using the planned total, so n / n never
+ * implies success.
+ */
+export function autoOcDisplayTotal(
+  resolved: number,
+  total: number,
+  phase: string | null | undefined,
+): number {
+  if (phase === 'completed' || phase === 'failed' || phase === 'cancelled') {
+    return Math.max(1, Math.floor(finiteOrZero(resolved)));
+  }
+  return Math.floor(finiteOrZero(total));
+}
+
 export interface AutoOcPassTally {
   passed: number;
   failed: number;
@@ -215,7 +255,7 @@ export function autoOcPlannedSeconds(plan: AutoOcStagedPlan | null | undefined):
   const core = plan.stages.find((stage) => stage.stage === 'core');
   if (core && core.skipReason === null && core.steps.length > 0) {
     seconds += AUTO_OC_FINAL_VALIDATION_SEC;
-    seconds += 3 * AUTO_OC_FINAL_VALIDATION_SEC; // worst-case one retest per axis
+    seconds += autoOcPlannedRows(plan).retestRows * AUTO_OC_FINAL_VALIDATION_SEC;
   }
   return Math.round(seconds);
 }
@@ -249,7 +289,7 @@ export function autoOcRowLabelParts(
   if (!row) return null;
   if (row.chip) return { chip: row.chip, value: row.chipValue ?? row.label ?? rowValue(row) };
   if (row.label) return { chip: 'VF step', value: row.label };
-  if (row.finalValidation) return { chip: 'final validation', value: rowValue({ ...row, finalValidation: false }) };
+  if (row.finalValidation) return { chip: FINAL_VALIDATION_LABEL, value: rowValue({ ...row, finalValidation: false }) };
   if (row.stage === 'pl') return { chip: 'power limit', value: rowValue(row) };
   if (row.stage === 'voltage') return { chip: 'voltage', value: rowValue(row) };
   if (row.stage === 'vram') return { chip: 'VRAM', value: rowValue(row) };
@@ -271,7 +311,7 @@ export function autoOcProgressAriaText(
   return resolved + ' of ' + total + ' steps, ' + percent + ' percent';
 }
 
-/** A short label for the caption ("core +75 MHz", "final validation +150 MHz"). */
+/** A short label for the caption ("core +75 MHz", "final stability test +150 MHz"). */
 export function autoOcProgressRowLabel(row: AutoOcProgressRow | null | undefined): string {
   if (!row) return '';
   if (row.label) return row.label;
@@ -282,7 +322,7 @@ export function autoOcProgressRowLabel(row: AutoOcProgressRow | null | undefined
       : row.stage === 'vram'
         ? row.value + ' MHz'
         : (row.value > 0 ? '+' : '') + row.value + ' MHz';
-  if (row.finalValidation) return 'final validation ' + value;
+  if (row.finalValidation) return FINAL_VALIDATION_LABEL + ' ' + value;
   if (row.stage === 'vram') return 'VRAM ' + value;
   if (row.stage === 'pl') return 'power limit ' + value;
   if (row.stage === 'voltage') return 'voltage ' + value;
@@ -309,24 +349,43 @@ export interface AutoOcDialInput {
   refusal: string | null;
   message: string;
   status: AutoOcDialStatus | null;
+  /** Crash-recovery tri-state of the frequency-offset control. Absent keeps
+   *  the pre-recovery caption behaviour. */
+  offsetStatus?: AutoOcOffsetStatus;
 }
 
 export interface AutoOcDialState {
   tone: AutoOcProgressTone;
   head: string;
   sub: string;
+  /** Full uncapped caption text when `sub` was shortened (CD2/CD3). */
+  subDetail?: string;
 }
 
 /**
  * The caption/state matrix. State is always named in the head text, so the
- * tone colour is never the only signal.
+ * tone colour is never the only signal. The visible caption is capped at
+ * the shared 120-char summary budget; the full text rides along as
+ * `subDetail` so the render layer can offer it one keyboard activation away.
  */
 export function autoOcDialState(input: AutoOcDialInput): AutoOcDialState {
+  const state = autoOcDialStateRaw(input);
+  const sub = formatAutoTuningSummary(state.sub);
+  return sub === state.sub ? state : { ...state, sub, subDetail: state.sub };
+}
+
+function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
   const status = input.status;
   // A preflight refusal only owns the caption BEFORE a run. Once a sweep is in
   // flight or finished, the dial reports the run (the refusal still shows in
   // the preflight section).
   if (!status && !input.running) {
+    // A failed/contradicted capability read is NOT driver truth: say the
+    // control is unavailable instead of repeating "this GPU has no writable
+    // frequency offset", which only a proven unsupported read may claim.
+    if (input.offsetStatus === 'unavailable') {
+      return { tone: 'warn', head: 'Unavailable', sub: AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE };
+    }
     if (input.refusal) return { tone: 'warn', head: 'Blocked', sub: input.refusal };
     if (!input.gateEnabled && !input.preview) {
       return { tone: 'warn', head: 'Locked', sub: input.gateReason || 'Auto Tuning is locked in this build.' };
@@ -349,7 +408,11 @@ export function autoOcDialState(input: AutoOcDialInput): AutoOcDialState {
     if (row) {
       const label = autoOcProgressRowLabel(row);
       if (row.finalValidation) {
-        return { tone: 'running', head: 'Validating ' + label.replace('final validation ', ''), sub: 'Final 60 s hold' };
+        return {
+          tone: 'running',
+          head: 'Validating ' + label.replace(FINAL_VALIDATION_LABEL + ' ', ''),
+          sub: 'Final hold · ' + stabilityTestSummary(FINAL_VALIDATION_PARAMS),
+        };
       }
       if (row.state === 'applying') {
         return { tone: 'running', head: 'Applying ' + label, sub: 'Verifying the driver read-back' };

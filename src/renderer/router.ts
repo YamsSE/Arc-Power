@@ -15,6 +15,7 @@ import type {
   TelemetrySample,
   VendorDeviceInfo,
 } from './types.ts';
+import type { RgbZonesState } from './pure/rgb-support.ts';
 
 // M6: the old #/overlay page (the Overlay Settings page) MOVED into the
 // Monitoring page as a sub-view in M9 - the PageId is gone; the old hash
@@ -22,12 +23,12 @@ import type {
 // Page registration order is stable; Driver Library remains a routed page but
 // is launched from the Intel GPU card instead of occupying a sidebar slot.
 // Settings stays in the footer and is not part of the main navigation list.
-export type PageId = 'dashboard' | 'tuning' | 'graphics' | 'arc-sleep' | 'recording' | 'monitoring' | 'profiles' | 'tweaks' | 'driver-library' | 'settings';
+export type PageId = 'dashboard' | 'tuning' | 'graphics' | 'arc-sleep' | 'recording' | 'monitoring' | 'profiles' | 'tweaks' | 'driver-library' | 'rgb' | 'settings';
 
 // M6-amd1/M9: the former Overlay tab was removed from the sidebar; its
 // settings now live inside Monitoring's Overlay view.
 // Settings remains in the footer. The sidebar renderer omits Driver Library.
-export const PAGE_IDS: PageId[] = ['dashboard', 'tuning', 'graphics', 'arc-sleep', 'recording', 'monitoring', 'profiles', 'tweaks', 'driver-library', 'settings'];
+export const PAGE_IDS: PageId[] = ['dashboard', 'tuning', 'graphics', 'arc-sleep', 'recording', 'monitoring', 'profiles', 'tweaks', 'driver-library', 'rgb', 'settings'];
 
 export const NAV_LABELS: Record<PageId, string> = {
   dashboard: 'Dashboard',
@@ -42,6 +43,7 @@ export const NAV_LABELS: Record<PageId, string> = {
   profiles: 'Profiles',
   tweaks: 'Tweaks',
   'driver-library': 'Driver Library',
+  rgb: 'RGB',
   // M4-D: the Settings tab (Start with Windows / Start minimized / About).
   settings: 'Settings',
 };
@@ -136,6 +138,15 @@ export interface AppState {
   latestSamples: Record<string, TelemetrySample>;
   /** M3-A: the last OC apply outcome (dashboard "OC working" health row). */
   lastApply: LastApply | null;
+  /** Intel LE RGB startup outcome for this launch (per-launch memory
+   *  only): `failed` renders the page failure line until the next
+   *  successful manual Apply/Play; `applied` carries the zones the
+   *  boot send/stream acknowledged so the page seeds its acked state
+   *  honestly (never claims applied from staged defaults). */
+  rgbStartupResult:
+    | { status: 'failed'; profileName: string; effect: boolean; at: number }
+    | { status: 'applied'; profileName: string; effect: boolean; zones: RgbZonesState; at: number }
+    | null;
   /** Display-driver registry date ("7-5-2026") from the driver-info IPC. */
   driverDate: string | null;
   /** M2C-B B3: app version for the header line (app:version IPC). */
@@ -202,6 +213,7 @@ const INITIAL: AppState = {
   latestSample: null,
   latestSamples: {},
   lastApply: null,
+  rgbStartupResult: null,
   driverDate: null,
   appVersion: '0.0.0',
   buildCommit: 'unknown',

@@ -12,6 +12,7 @@ import type { AppState, Page, PageContext } from '../router.ts';
 import { dashboardNeedsFullRender } from '../pure/status.ts';
 import type { DashboardSig } from '../pure/status.ts';
 import { buildDeviceSelect } from '../components/device-select.ts';
+import { pageHero, gpuFocusSide } from '../components/page-hero.ts';
 import { decodeDriverVersion, shaderUnits } from '../pure/driver.ts';
 import { cpuCardRows, cpuClockDisplay, isRealGpuController, rebarState, vramRowValue } from '../pure/sysinfo.ts';
 import { formatGpuMemoryGb } from '../pure/gpu-memory.ts';
@@ -26,11 +27,19 @@ import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../compo
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
-import type { GameCatalogEntry, GameSession, TelemetrySample } from '../types.ts';
+import type { GameCatalogEntry, GameSession, PcieCheckReply, PcieCheckRequest, TelemetrySample } from '../types.ts';
 import { formatSessionEnded, formatSessionSummary, resolveSessionGame, selectLastSession } from '../pure/game-session.ts';
 import { gameArtworkModel } from '../pure/game-artwork.ts';
 import { TELEMETRY_HISTORY_POINTS, TELEMETRY_PULSE_COLORS } from '../pure/telemetry-visuals.ts';
-import { dashboardSparklinePaths, nearestDashboardTelemetryPoint } from '../pure/dashboard-telemetry-graph.ts';
+import { dashboardSharedStartIndex, dashboardSparklinePaths, dashboardTelemetryPointAt } from '../pure/dashboard-telemetry-graph.ts';
+import type { DashboardSparklineSummary } from '../pure/dashboard-telemetry-graph.ts';
+import { rgbIconVisibleFor } from '../pure/rgb-support.ts';
+import {
+  formatPcieDriverLink, formatPcieLink, normalizePcieDriverReply, pcieDriverEligible,
+  pcieDriverLinkFromReply, pcieDriverLinkTooltip, pcieDriverRequestForDevice,
+  pcieLinkLookupForIdentity, pcieLinkTooltip, pcieUnknownText,
+  type PcieDriverLink, type PcieLookup,
+} from '../pure/pcie-link.ts';
 
 /** M4-D2 (§6): the "Cores / clock" bundled row's LIVE half - the current
  *  CPU frequency from the telemetry tick, ALWAYS in GHz with 1 decimal
@@ -72,6 +81,67 @@ function clearIntelDriverNotices(): void {
   intelDriverNoticeNodes.clear();
 }
 const loadIntelDriverCheck = createIntelDriverCheckLoader(() => api.intelDriverUpdateCheck());
+
+// One-shot Intel-driver PCIe fallback. Exactly ONE automatic invoke per app
+// session (this module-level flag survives Dashboard remounts), no button,
+// no timers and no polling. The OS snapshot keeps priority; the driver reply
+// is only shown when the OS snapshot has no validated link.
+type PcieDriverSession = {
+  attempted: boolean;
+  deviceKey: string | null;
+  link: PcieDriverLink | null;
+};
+const pcieDriverSession: PcieDriverSession = { attempted: false, deviceKey: null, link: null };
+let pcieDriverContainer: HTMLElement | null = null;
+let pcieDriverContext: PageContext | null = null;
+
+function maybeStartPcieDriverCheck(devices: AppState['devices']): void {
+  if (pcieDriverSession.attempted) return;
+  for (const device of devices) {
+    if (!pcieDriverEligible(device)) continue;
+    const request = pcieDriverRequestForDevice(device, 1);
+    if (!request) continue;
+    pcieDriverSession.attempted = true;
+    pcieDriverSession.deviceKey = request.deviceKey;
+    void runPcieDriverCheck(request);
+    return;
+  }
+}
+
+async function runPcieDriverCheck(request: PcieCheckRequest): Promise<void> {
+  try {
+    const reply: PcieCheckReply = await api.pcieCheckLink(request);
+    const normalized = normalizePcieDriverReply(reply, request);
+    const link = pcieDriverLinkFromReply(normalized);
+    if (!link) return; // honest unknown display remains
+    pcieDriverSession.link = link;
+    refreshPcieDriverPill();
+  } catch {
+    // One-shot: a failed or invalid read never retries and never fabricates.
+  }
+}
+
+function refreshPcieDriverPill(): void {
+  const container = pcieDriverContainer;
+  const ctx = pcieDriverContext;
+  const deviceKey = pcieDriverSession.deviceKey;
+  if (!container || !container.isConnected || !ctx || !deviceKey) return;
+  const state = ctx.store.get();
+  const device = state.devices.find((candidate) => dashboardDeviceKey(candidate) === deviceKey);
+  if (!device) return;
+  const lookup = pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers);
+  for (const card of container.querySelectorAll<HTMLElement>('.device-card[data-device-key]')) {
+    if (card.dataset.deviceKey !== deviceKey) continue;
+    const value = card.querySelector<HTMLElement>('.kv[data-label="VRAM"] .dashboard-vram-value');
+    if (!value) continue;
+    const existing = card.querySelector<HTMLElement>('.kv[data-label="VRAM"] .pcie-pill');
+    const next = pciePill(lookup, device.integrated === true, deviceKey);
+    if (existing && next) existing.replaceWith(next);
+    else if (existing) existing.remove();
+    else if (next) value.append(next);
+  }
+}
+
 type IntelDownloadStatus = { downloaded: boolean; sizeBytes: number | null };
 type IntelDashboardApi = {
   intelDriverDownloadStatus(kind: IntelDriverKind, version: string): Promise<IntelDownloadStatus>;
@@ -171,14 +241,26 @@ function renderIntelDriverNotice(key: string, check: IntelDriverUpdateCheck): vo
 }
 type DashboardPulseLane = {
   key: string;
+  gpuLabel: string;
   vramCapacityGiB: number | null;
   history: TelemetrySample[];
+  selectedMetric: DashboardPulseId;
   valueNodes: Map<DashboardPulseId, HTMLElement>;
+  railValueNodes: Map<DashboardPulseId, HTMLElement>;
   pathNodes: Map<DashboardPulseId, SVGPathElement>;
   areaPathNodes: Map<DashboardPulseId, SVGPathElement>;
-  hoverNodes: Map<DashboardPulseId, { surface: HTMLElement; crosshair: HTMLElement; tooltip: HTMLElement }>;
+  hoverNodes: Map<DashboardPulseId, { surface: HTMLElement; crosshair: HTMLElement; tooltip: HTMLElement; ratio: number | null }>;
   rangeMinNodes: Map<DashboardPulseId, HTMLElement>;
   rangeMaxNodes: Map<DashboardPulseId, HTMLElement>;
+  surfaceNodes: Map<DashboardPulseId, HTMLElement>;
+  svgNodes: Map<DashboardPulseId, SVGElement>;
+  emptyNodes: Map<DashboardPulseId, HTMLElement>;
+  gapBandNodes: Map<DashboardPulseId, HTMLElement[]>;
+  trailingBandNodes: Map<DashboardPulseId, HTMLElement>;
+  trailingDelimiterNodes: Map<DashboardPulseId, HTMLElement>;
+  dotNodes: Map<DashboardPulseId, HTMLElement[]>;
+  statusNodes: Map<DashboardPulseId, HTMLElement>;
+  labelCache: Map<DashboardPulseId, string>;
 };
 const dashboardPulseLanes = new Map<string, DashboardPulseLane>();
 function dashboardDeviceKey(device: { id: number; deviceKey?: string; pciVendorId: string; pciDeviceId: string; bdf: { bus: number; device: number; function: number } }): string {
@@ -224,14 +306,26 @@ function pulseLaneFor(key: string): DashboardPulseLane {
   if (existing) return existing;
   const created: DashboardPulseLane = {
     key,
+    gpuLabel: '',
     vramCapacityGiB: null,
     history: [],
+    selectedMetric: 'gpu-util',
     valueNodes: new Map(),
+    railValueNodes: new Map(),
     pathNodes: new Map(),
     areaPathNodes: new Map(),
     hoverNodes: new Map(),
     rangeMinNodes: new Map(),
     rangeMaxNodes: new Map(),
+    surfaceNodes: new Map(),
+    svgNodes: new Map(),
+    emptyNodes: new Map(),
+    gapBandNodes: new Map(),
+    trailingBandNodes: new Map(),
+    trailingDelimiterNodes: new Map(),
+    dotNodes: new Map(),
+    statusNodes: new Map(),
+    labelCache: new Map(),
   };
   dashboardPulseLanes.set(key, created);
   return created;
@@ -267,7 +361,7 @@ function pulseHoverValue(id: DashboardPulseId, value: number): string {
   return id === 'power' || id === 'vram' ? value.toFixed(1) : String(Math.round(value));
 }
 
-function pulseGraphPoints(lane: DashboardPulseLane, id: DashboardPulseId): Array<{ t: number; value: number | undefined }> {
+function pulseGraphPoints(lane: DashboardPulseLane, id: DashboardPulseId): Array<{ t: number; value: number | null | undefined }> {
   return lane.history
     .map((sample) => ({ t: sample.t, value: pulseSampleValue(id, sample) }))
 }
@@ -283,11 +377,92 @@ function pulseGraphRange(lane: DashboardPulseLane, id: DashboardPulseId): { min:
   };
 }
 
-function updatePulsePath(lane: DashboardPulseLane, id: DashboardPulseId): void {
+/** One-sentence accessible summary of a lane's missing-data state. */
+function sparklineStateSentence(summary: DashboardSparklineSummary): string {
+  if (summary.total === 0) return 'no data yet';
+  if (summary.finiteCount === 0) return 'no data';
+  if (summary.total === 1 && summary.finiteCount === 1) return 'one sample';
+  const parts = [`${summary.finiteCount} of ${summary.total} samples`];
+  if (summary.hasLeadingMissing) parts.push('missing at start');
+  if (summary.hasInternalGap) parts.push('gaps in middle');
+  if (summary.hasTrailingMissing) parts.push('missing at end');
+  return parts.join(', ');
+}
+
+/** Internal missing runs of at least 2 samples, as inclusive index ranges. */
+function internalSparklineGapRuns(points: readonly { value: number | null | undefined }[]): Array<{ start: number; end: number }> {
+  const runs: Array<{ start: number; end: number }> = [];
+  let first = -1;
+  let last = -1;
+  for (let index = 0; index < points.length; index++) {
+    const value = points[index].value;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (first < 0) first = index;
+      last = index;
+    }
+  }
+  if (first < 0) return runs;
+  let runStart: number | null = null;
+  for (let index = first; index <= last; index++) {
+    const value = points[index].value;
+    const missing = typeof value !== 'number' || !Number.isFinite(value);
+    if (missing && runStart === null) runStart = index;
+    if (!missing && runStart !== null) {
+      if (index - runStart >= 2) runs.push({ start: runStart, end: index - 1 });
+      runStart = null;
+    }
+  }
+  // A 1-sample gap immediately preceding an isolated singleton segment is
+  // hatched too (width of one sample slot), so the lone reading reads as
+  // separated rather than connected to its predecessor.
+  for (const index of sparklineSingletonIndexes(points)) {
+    if (index > 0) {
+      const before = points[index - 1].value;
+      const beforeMissing = typeof before !== 'number' || !Number.isFinite(before);
+      const twoBefore = index >= 2 ? points[index - 2].value : undefined;
+      // Genuinely internal only: a finite sample must precede the 1-gap.
+      // A leading missing sample (no finite before it) is never hatched.
+      const runIsSingle = index >= 2 && typeof twoBefore === 'number' && Number.isFinite(twoBefore);
+      if (beforeMissing && runIsSingle && !runs.some((run) => run.start <= index - 1 && index - 1 <= run.end)) {
+        runs.push({ start: index - 1, end: index - 1 });
+      }
+    }
+  }
+  return runs.sort((a, b) => a.start - b.start);
+}
+
+/** Indexes of isolated finite samples (segments of length 1) on shown points. */
+function sparklineSingletonIndexes(points: readonly { value: number | null | undefined }[]): number[] {
+  const indexes: number[] = [];
+  const finiteAt = (index: number): boolean => {
+    const value = points[index]?.value;
+    return typeof value === 'number' && Number.isFinite(value);
+  };
+  for (let index = 0; index < points.length; index++) {
+    if (finiteAt(index) && !finiteAt(index - 1) && !finiteAt(index + 1)) indexes.push(index);
+  }
+  return indexes;
+}
+
+/**
+ * Per-lane displayed series: every metric sliced from the shared start
+ * (first index where all eligible sensors are finite). View-only; the
+ * lane history itself is never mutated.
+ */
+function laneDisplaySeries(lane: DashboardPulseLane): { viewStart: number; byId: Map<DashboardPulseId, Array<{ t: number; value: number | null | undefined }>> } {
+  const series = DASHBOARD_PULSE.map((metric) => pulseGraphPoints(lane, metric.id));
+  const viewStart = dashboardSharedStartIndex(series);
+  const byId = new Map<DashboardPulseId, Array<{ t: number; value: number | null | undefined }>>();
+  DASHBOARD_PULSE.forEach((metric, index) => {
+    byId.set(metric.id, series[index].slice(viewStart));
+  });
+  return { viewStart, byId };
+}
+
+function updatePulsePath(lane: DashboardPulseLane, id: DashboardPulseId, label: string, points: Array<{ t: number; value: number | null | undefined }>): void {
   const path = lane.pathNodes.get(id);
   const area = lane.areaPathNodes.get(id);
   if (!path) return;
-  const points = pulseGraphPoints(lane, id);
   const graphRange = pulseGraphRange(lane, id);
   const minNode = lane.rangeMinNodes.get(id);
   const maxNode = lane.rangeMaxNodes.get(id);
@@ -296,21 +471,144 @@ function updatePulsePath(lane: DashboardPulseLane, id: DashboardPulseId): void {
   const paths = dashboardSparklinePaths(points, graphRange.min, graphRange.max);
   path.setAttribute('d', paths.line);
   if (area) area.setAttribute('d', paths.area);
+  const { summary } = paths;
+  const surface = lane.surfaceNodes.get(id);
+  if (surface) surface.dataset.sparklineState = summary.state;
+  const emptyNode = lane.emptyNodes.get(id);
+  if (emptyNode) {
+    const showEmpty = summary.state === 'no-data';
+    emptyNode.hidden = !showEmpty;
+    if (showEmpty) emptyNode.textContent = summary.total === 0 ? 'Waiting for samples\u2026' : 'No data';
+  }
+  const bands = lane.gapBandNodes.get(id) ?? [];
+  const runs = summary.hasInternalGap ? internalSparklineGapRuns(points) : [];
+  bands.forEach((band, bandIndex) => {
+    const run = runs[bandIndex];
+    if (!run) {
+      band.hidden = true;
+      return;
+    }
+    const denom = Math.max(1, points.length - 1);
+    band.hidden = false;
+    band.style.left = `${(run.start / denom) * 100}%`;
+    // At least one displayed slot wide, so a 1-sample internal gap (start
+    // === end) still renders a visible hatch instead of a zero-width band.
+    band.style.width = `${(Math.max(1, run.end - run.start) / denom) * 100}%`;
+  });
+  // Trailing missing run: hatch flush to the right edge plus a dashed
+  // delimiter at the last finite x. Never for all-missing lanes.
+  const trailingBand = lane.trailingBandNodes.get(id);
+  const trailingDelimiter = lane.trailingDelimiterNodes.get(id);
+  const denom = points.length - 1;
+  const hasTrailing = summary.finiteCount > 0 && summary.lastFiniteIndex !== null && denom > 0 && summary.lastFiniteIndex < denom;
+  if (trailingBand) {
+    trailingBand.hidden = !hasTrailing;
+    if (hasTrailing) {
+      const lastFinite = summary.lastFiniteIndex!;
+      trailingBand.style.left = (lastFinite / denom) * 100 + '%';
+      trailingBand.style.width = ((denom - lastFinite) / denom) * 100 + '%';
+    }
+  }
+  if (trailingDelimiter) {
+    trailingDelimiter.hidden = !hasTrailing;
+    if (hasTrailing) trailingDelimiter.style.left = (summary.lastFiniteIndex! / denom) * 100 + '%';
+  }
+  // Solid dots on isolated singleton samples (in addition to their dash),
+  // clamped fully inside at both edges; the trailing singleton keeps a
+  // pool slot when singletons overflow the pool.
+  const dots = lane.dotNodes.get(id) ?? [];
+  const singletonIndexes = sparklineSingletonIndexes(points);
+  const chosenSingletons = singletonIndexes.length <= dots.length
+    ? singletonIndexes
+    : [...singletonIndexes.slice(0, Math.max(0, dots.length - 1)), singletonIndexes[singletonIndexes.length - 1]];
+  dots.forEach((dot, dotIndex) => {
+    const sampleIndex = chosenSingletons[dotIndex];
+    if (sampleIndex === undefined) {
+      dot.hidden = true;
+      return;
+    }
+    const value = points[sampleIndex].value as number;
+    const valueSpan = Math.max(0.001, graphRange.max - graphRange.min);
+    const yView = Math.max(4, Math.min(34, 34 - ((value - graphRange.min) / valueSpan) * 30));
+    const xRatio = points.length <= 1 ? 0.5 : sampleIndex / (points.length - 1);
+    dot.hidden = false;
+    dot.style.left = xRatio * 100 + '%';
+    dot.style.top = (yView / 40) * 100 + '%';
+    dot.style.transform = xRatio >= 1 ? 'translate(-100%, -50%)' : xRatio <= 0 ? 'translate(0, -50%)' : 'translate(-50%, -50%)';
+  });
+  const sentence = sparklineStateSentence(summary);
+  const fullLabel = `${lane.gpuLabel} ${label} history: ${sentence}`;
+  if (lane.labelCache.get(id) !== fullLabel) {
+    lane.labelCache.set(id, fullLabel);
+    lane.svgNodes.get(id)?.setAttribute('aria-label', fullLabel);
+    const statusNode = lane.statusNodes.get(id);
+    if (statusNode) statusNode.textContent = sentence;
+  }
+}
+
+/**
+ * Recompute one metric's hover readout from its retained pointer ratio
+ * against the CURRENT lane samples. Called on pointermove and on every lane
+ * update, so a stationary pointer tracks finite -> missing -> finite
+ * transitions (and all-missing histories) instead of retaining a stale
+ * reading. A null ratio (pointer away) hides both elements.
+ */
+function renderPulseHover(lane: DashboardPulseLane, id: DashboardPulseId, shownPoints?: Array<{ t: number; value: number | null | undefined }>): void {
+  const hover = lane.hoverNodes.get(id);
+  if (!hover) return;
+  const { crosshair, tooltip, ratio } = hover;
+  const metric = DASHBOARD_PULSE.find((entry) => entry.id === id);
+  const points = shownPoints ?? (metric ? laneDisplaySeries(lane).byId.get(id) ?? [] : []);
+  if (!metric || ratio === null || points.length === 0) {
+    crosshair.hidden = true;
+    tooltip.hidden = true;
+    return;
+  }
+  // Exact-index hover: a gap never borrows a neighbouring sample's value.
+  const point = dashboardTelemetryPointAt(points, ratio);
+  if (!point) {
+    crosshair.style.left = `${ratio * 100}%`;
+    crosshair.hidden = false;
+    tooltip.textContent = 'No data';
+    tooltip.style.left = `${ratio * 100}%`;
+    tooltip.style.transform = ratio >= .5 ? 'translateX(-100%)' : 'none';
+    tooltip.hidden = false;
+    return;
+  }
+  const exactIndex = points.indexOf(point);
+  const snappedRatio = points.length <= 1 ? .5 : exactIndex / (points.length - 1);
+  crosshair.style.left = `${snappedRatio * 100}%`;
+  crosshair.hidden = false;
+  tooltip.textContent = `${pulseHoverValue(id, point.value!)} ${metric.unit}`;
+  tooltip.style.left = `${snappedRatio * 100}%`;
+  // Keep the readout on the same side as the cursor until it crosses the
+  // graph midpoint, then flip it left so the value remains beside the
+  // hovered point instead of lagging behind it.
+  // At the right edge the tooltip steps clear of the dot/crosshair.
+  tooltip.style.transform = snappedRatio >= 1 ? 'translateX(calc(-100% - 8px))' : snappedRatio >= .5 ? 'translateX(-100%)' : 'none';
+  tooltip.hidden = false;
 }
 
 function updatePulseLane(lane: DashboardPulseLane, sample: TelemetrySample | null): void {
   rememberDashboardSample(lane, sample);
+  const display = laneDisplaySeries(lane);
   for (const metric of DASHBOARD_PULSE) {
+    const displayValue = pulseDisplayValue(metric.id, sample);
+    const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;
+    const unknown = typeof latest !== 'number' || !Number.isFinite(latest);
     const valueNode = lane.valueNodes.get(metric.id);
-    if (valueNode) valueNode.textContent = pulseDisplayValue(metric.id, sample);
-    if (!nearestDashboardTelemetryPoint(pulseGraphPoints(lane, metric.id), 0.5)) {
-      const hover = lane.hoverNodes.get(metric.id);
-      if (hover) {
-        hover.crosshair.hidden = true;
-        hover.tooltip.hidden = true;
-      }
+    if (valueNode) {
+      valueNode.textContent = displayValue;
+      valueNode.classList.toggle('text-unknown', unknown);
     }
-    updatePulsePath(lane, metric.id);
+    const railValueNode = lane.railValueNodes.get(metric.id);
+    if (railValueNode) {
+      railValueNode.textContent = displayValue;
+      railValueNode.classList.toggle('text-unknown', unknown);
+    }
+    const shownPoints = display.byId.get(metric.id) ?? [];
+    updatePulsePath(lane, metric.id, metric.label, shownPoints);
+    renderPulseHover(lane, metric.id, shownPoints);
   }
 }
 
@@ -356,12 +654,27 @@ function pulseLaneElement(
   vramCapacityGiB: number | null,
 ): HTMLElement {
   lane.vramCapacityGiB = vramCapacityGiB;
+  lane.gpuLabel = gpuLabel;
   lane.valueNodes.clear();
+  lane.railValueNodes.clear();
   lane.pathNodes.clear();
   lane.areaPathNodes.clear();
   lane.hoverNodes.clear();
   lane.rangeMinNodes.clear();
   lane.rangeMaxNodes.clear();
+  lane.surfaceNodes.clear();
+  lane.svgNodes.clear();
+  lane.emptyNodes.clear();
+  lane.gapBandNodes.clear();
+  lane.trailingBandNodes.clear();
+  lane.trailingDelimiterNodes.clear();
+  lane.dotNodes.clear();
+  lane.statusNodes.clear();
+  lane.labelCache.clear();
+  const selectedMetric: DashboardPulseId = DASHBOARD_PULSE.some((metric) => metric.id === lane.selectedMetric)
+    ? lane.selectedMetric
+    : 'gpu-util';
+  lane.selectedMetric = selectedMetric;
   const pulseCards = DASHBOARD_PULSE.map((metric) => {
     const area = svgEl('path', {
       class: 'dashboard-sparkline-area',
@@ -401,40 +714,39 @@ function pulseLaneElement(
       el('span', { class: 'dashboard-sparkline-grid-line dashboard-sparkline-grid-three-quarter' }),
     ]);
     const crosshair = el('span', { class: 'dashboard-sparkline-crosshair', hidden: true, 'aria-hidden': 'true' });
-    const tooltip = el('span', { class: 'dashboard-sparkline-tooltip', hidden: true, role: 'status' });
+    const tooltip = el('span', { class: 'dashboard-sparkline-tooltip', hidden: true });
+    // Pre-created once per metric render (never per tick): gap-band pool for
+    // internal missing runs, the no-data label, and a visually-hidden status
+    // span mirrored from the cached accessible sentence.
+    const gapBands = Array.from({ length: 6 }, () => el('span', { class: 'dashboard-sparkline-gap', hidden: true, 'aria-hidden': 'true' }));
+    const trailingBand = el('span', { class: 'dashboard-sparkline-gap dashboard-sparkline-trailing', hidden: true, 'aria-hidden': 'true' });
+    const trailingDelimiter = el('span', { class: 'dashboard-sparkline-trailing-delimiter', hidden: true, 'aria-hidden': 'true' });
+    const singletonDots = Array.from({ length: 6 }, () => el('span', { class: 'dashboard-sparkline-dot', hidden: true, 'aria-hidden': 'true' }));
+    const emptyLabel = el('span', { class: 'dashboard-sparkline-empty', hidden: true, 'aria-hidden': 'true' });
+    const statusNode = el('span', { class: 'dashboard-sparkline-status', 'aria-hidden': 'true' });
     const surface = el('div', { class: 'dashboard-sparkline-surface', 'aria-label': `${gpuLabel} ${metric.label} plot` }, [
       grid,
+      ...gapBands,
+      trailingBand,
       svg,
+      ...singletonDots,
+      trailingDelimiter,
+      emptyLabel,
+      statusNode,
       crosshair,
       tooltip,
     ]);
     surface.addEventListener('pointermove', (event) => {
-      const points = pulseGraphPoints(lane, metric.id);
+      const hover = lane.hoverNodes.get(metric.id);
+      if (!hover) return;
       const rect = surface.getBoundingClientRect();
-      if (lane.history.length === 0) {
-        crosshair.hidden = true;
-        tooltip.hidden = true;
-        return;
-      }
       if (rect.width <= 0) return;
-      const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-      const point = nearestDashboardTelemetryPoint(points, ratio);
-      if (!point) {
-        crosshair.hidden = true;
-        tooltip.hidden = true;
-        return;
-      }
-      crosshair.style.left = `${ratio * 100}%`;
-      crosshair.hidden = false;
-      tooltip.textContent = `${pulseHoverValue(metric.id, point.value!)} ${metric.unit}`;
-      tooltip.style.left = `${ratio * 100}%`;
-      // Keep the readout on the same side as the cursor until it crosses the
-      // graph midpoint, then flip it left so the value remains beside the
-      // hovered point instead of lagging behind it.
-      tooltip.style.transform = ratio >= .5 ? 'translateX(-100%)' : 'none';
-      tooltip.hidden = false;
+      hover.ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      renderPulseHover(lane, metric.id);
     });
     surface.addEventListener('pointerleave', () => {
+      const hover = lane.hoverNodes.get(metric.id);
+      if (hover) hover.ratio = null;
       crosshair.hidden = true;
       tooltip.hidden = true;
     });
@@ -442,7 +754,15 @@ function pulseLaneElement(
     lane.valueNodes.set(metric.id, valueNode);
     lane.pathNodes.set(metric.id, path);
     lane.areaPathNodes.set(metric.id, area);
-    lane.hoverNodes.set(metric.id, { surface, crosshair, tooltip });
+    lane.hoverNodes.set(metric.id, { surface, crosshair, tooltip, ratio: null });
+    lane.surfaceNodes.set(metric.id, surface);
+    lane.svgNodes.set(metric.id, svg);
+    lane.emptyNodes.set(metric.id, emptyLabel);
+    lane.gapBandNodes.set(metric.id, gapBands);
+    lane.trailingBandNodes.set(metric.id, trailingBand);
+    lane.trailingDelimiterNodes.set(metric.id, trailingDelimiter);
+    lane.dotNodes.set(metric.id, singletonDots);
+    lane.statusNodes.set(metric.id, statusNode);
     const rangeMinNode = el('strong', { text: '—' });
     const rangeMaxNode = el('strong', { text: '—' });
     lane.rangeMinNodes.set(metric.id, rangeMinNode);
@@ -451,7 +771,7 @@ function pulseLaneElement(
       el('span', {}, [el('span', { class: 'dashboard-sparkline-range-label', text: 'Min' }), rangeMinNode]),
       el('span', {}, [el('span', { class: 'dashboard-sparkline-range-label', text: 'Max' }), rangeMaxNode]),
     ]);
-    return el('div', { class: 'dashboard-pulse-metric', dataset: { pulseMetric: metric.id } }, [
+    const metricEl = el('div', { class: 'dashboard-pulse-metric', dataset: { pulseMetric: metric.id } }, [
       el('div', { class: 'dashboard-pulse-metric-head' }, [
         el('span', { class: 'dashboard-pulse-label', text: metric.label }),
         el('span', { class: 'dashboard-pulse-inline-value' }, [valueNode, el('span', { class: 'dashboard-pulse-unit', text: metric.unit })]),
@@ -459,7 +779,44 @@ function pulseLaneElement(
       surface,
       range,
     ]);
+    metricEl.hidden = metric.id !== selectedMetric;
+    return metricEl;
   });
+  // Option I: the rail buttons mirror each metric's live value and switch
+  // which single graph is visible. Hidden metrics stay mounted so their
+  // sparkline paths and hover state keep updating in place.
+  function selectPulseMetric(index: number): void {
+    const metric = DASHBOARD_PULSE[index];
+    if (!metric) return;
+    lane.selectedMetric = metric.id;
+    railButtons.forEach((button, buttonIndex) => button.setAttribute('aria-pressed', String(buttonIndex === index)));
+    pulseCards.forEach((card, cardIndex) => { card.hidden = cardIndex !== index; });
+  }
+  const railButtons = DASHBOARD_PULSE.map((metric, index) => {
+    const latest = sample ? pulseSampleValue(metric.id, sample) : undefined;
+    const railValueNode = el('strong', { class: 'dashboard-pulse-rail-value', text: pulseDisplayValue(metric.id, sample) });
+    railValueNode.classList.toggle('text-unknown', typeof latest !== 'number' || !Number.isFinite(latest));
+    lane.railValueNodes.set(metric.id, railValueNode);
+    return el('button', {
+      class: 'dashboard-pulse-rail-button',
+      type: 'button',
+      dataset: { pulseMetric: metric.id },
+      'aria-pressed': metric.id === selectedMetric ? 'true' : 'false',
+      onClick: () => selectPulseMetric(index),
+    }, [
+      el('span', { class: 'dashboard-pulse-rail-dot', 'aria-hidden': 'true' }),
+      el('span', { class: 'dashboard-pulse-rail-label', text: metric.label }),
+      el('span', { class: 'dashboard-pulse-rail-measure' }, [
+        railValueNode,
+        el('span', { class: 'dashboard-pulse-rail-unit', text: metric.unit }),
+      ]),
+    ]);
+  });
+  const metricRail = el('div', {
+    class: 'dashboard-pulse-rail',
+    role: 'group',
+    'aria-label': `${gpuLabel} metrics`,
+  }, railButtons);
   const retailArt = dashboardRetailArt(retailVariant, `${gpuLabel} ${retailVariant} GPU artwork`);
   const retailAsset = gpuRetailAsset
     ? el('img', {
@@ -486,7 +843,7 @@ function pulseLaneElement(
   return el('section', { class: 'dashboard-pulse-lane', dataset: { deviceKey: lane.key } }, [
     el('div', { class: 'dashboard-pulse-hud' }, [
       visualColumn,
-      el('div', { class: 'dashboard-pulse-grid' }, pulseCards),
+      el('div', { class: 'dashboard-pulse-grid' }, [metricRail, ...pulseCards]),
     ]),
   ]);
 }
@@ -579,6 +936,18 @@ function updateDashboardPulse(ctx: PageContext): void {
   );
 }
 
+/** RGB entry point: rendered only on Intel Arc A770 LE cards
+ *  (rgbIconVisibleFor gate at both call sites), routed to that card's
+ *  RGB page. Deliberately outside the Intel-only driverRow above. */
+function rgbLaunchButton(deviceId: number): HTMLElement {
+  return el('button', {
+    class: 'rgb-launch', type: 'button', title: 'RGB lighting', 'aria-label': 'RGB lighting',
+    onClick: () => { window.location.hash = '#/rgb?deviceId=' + encodeURIComponent(String(deviceId)); },
+  }, [
+    el('span', { class: 'sidebar-icon sidebar-icon-rgb', 'aria-hidden': 'true' }),
+  ]);
+}
+
 function dashboardGpuCard(device: AppState['devices'][number], index: number, total: number, state: AppState, visible = true): HTMLElement {
   const displayName = dashboardGpuDisplayName(device);
   const sample = dashboardSampleFor(state, device);
@@ -626,9 +995,15 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
         el('h2', { class: 'card-title', text: gpuSectionLabel(index, total) }),
         hardwareIcon(gpuIconPath(gpuIconKeyOf(device.name, device.gpuVendor, device)), `${displayName} icon`, 'gpu'),
       ]),
+      ...(rgbIconVisibleFor(device) ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
     ]),
     el('div', { class: 'card-body kv-grid' }, [
-      el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: displayName })]),
+      // ONE direct value span: the supporting-grid rule places every direct
+      // span of a .kv row in the same grid cell. The GPU row is the name only;
+      // the PCIe pill lives in the VRAM row.
+      el('div', { class: 'kv', 'data-label': 'GPU' }, [
+        el('span', { class: 'kv-gpu-name', text: displayName }),
+      ]),
       ...(driverRow ? [driverRow] : []),
       el('div', { class: 'kv', 'data-label': 'Board Partner' }, [el('span', {
         class: aib ? undefined : 'text-unknown',
@@ -648,14 +1023,50 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       })]),
       el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
         el('span', { text: vramRowValue(device.vramBytes, device.memType) }),
-        el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
         el('span', { class: `chip rebar-pill rebar-pill-compact status-${rebar.level}`, text: rebar.label, title: rebar.title }),
+        pciePill(pcieLinkLookupForIdentity(device, state.sysinfo?.videoControllers), device.integrated === true, dashboardDeviceKey(device)),
       ])]),
       ...(sharedMemoryBytesOf(device, null) !== null
         ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(device, null))} GB` })])]
         : []),
     ]),
   ]);
+}
+
+type PciePillModel = {
+  state: 'known' | 'unknown';
+  text: string;
+  tooltip: string;
+};
+
+/** Shared PCIe pill model for both GPU card branches and the in-place driver
+ *  refresh. Priority: a validated OS-snapshot link, then the one-shot driver
+ *  reply's current link (source only in the tooltip; maximum never shown),
+ *  then the neutral unknown pill. A proven integrated GPU omits the unknown
+ *  pill but still shows a validated known link. Nothing is fabricated. */
+function pciePillModel(lookup: PcieLookup, integrated: boolean, deviceKey: string | null = null): PciePillModel | null {
+  const osText = formatPcieLink(lookup.link);
+  if (osText) {
+    return { state: 'known', text: osText, tooltip: pcieLinkTooltip(lookup.link) ?? osText };
+  }
+  if (deviceKey !== null && pcieDriverSession.deviceKey === deviceKey && pcieDriverSession.link) {
+    const driverText = formatPcieDriverLink(pcieDriverSession.link);
+    if (driverText) {
+      return { state: 'known', text: driverText, tooltip: pcieDriverLinkTooltip(pcieDriverSession.link) ?? driverText };
+    }
+  }
+  return integrated ? null : { state: 'unknown', text: 'PCIe -', tooltip: pcieUnknownText(lookup.reason) };
+}
+
+function pciePill(lookup: PcieLookup, integrated: boolean, deviceKey: string | null = null): HTMLElement | null {
+  const model = pciePillModel(lookup, integrated, deviceKey);
+  if (!model) return null;
+  return el('span', {
+    class: `pcie-pill status-${model.state}`,
+    text: model.text,
+    title: model.tooltip,
+    'aria-label': model.tooltip,
+  });
 }
 
 function sharedMemoryBytesOf(
@@ -840,12 +1251,15 @@ export const dashboardPage: Page = {
 
   render(container: HTMLElement, ctx: PageContext) {
     lastSig = currentSig(ctx);
+    pcieDriverContainer = container;
+    pcieDriverContext = ctx;
     const s = ctx.store.get();
     // Dashboard is an inventory view in multi-GPU mode. Focus selection stays
     // on Tuning/Graphics; GPU cards, their numbers, the hero and the Live
     // Monitoring badge all come from ONE enumeration (pure/dashboard.ts).
     const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
     const dashboardDevices = gpuOrder.devices;
+    maybeStartPcieDriverCheck(dashboardDevices);
     const activeDashboardDevice = gpuOrder.selected;
     const activeDashboardKey = activeDashboardDevice ? dashboardDeviceKey(activeDashboardDevice) : null;
     const device = dashboardDevices[0] ?? null;
@@ -886,26 +1300,22 @@ export const dashboardPage: Page = {
       // UI package 2: Dashboard uses the same hero grammar as the other
       // pages. The existing dashboard-hud-* hooks stay as additive classes
       // so current selectors and ui-verify pins keep working.
-      el('header', { class: 'arc-page-hero dashboard-hud-header' }, [
-        el('div', { class: 'arc-page-hero-copy dashboard-hud-header-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'SYSTEM OVERVIEW' }),
-          el('h1', { class: 'page-title dashboard-hud-title', text: 'Dashboard' }),
-          el('p', {
-            class: 'page-subtitle',
-            title: 'Hardware inventory and live telemetry for every installed graphics adapter.',
-            text: 'Hardware inventory and live telemetry for every installed graphics adapter.',
-          }),
-        ]),
-        el('div', { class: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus' }, [
-          // Same two children as Graphics/Tuning: the shared GPU focus label
-          // followed by the shared selector. No wrapper - the side is already
-          // the layout column.
-          ...(deviceSelect ? [
-            el('span', { class: 'arc-gpu-focus-label', text: 'ACTIVE GPU' }),
-            deviceSelect,
-          ] : []),
-        ]),
-      ]),
+      // Dashboard keeps its differences from Graphics/Tuning explicit in
+      // gpuFocusSide: bare arc-gpu-focus-label and no fallback value when
+      // there is no selector (the empty side column hides itself).
+      pageHero({
+        kicker: 'SYSTEM OVERVIEW',
+        title: 'Dashboard',
+        subtitle: 'Hardware inventory and live telemetry for every installed graphics adapter.',
+        heroClass: 'arc-page-hero dashboard-hud-header',
+        copyClass: 'arc-page-hero-copy dashboard-hud-header-copy',
+        titleClass: 'page-title dashboard-hud-title',
+        side: gpuFocusSide({
+          sideClass: 'arc-page-hero-side dashboard-hud-header-controls arc-gpu-focus',
+          deviceSelect,
+          labelClass: 'arc-gpu-focus-label',
+        }),
+      }),
 
       // Reserved page-level toolbar slot (same grammar as the other pages).
       // It stays empty and collapses until Dashboard gains a page control.
@@ -981,11 +1391,14 @@ export const dashboardPage: Page = {
                     el('h2', { class: 'card-title', text: gpuSectionLabel(0, gpuOrder.count) }),
                     hardwareIcon(gpuIcon, `${gpuName || 'GPU'} icon`, 'gpu'),
                   ]),
+                  ...(device && rgbIconVisibleFor(device) ? [el('div', { class: 'device-card-actions' }, [rgbLaunchButton(device.id)])] : []),
                 ]),
                 // M4-I (D3)/M17d: the no-Intel branch renders the real OS
                 // and vendor rows, with every unavailable field honest.
                 el('div', { class: 'card-body kv-grid' }, [
-                  el('div', { class: 'kv', 'data-label': 'GPU' }, [el('span', { text: s.osGpu?.name ?? '-' })]),
+                  el('div', { class: 'kv', 'data-label': 'GPU' }, [
+                    el('span', { class: 'kv-gpu-name', text: s.osGpu?.name ?? '-' }),
+                  ]),
                   el('div', { class: 'kv', 'data-label': 'Board Partner' }, [
                     el('span', {
                       class: osAib ? undefined : 'text-unknown',
@@ -1008,8 +1421,8 @@ export const dashboardPage: Page = {
                   el('div', { class: 'kv', 'data-label': 'Clocks' }, [el('span', { class: 'kv-clocks', text: dashboardGpuClocksText(firstSample) })]),
                   el('div', { class: 'kv', 'data-label': 'VRAM' }, [el('span', { class: 'dashboard-vram-value' }, [
                     el('span', { text: vramRowValue(s.vendorInfo?.vramBytes ?? s.osGpu?.vramBytes, null) }),
-                    el('span', { class: 'dashboard-vram-separator', 'aria-hidden': 'true', text: '·' }),
                     el('span', { class: `chip rebar-pill rebar-pill-compact status-${osRebar.level}`, text: osRebar.label, title: osRebar.title }),
+                    pciePill(pcieLinkLookupForIdentity(s.osGpu, s.sysinfo?.videoControllers), device?.integrated === true, device ? dashboardDeviceKey(device) : null),
                   ])]),
                   ...(sharedMemoryBytesOf(null, s.osGpu) !== null
                     ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(null, s.osGpu))} GB` })])]
@@ -1035,6 +1448,8 @@ export const dashboardPage: Page = {
   leave() {
     clearIntelDriverNotices();
     clearLastSessionTimer();
+    pcieDriverContainer = null;
+    pcieDriverContext = null;
   },
 
   onUpdate(container: HTMLElement, ctx: PageContext) {

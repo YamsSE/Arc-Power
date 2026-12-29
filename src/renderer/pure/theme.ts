@@ -7,13 +7,19 @@
 // owner) and src/main/ipc-core.js (the envelope validation); keep the three
 // lists in lockstep.
 
-export const THEMES = ['dark', 'midnight', 'light', 'red', 'yellow'] as const;
+export const THEMES = ['classic', 'dark', 'midnight', 'light', 'red', 'yellow'] as const;
 
 export type Theme = (typeof THEMES)[number];
 
 /**
+ * The stock theme. It MUST stay `THEMES[0]` - the order above is canonical and
+ * every host mirror is pinned to it by test/theme-mirror.test.js.
+ */
+export const DEFAULT_THEME: Theme = THEMES[0];
+
+/**
  * True when `value` is a legal theme id. Anything else (absent, garbage,
- * wrong case) is invalid - callers decide the fallback ('dark').
+ * wrong case) is invalid - callers decide the fallback ('classic').
  */
 export function isValidTheme(value: unknown): value is Theme {
   return typeof value === 'string' && (THEMES as readonly string[]).includes(value);

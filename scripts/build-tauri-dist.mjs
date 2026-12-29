@@ -12,24 +12,20 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 // The host verifies the screen-sharpening helper by SHA-256 before spawning it
-// (helper_integrity in src-tauri/src/backend/postprocess_sharpening.rs, the same
-// pin helperIntegrity uses in src/main/sharpening-screen.js). Both source sites
-// are read and cross-checked here instead of trusting one of them: a host
-// compiled against a different pin than the helper that ships is a
-// HELPER_MISSING build, and mtimes cannot detect it (see assertNativeHostFresh).
+// (helper_integrity in src-tauri/src/backend/postprocess_sharpening.rs). That
+// Rust pin is the single source of truth: a host compiled against a different
+// pin than the helper that ships is a HELPER_MISSING build, and mtimes cannot
+// detect it (see assertNativeHostFresh).
 const HELPER_PIN_SITES = [
   ['src-tauri/src/backend/postprocess_sharpening.rs',
     /const\s+HELPER_SHA256\s*:\s*&str\s*=\s*"([0-9A-Fa-f]{64})"/,
     'pin compiled into the native host'],
-  ['src/main/sharpening-screen.js',
-    /const\s+HELPER_SHA256\s*=\s*'([0-9A-Fa-f]{64})'/,
-    'Electron compatibility pin'],
 ];
 // Where the packaged helper lives inside both payload shapes: the native-only
 // resources root and the compatibility payload's app.asar.unpacked tree.
 const PACKAGED_HELPER_RELATIVE = 'resources/app.asar.unpacked/src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe';
 
-/// Read the helper pin from both source pin sites and require them to agree.
+/// Read the helper pin from every source pin site and require them to agree.
 /// Returns { pin, sites } so callers can name the sources in their failures.
 export function readHelperPin(projectRootOverride) {
   const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
@@ -43,9 +39,9 @@ export function readHelperPin(projectRootOverride) {
   const pins = [...new Set(sites.map((site) => site.pin))];
   if (pins.length !== 1) {
     throw new Error([
-      'The helper pin source sites disagree, so the host and the Electron service would verify different helpers:',
+      'The helper pin source sites disagree, so the staged helper would not match the host:',
       ...sites.map((site) => `  ${site.relative} (${site.label}): ${site.pin}`),
-      'Update both pins to the SHA-256 of src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe.',
+      'Align every pin with the SHA-256 of src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.exe.',
     ].join('\n'));
   }
   return { pin: pins[0], sites };
@@ -215,7 +211,7 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   const helperPin = readHelperPin(runtimeRoot);
   assertHostEmbedsHelperPin(nativeExecutable, helperPin);
   const helperSource = nativeOnly
-    ? path.join(runtimeRoot, 'src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe')
+    ? path.join(runtimeRoot, 'src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.exe')
     : path.join(compatibilityDirectory, PACKAGED_HELPER_RELATIVE);
   assertPackagedHelperPin(helperSource, helperPin);
   mkdirSync(outputDirectory, { recursive: true });
@@ -234,7 +230,7 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
   const d3d12HelperName = 'ArcPower.D3D12UploadHeapQuery.exe';
   const d3d12HelperCandidates = [
     ...(resourceSource ? [path.join(resourceSource, 'app.asar.unpacked', 'src', 'main', 'native', d3d12HelperName)] : []),
-    path.join(runtimeRoot, 'src', 'main', 'native', d3d12HelperName),
+    path.join(runtimeRoot, 'src-tauri', 'resources', 'native', d3d12HelperName),
   ];
   const d3d12HelperSource = d3d12HelperCandidates.find((candidate) => existsSync(candidate));
   if (!d3d12HelperSource) throw new Error(`Missing bundled D3D12 ReBAR helper: ${d3d12HelperName}`);
@@ -244,12 +240,12 @@ export function stageNativeDistribution({ nativeExecutable, compatibilityDirecto
     renameSync(path.join(backend, 'Arc Power.exe'), path.join(backend, 'ArcPower.Backend.exe'));
   } else {
     const runtimeFiles = [
-      ['src/main/telemetry/lhm-runtime', 'lhm'],
+      ['src-tauri/resources/lhm-runtime', 'lhm'],
       ['recording-runtime', 'recording-runtime'],
-      ['src/main/backend/igcl2023/IntelControlLib.dll', 'app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll'],
-      ['src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe', 'app.asar.unpacked/src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe'],
-      ['src/main/sharpening-runtime/fsr1', 'app.asar.unpacked/src/main/sharpening-runtime/fsr1'],
-      ['src/main/backend/PawnIO_setup.exe', 'PawnIO_setup.exe'],
+      ['src-tauri/resources/igcl2023/IntelControlLib.dll', 'app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll'],
+      ['src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.exe', 'app.asar.unpacked/src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe'],
+      ['src-tauri/resources/sharpening-runtime/fsr1', 'app.asar.unpacked/src/main/sharpening-runtime/fsr1'],
+      ['src-tauri/resources/PawnIO_setup.exe', 'PawnIO_setup.exe'],
     ];
     for (const [source, destination] of runtimeFiles) {
       const target = path.join(unpacked, 'resources', destination);
@@ -486,12 +482,21 @@ export function buildNativePortable(options, { runBuilder = spawnSync, readFileV
     { cwd: projectRoot, stdio: 'inherit', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Tauri wrapper archive failed with exit ${result.status}`);
-  // One index for the dist root so a newer build is never confused with a
-  // stale sibling folder.
+  // One pointer format everywhere: folder is relative to the repository root
+  // (POSIX separators), so the same text resolves identically from the repo
+  // root and from any output folder, and kind marks local test staging instead
+  // of leaving a reader to infer it from the folder name. The repository-root
+  // latest.json is canonical; the copy beside the output keeps a staged folder
+  // self-describing. Both are written from the same object, so they cannot
+  // disagree. A pointer is a hint: check that folder still exists before use.
+  const relativeOutput = path.relative(projectRoot, output);
+  const insideProject = relativeOutput !== '' && relativeOutput !== '..' &&
+    !relativeOutput.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeOutput);
   const latest = {
+    kind: /^dist-test(-|$)/.test(path.basename(output)) ? 'test' : 'release',
     version: packageVersion,
     builtAt: new Date().toISOString(),
-    folder: path.basename(output),
+    folder: insideProject ? relativeOutput.split(path.sep).join('/') : output,
     portable: { file: 'Arc-Power_Portable.exe', sha256: provenance.portableSha256 },
     installer: withInstaller ? {
       file: 'Arc-Power_Installer.exe',
@@ -499,9 +504,15 @@ export function buildNativePortable(options, { runBuilder = spawnSync, readFileV
       kind: 'nsis-setup',
     } : null,
     archive: existsSync(archive) ? 'Arc-Power_Tauri.zip' : null,
-    note: 'Supersedes every other folder in this directory. Build a new version here instead of guessing.',
+    note: insideProject
+      ? 'Supersedes every other folder in this checkout. folder is relative to the repository root; kind marks local test staging. Build a new version instead of guessing.'
+      : 'Supersedes every other folder in this checkout. folder is an absolute path outside the repository; kind marks local test staging. Build a new version instead of guessing.',
   };
-  writeFileSync(path.join(path.dirname(output), 'latest.json'), JSON.stringify(latest, null, 2) + '\n');
+  const pointer = JSON.stringify(latest, null, 2) + '\n';
+  const parentPointer = path.join(path.dirname(output), 'latest.json');
+  writeFileSync(parentPointer, pointer);
+  const rootPointer = path.join(projectRoot, 'latest.json');
+  if (insideProject && parentPointer !== rootPointer) writeFileSync(rootPointer, pointer);
   return portable;
 }
 
@@ -568,6 +579,19 @@ function buildNativeWrapper({ makensis, payload, output, runBuilder }) {
   if (result.status !== 0) throw new Error(`portable NSIS packaging failed with exit ${result.status}; set MAKENSIS_PATH if NSIS is not on the build host`);
 }
 
+export const NATIVE_DISTRIBUTION_USAGE = [
+  'Usage: node scripts/build-tauri-dist.mjs <release-host.exe> <output-directory> [--with-installer] [--native-only]',
+  '   or: node scripts/build-tauri-dist.mjs <release-host.exe> <compatibility-unpacked> <output-directory> [--test-mock-fixtures] [--with-installer] [--native-only]',
+  '',
+  'Stages a packaged Arc Power distribution from an already-built release host.',
+  '  <release-host.exe>        src-tauri/target/release/arc-power-tauri.exe (build it with scripts/run-tauri.ps1 -BuildOnly -Release)',
+  '  <output-directory>        new folder for this staging, e.g. dist-tauri/1.4.2; never reuse or delete an existing one',
+  '  --native-only             native host only (the two-argument form implies it); stage the renderer first with node scripts/build-tauri-frontend.mjs',
+  '  --with-installer          also compile Arc-Power_Installer.exe (per-machine NSIS setup)',
+  '  <compatibility-unpacked>  win-unpacked tree for the remaining Electron compatibility channels',
+  '  --test-mock-fixtures      include mock/featuresets fixtures (mock builds only)',
+].join('\n');
+
 export function parseNativeDistributionArgs(args) {
   const nativeOnlyFlags = ['--with-installer', '--native-only'];
   if (args.length >= 2 && args.slice(2).every((flag) => nativeOnlyFlags.includes(flag))) {
@@ -582,8 +606,9 @@ export function parseNativeDistributionArgs(args) {
   const [nativeExecutable, compatibilityDirectory, outputDirectory, ...flags] = args;
   const allowed = ['--test-mock-fixtures', ...nativeOnlyFlags];
   if (!nativeExecutable || !compatibilityDirectory || !outputDirectory ||
+      [nativeExecutable, compatibilityDirectory, outputDirectory].some((value) => value.startsWith('--')) ||
       flags.some((flag) => !allowed.includes(flag)) || new Set(flags).size !== flags.length) {
-    throw new Error('Usage: node scripts/build-tauri-dist.mjs <release-host.exe> <compatibility-win-unpacked> <new-output-directory> [--test-mock-fixtures] [--with-installer] [--native-only]');
+    throw new Error(NATIVE_DISTRIBUTION_USAGE);
   }
   return { nativeExecutable, compatibilityDirectory, outputDirectory, withInstaller: flags.includes('--with-installer'),
     nativeOnly: flags.includes('--native-only'),
@@ -643,7 +668,7 @@ const FRESHNESS_INPUTS = [
   ['src-tauri/Cargo.toml', 'crate manifest and version'],
   ['src-tauri/tauri.conf.json', 'embedded Tauri configuration'],
   ['build/icon.ico', 'embedded window icon (bundle.icon)'],
-  ['src/main/registry-catalog.json', 'embedded registry catalog (include_str!)'],
+  ['src/shared/registry-catalog.json', 'embedded registry catalog (include_str!)'],
 ];
 
 function newestInputMtimeMs(root, relative, skipTopLevel = null) {
@@ -698,13 +723,13 @@ export function assertNativeHostFresh(nativeExecutable, projectRootOverride) {
 /// that ship until someone rebuilds it - and updating the pins to those old
 /// bytes makes every pin gate agree while the fix is still absent.
 const HELPER_FRESHNESS_INPUTS = [
-  ['src/main/sharpening-runtime/ArcPower.ScreenSharpen.cpp', 'helper source'],
-  ['src/main/sharpening-runtime/ArcPower.ThumbnailAsr.h', 'ASR header'],
-  ['src/main/sharpening-runtime/ArcPower.WindowCapture.h', 'window capture header'],
-  ['src/main/sharpening-runtime/ArcPower.CursorTransform.h', 'cursor transform header'],
-  ['src/main/sharpening-runtime/fsr1/ArcPower.Fsr1.hlsl', 'FSR shader'],
-  ['src/main/sharpening-runtime/fsr1/ffx_a.h', 'FSR header'],
-  ['src/main/sharpening-runtime/fsr1/ffx_fsr1.h', 'FSR header'],
+  ['src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.cpp', 'helper source'],
+  ['src-tauri/resources/sharpening-runtime/ArcPower.ThumbnailAsr.h', 'ASR header'],
+  ['src-tauri/resources/sharpening-runtime/ArcPower.WindowCapture.h', 'window capture header'],
+  ['src-tauri/resources/sharpening-runtime/ArcPower.CursorTransform.h', 'cursor transform header'],
+  ['src-tauri/resources/sharpening-runtime/fsr1/ArcPower.Fsr1.hlsl', 'FSR shader'],
+  ['src-tauri/resources/sharpening-runtime/fsr1/ffx_a.h', 'FSR header'],
+  ['src-tauri/resources/sharpening-runtime/fsr1/ffx_fsr1.h', 'FSR header'],
 ];
 
 /// Refuse to stage a committed helper older than any source it is built from.
@@ -715,7 +740,7 @@ const HELPER_FRESHNESS_INPUTS = [
 /// than the helper, and the compiler is the authority on its own inputs.
 export function assertHelperFresh(projectRootOverride) {
   const root = projectRootOverride ? path.resolve(projectRootOverride) : projectRoot;
-  const helper = path.join(root, 'src/main/sharpening-runtime/ArcPower.ScreenSharpen.exe');
+  const helper = path.join(root, 'src-tauri/resources/sharpening-runtime/ArcPower.ScreenSharpen.exe');
   if (!existsSync(helper)) return null;
   const helperMtime = statSync(helper).mtimeMs;
   const stale = [];
@@ -735,7 +760,7 @@ export function assertHelperFresh(projectRootOverride) {
     ...others.slice(0, 4).map(({ relative, label, mtimeMs }) =>
       `  also newer: ${relative} (${label}) at ${new Date(mtimeMs).toISOString()}`),
     'Updating the pins to the old bytes cannot fix this: the bytes themselves predate the fix.',
-    'Rebuild the helper from this tree, then repin every site: powershell -NoProfile -ExecutionPolicy Bypass -File src/main/sharpening-runtime/build-screen-sharpen.ps1 (writes ArcPower.ScreenSharpen.exe).',
+    'Rebuild the helper from this tree, then repin every site: powershell -NoProfile -ExecutionPolicy Bypass -File src-tauri/resources/sharpening-runtime/build-screen-sharpen.ps1 (writes ArcPower.ScreenSharpen.exe).',
   ].join('\n'));
 }
 
@@ -752,10 +777,18 @@ export function runNativeDistributionCli(argv, { root = projectRoot, build = bui
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const options = runNativeDistributionCli(process.argv.slice(2));
-  if (options.withInstaller) {
-    console.log(`Created installer (standard per-machine NSIS setup): ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
+    console.log(NATIVE_DISTRIBUTION_USAGE);
+    // A bare invocation asked for a build but gave no inputs: report that with
+    // a non-zero exit instead of a stack trace. --help is a successful request.
+    if (argv.length === 0) process.exitCode = 1;
+  } else {
+    const options = runNativeDistributionCli(argv);
+    if (options.withInstaller) {
+      console.log(`Created installer (standard per-machine NSIS setup): ${path.resolve(options.outputDirectory, 'Arc-Power_Installer.exe')}`);
+    }
+    console.log(`Created native portable entry: ${path.resolve(options.outputDirectory, 'Arc-Power_Portable.exe')}`);
+    console.log(`Created Tauri distribution archive: ${path.resolve(options.outputDirectory, 'Arc-Power_Tauri.zip')}`);
   }
-  console.log(`Created native portable entry: ${path.resolve(options.outputDirectory, 'Arc-Power_Portable.exe')}`);
-  console.log(`Created Tauri distribution archive: ${path.resolve(options.outputDirectory, 'Arc-Power_Tauri.zip')}`);
 }

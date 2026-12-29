@@ -5,9 +5,9 @@
 //! this process exits before any of that happens. The decision logic is pure
 //! and registry-free (readers injected) so unit tests need no registry or
 //! hardware; production wiring in main.rs runs it after the internal-mode
-//! dispatches (portable update, registry helper, installer, relaunch waiter,
-//! boot-apply), which have already exited by then, and before the
-//! single-instance mutex and Broker::start.
+//! dispatches (portable update, registry helper, installer, relaunch waiter),
+//! which have already exited by then, and before the single-instance mutex and
+//! Broker::start.
 use std::path::{Path, PathBuf};
 
 use super::update_release::parse_strict_version;
@@ -20,8 +20,11 @@ pub const REDIRECT_MARKER_ENV: &str = "ARC_POWER_LAUNCH_REDIRECTED";
 /// Present whenever the portable wrapper launched this process; a portable
 /// layout is self-describing and must never be redirected.
 pub const PORTABLE_ENV: &str = "PORTABLE_EXECUTABLE_FILE";
-/// Mirrors lifecycle::is_boot_apply in the binary crate (the backend lib
-/// cannot import it): a launch carrying this argument is never redirected.
+/// Legacy logon-mode argument: the native host no longer dispatches
+/// `--boot-apply` (the boot worker is retired and packaged runs retire the
+/// `ArcPowerBootApply` task), but a leftover task or the compatibility
+/// service can still pass it, and such a launch must never be redirected.
+/// Kept until the logon mode is gone for good.
 pub const BOOT_APPLY_ARG: &str = "--boot-apply";
 /// The NSIS per-machine uninstall registration (build/setup.nsi
 /// UNINSTALL_KEY). The packaged host is 64-bit, so the default registry
@@ -265,9 +268,9 @@ pub fn run_early_launch_redirect_guard(args: &[String]) -> LaunchRedirectOutcome
             || std::env::var(MOCK_BACKEND_ENV).as_deref() == Ok("mock")
             || std::env::var_os(MOCK_ROOT_ENV).is_some(),
         // Internal worker modes (portable update, registry helper,
-        // installer handoff, relaunch waiter, boot-apply) dispatch and
-        // exit in main.rs before this guard runs, so a launch reaching
-        // here is an ordinary UI launch.
+        // installer handoff, relaunch waiter) dispatch and exit in main.rs
+        // before this guard runs, so a launch reaching here is an ordinary
+        // UI launch.
         worker_invocation: false,
     };
     match decide_redirect(&input, &|hive| registered_candidate(hive, &current_exe)) {
@@ -448,26 +451,30 @@ mod tests {
         let guard = body.find("run_early_launch_redirect_guard").expect("guard call must exist in main");
         let mutex = body.find("acquire_single_instance()").expect("mutex acquisition must exist in main");
         let broker = body.find("Broker::start").expect("broker start must exist in main");
+        // Pin the whole ordering chain, not just the guard's position: the
+        // guard must finish before the single-instance claim, and the claim
+        // must precede the broker/backend start.
         assert!(guard < mutex, "guard must run before the single-instance mutex");
-        assert!(guard < broker, "guard must run before Broker::start");
-        // All five internal-mode dispatches run (and exit) before the guard,
-        // so worker/boot-apply invocations can never reach it.
+        assert!(mutex < broker, "the single-instance mutex must be claimed before Broker::start");
+        // Every internal-mode dispatch runs (and exits) before the guard, so
+        // worker invocations can never reach it.
         for dispatch in [
             "run_portable_update_if_requested",
             "registry_apply_helper::run_if_requested",
             "run_installer_if_requested",
             "run_relaunch_waiter",
-            "is_boot_apply(&launch_args)",
         ] {
             let at = body.find(dispatch).unwrap_or_else(|| panic!("dispatch {dispatch} must exist in main"));
             assert!(at < guard, "dispatch {dispatch} must run before the guard");
         }
-        // Exit mapping is pinned to the exact production mapping.
-        assert!(
-            body.contains("LaunchRedirectOutcome::Redirected => std::process::exit(0)"),
-            "successful redirect spawn must exit 0"
-        );
+        // Exit mapping is pinned to the exact production mapping, inside the
+        // guard-to-mutex slice.
+        let redirected = body
+            .find("LaunchRedirectOutcome::Redirected => std::process::exit(0)")
+            .expect("successful redirect arm must exist in main");
+        assert!(guard < redirected && redirected < mutex, "successful redirect spawn must exit 0 before the mutex");
         let failed = body.find("LaunchRedirectOutcome::Failed(error)").expect("failed arm must exist in main");
+        assert!(guard < failed && failed < mutex, "the failure arm must sit between the guard and the mutex");
         assert!(
             body[failed..mutex].contains("std::process::exit(1)"),
             "redirect spawn failure must exit 1 before the mutex"

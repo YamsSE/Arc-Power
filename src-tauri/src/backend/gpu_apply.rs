@@ -1,7 +1,7 @@
 //! Scalar V2 apply core (port of Electron's `applyScalar` loop).
 //! One setter call per control plus exact canonical read-back. The caller
 //! supplies a backend so unit/mock tests never touch hardware.
-use super::gpu_units::{canonical_to_igcl, clamp_and_snap, igcl_to_canonical, nearly_equal, Range};
+use super::gpu_units::{canonical_to_igcl, clamp_and_snap_device_grid, igcl_to_canonical, nearly_equal, Range};
 use super::igcl_raw::ctl_oc_properties_t;
 use serde_json::{json, Map, Value};
 
@@ -106,7 +106,9 @@ pub fn clamped_scalar(settings: &Value, caps: &Value, control: ScalarControl, sn
     let value = number(settings.get(control.canonical())?)?;
     let range = range_of(caps, control.canonical())?;
     Some(if snap_to_step {
-        clamp_and_snap(value, range)
+        // Min-anchored device grid: a planned rung is never re-rounded onto a
+        // zero-anchored grid (see gpu_units::clamp_and_snap_device_grid).
+        clamp_and_snap_device_grid(value, range)
     } else {
         range.max.min(range.min.max(value))
     })
@@ -194,7 +196,7 @@ pub fn apply_scalars(
             continue;
         };
         let clamped = if snap_to_step {
-            clamp_and_snap(value, range)
+            clamp_and_snap_device_grid(value, range)
         } else {
             range.max.min(range.min.max(if value.is_finite() { value } else { range.min }))
         };

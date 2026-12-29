@@ -16,13 +16,12 @@ not claim it is:
   profile unless that verification proves stock. A verified reset that carries
   policy notes (the app's device-limits row disagreeing with the driver's own
   default - not a failure) shows a "Policy note" info toast and proceeds.
-- **JS boot apply** (`src/main/apply-on-boot.js` `applyProfile`) - resets
-  first through `resetProfileToStock` for the window-path boot apply, the
-  logon `--boot-apply` mode and the tray "Apply active profile" that share this
-  flow. It reads the adapter, skips the reset when the adapter already reads
-  stock, otherwise calls `resetToDefaults`, reads again, restores a
-  controllable fan to auto once, and refuses to apply the profile unless the
-  shared verdict proves stock.
+- **Legacy JS boot apply** (removed with the Electron-free 1.4.2 tree) - the
+  former `src/main/apply-on-boot.js` `applyProfile` reset-first path for the
+  window-path boot apply, logon `--boot-apply` and tray "Apply active profile"
+  is no longer present in this tree. The shared reset verdict it used remains
+  the classifier for the broker reset (`src/main/ipc-core.js`) and the Profiles
+  page.
 - **Native host apply** (`src-tauri/src/backend/host_apply.rs`) - does NOT
   call `restore_stock` (`tuning_recovery.rs`) before applying a saved profile.
   The native elevated path applies the saved controls over the current state.

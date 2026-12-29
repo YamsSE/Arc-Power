@@ -69,17 +69,22 @@ pub mod sysman_power;
 pub(crate) mod sysman_power_capability;
 pub mod sysman_voltage;
 pub mod sysman;
+pub(crate) mod pci_state_query;
 pub mod vf_apply;
 pub mod vf_curve;
 pub mod window_state;
 pub mod update_release;
 pub mod memory;
+pub mod mock;
 pub mod native_sysinfo;
 pub mod store_file;
 pub mod igcl_read_only;
 pub mod profile_store;
 pub mod profile_write;
 pub mod profile_transfer;
+pub(crate) mod profile_transfer_channels;
+#[allow(dead_code)] // Native helpers used by profile transfer file channels.
+pub(crate) mod profile_transfer_files;
 pub mod settings;
 pub mod settings_write;
 pub mod settings_store;
@@ -117,6 +122,15 @@ pub mod tuning_recovery;
 // Session last-known-good store: the tuple a passing validation run proved, so
 // a later failed run reverts to it instead of throwing the tuning away.
 pub mod tuning_lkg;
+// Host-coordinated Auto Tuning recovery transaction: one admission, one lock
+// order, one stock proof, one exact journal record.
+pub mod recovery_transaction;
+// Host-owned tuning checkpoint authority: complete native tuple reads, write
+// coordination, durable evidence and restore eligibility (VRAM-recovery P2).
+pub mod tuning_checkpoint;
+// Runner leases, liveness challenges and native takeover: stale-run fencing,
+// bounded drain and per-axis restore verification (VRAM-recovery P3).
+pub mod tuning_takeover;
 pub mod recording_wire;
 pub mod recording_paths;
 pub mod recording_playback;
@@ -145,6 +159,9 @@ pub mod game_profile_store;
 pub mod recording_store;
 pub mod store_context;
 pub mod native_system;
+pub mod rgb_vendor;
+pub mod intel_le_rgb;
+pub mod rgb_profile_store;
 pub mod driver_monitor;
 pub mod registry_catalog;
 pub mod intel_driver_catalog;

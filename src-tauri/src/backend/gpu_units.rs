@@ -57,6 +57,26 @@ pub fn clamp_and_snap(value: f64, range: Range) -> f64 {
     } else {value};
     js_min(range.max,js_max(range.min,snapped))
 }
+/// Min-anchored device-grid snap for the NATIVE planner/apply path.
+///
+/// `clamp_and_snap` is the JavaScript-parity oracle and keeps its historical
+/// second rounding, which is anchored at zero. When the capability minimum is
+/// not a multiple of the step that second rounding silently moves a rung off
+/// the device grid the planner chose (min -3, step 2: planned rung -1 becomes
+/// 0; min 0.103, step 0.005: planned 0.113 becomes 0.115). The native path must
+/// write the planned rung, so it snaps once relative to `min` and clamps.
+pub fn clamp_and_snap_device_grid(value: f64, range: Range) -> f64 {
+    if !value.is_finite() {return range.min;}
+    let snapped = if range.step > 0.0 {
+        let snapped = range.min + js_round((value-range.min)/range.step)*range.step;
+        // Keep the historical drift guard ONLY when it agrees with the
+        // min-anchored grid: 0.45000000000000006 -> 0.45, but a planned rung
+        // (-1 on min -3 / step 2) is never moved to a zero-anchored value.
+        let drift = js_round(snapped/range.step)*range.step;
+        if (drift-snapped).abs() <= range.step*1e-6 {drift} else {snapped}
+    } else {value};
+    js_min(range.max,js_max(range.min,snapped))
+}
 pub fn nearly_equal(a: f64,b: f64,eps: f64) -> bool {(a-b).abs()<=eps}
 pub fn clamp_fan_pct(pct: f64) -> f64 {js_min(100.0,js_max(0.0,js_round(pct)))}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -260,6 +280,24 @@ mod tests {
         let lock=clamp_gpu_lock(GpuLock{voltage_v:f64::NAN,freq_mhz:0.0},None);
         assert!(lock.voltage_v.is_nan());assert_eq!(lock.freq_mhz,0.0);
     }
+    #[test]
+    fn the_native_device_grid_keeps_min_anchored_rungs() {
+        let integer = Range { min: -3.0, max: 7.0, step: 2.0 };
+        // The parity oracle pins the historical zero-anchored re-round...
+        assert_eq!(clamp_and_snap(0.0, integer), 2.0);
+        // ...while every planned min-anchored rung survives the native grid.
+        for rung in [-3.0, -1.0, 1.0, 3.0, 5.0, 7.0] {
+            assert_eq!(clamp_and_snap_device_grid(rung, integer), rung);
+        }
+        let volts = Range { min: 0.103, max: 0.234, step: 0.005 };
+        let planned = volts.min + 2.0 * volts.step;
+        assert!((clamp_and_snap(planned, volts) - planned).abs() > 1e-9, "the oracle re-rounds this rung");
+        assert_eq!(clamp_and_snap_device_grid(planned, volts), planned);
+        assert_eq!(clamp_and_snap_device_grid(0.100, volts), 0.103, "clamped to the device minimum");
+        assert_eq!(clamp_and_snap_device_grid(0.300, volts), 0.234, "clamped to the device maximum");
+        assert_eq!(clamp_and_snap_device_grid(f64::NAN, volts), 0.103);
+    }
+
     #[test]
     fn duplicate_top_temperature_is_pulled_back_into_range() {
         let points = vec![

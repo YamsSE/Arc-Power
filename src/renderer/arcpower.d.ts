@@ -58,6 +58,8 @@ import type {
   RecordingSettings,
   RecordingSettingsPatch,
   RecordingStorageInfo,
+  RecoveryTransactionReply,
+  RecoveryTransactionRequest,
   RecordingEditorJob,
   ResetResponse,
   Settings,
@@ -70,12 +72,16 @@ import type {
   StabilityRunStatus,
   OverlayLayout,
   OverlayLayoutsEnvelope,
+  PcieCheckReply,
+  PcieCheckRequest,
   StreamScene,
   StreamStatus,
   VendorDeviceInfo,
 } from './types.ts';
 import type { IntelDriverChangelogEntry } from './pure/intel-driver-updates.ts';
 import type { DriverVersionTransition } from './pure/driver-rollback.ts';
+import type { RgbEffectPlayPayload, RgbWireZones } from './pure/rgb-support.ts';
+import type { RgbProfileListData, RgbProfileSaveInput, RgbStoredProfile } from './pure/rgb-profiles.ts';
 
 export interface DeviceSelectionPayload {
   deviceId: number;
@@ -88,12 +94,50 @@ export interface DeviceSelectionPayload {
 
 /** M3-C-E: keyed capability/state refresh after an OC-mode write. A null
  * pair is an explicit invalidation when the mode changed but readback failed. */
+/** One Auto Tuning run a WebView2 process death interrupted, snapshotted by
+ *  the host BEFORE reconciliation may clear its journal. mode is the modal
+ *  tab the sweep was running on: 'core' (Overclock) or 'vf' (Undervolt). */
+export interface InterruptedRunPayload {
+  runId: string;
+  deviceKey: string;
+  mode: 'core' | 'vf';
+  stage?: string | null;
+  /** Verified summary snapshotted before recovery cleared the journal.
+   *  UNTRUSTED: the Auto Tuning modal validates every field before offering
+   *  a retest. Absent on an older host, which degrades to no retest. */
+  verified?: {
+    targetMhz?: number;
+    lastVerifiedMhz?: number;
+    verifiedCurve?: Array<{ voltageV: number; freqMhz: number }>;
+  } | null;
+}
+
 export interface RenderProcessRestartedPayload {
   reason?: string;
   kind?: string | null;
   process?: string | null;
   recovery?: string | null;
+  takeover?: string | null;
+  settled?: boolean;
+  interruptedRun?: InterruptedRunPayload | null;
 }
+
+/** Host-generated correlation values, never authorization credentials. */
+export type RecoveredRetestStatus =
+  | { state: 'available'; offerId: string; revision: string }
+  // The host names the gate that is unproven; the renderer never maps it to an
+  // action it was not offered.
+  | { state: 'blocked'; reason: 'recovery_pending' | 'authority_unproven' | 'reconciliation_required' | 'device_unavailable' | (string & {}) }
+  | { state: 'unavailable'; reason: 'no_proven_candidate' | 'not_supported' }
+  | { state: 'consumed' } | { state: 'stale' }
+  // Durable phases reported after a start: a reload maps them to the same
+  // honest state and never claims success before the committed marker.
+  | { state: 'committed' }
+  | { state: 'restored' }
+  | { state: 'in_progress'; phase?: 'intent' | 'applying' | 'running' }
+  | { state: 'recovery_blocked'; reason?: 'recovery_pending' | 'restore_verified_pending_clear' };
+export interface StartRecoveredRetestRequest { offerId: string; revision: string }
+export type StartRecoveredRetestResult = { outcome: 'started' } | { outcome: 'rejected'; status: RecoveredRetestStatus };
 
 export interface RenderProcessFailedPayload {
   reason?: string;
@@ -257,6 +301,19 @@ export interface ChangelogLatest {
   publishedAt: string | null;
 }
 
+export interface StabilityLivenessChallenge {
+  challengeId: string;
+  runId: string;
+  generation: number;
+  issuedAtMs: number;
+  deadlineMs: number;
+}
+
+export type StabilityLivenessAck = Pick<StabilityLivenessChallenge, 'challengeId' | 'runId' | 'generation'>;
+export interface StabilityLivenessAckResult { accepted: boolean; reason?: string }
+export interface RunnerLease { runId: string; generation: number }
+export interface RunnerActionOptions { runnerLease?: RunnerLease }
+
 export interface ArcPowerApi {
   health(): Promise<HealthReport>;
   listDevices(): Promise<DeviceInfo[]>;
@@ -321,7 +378,11 @@ export interface ArcPowerApi {
    *  only requests to the compatibility broker. */
   applySettings(deviceId: number, settings: Settings, opts?: {
     profileApply?: boolean;
-    /** The Tuning Apply row's opt-in stress test. `true` asks the native
+    /** The runner lease this write acts under. The host validates it against
+     *  its live lease book: a revoked or takeover-owned generation never
+     *  reaches the setter. Absent on ordinary Tuning-page applies. */
+    runnerLease?: { runId: string; generation: number };
+    /** The Tuning Apply row's opt-in Stability test. `true` asks the native
      *  owner to write the durable manual-apply lease for this write; `false`
      *  (or absent) is apply-only - no lease, no boot restore, no Auto Tuning
      *  block. Every other apply caller omits it, so their payload is
@@ -343,6 +404,10 @@ export interface ArcPowerApi {
   fanResumeSet(payload: { enabled: boolean; deviceId: number; deviceKey: string }): Promise<{ enabled: boolean; state: string; error: string | null }>;
   onFanResumeStatus(callback: () => void): () => void;
   resetToDefaults(deviceId: number): Promise<ResetResponse>;
+  /** Host-coordinated Auto Tuning recovery: one admitted transaction performs
+   *  the stock reset, this GPU's profile reconciliation and the exact journal
+   *  clear. Every renderer value is a hint the host re-derives. */
+  recoveryTransaction(deviceId: number, request: RecoveryTransactionRequest): Promise<RecoveryTransactionReply>;
   waiverGet(deviceId: number): Promise<{ accepted: boolean }>;
   waiverAccept(deviceId: number, expectedTarget?: import('./pure/gpu-apply-target.ts').ExpectedGpuApplyTarget): Promise<{ accepted: boolean }>;
   /** 1.0.1 no-Intel round: telemetryStart(null) starts the no-device mode
@@ -360,7 +425,8 @@ export interface ArcPowerApi {
   telemetryStop(deviceId: number | null, options?: { expectReplacement?: boolean }): Promise<void>;
   stabilityRunStart(payload: StabilityRunRequest): Promise<StabilityRunStatus>;
   stabilityRunStatus(runId?: string): Promise<StabilityRunStatus | null>;
-  stabilityRunCancel(runId?: string): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunCancel(runId?: string, options?: RunnerActionOptions): Promise<StabilityReport | StabilityRunStatus | null>;
+  stabilityRunLivenessAck(ack: StabilityLivenessAck): Promise<StabilityLivenessAckResult>;
   stabilityReportsList(): Promise<StabilityReport[]>;
   stabilityReportLatest(): Promise<StabilityReport | null>;
   overlayLayoutsList(): Promise<OverlayLayoutsEnvelope>;
@@ -394,6 +460,10 @@ export interface ArcPowerApi {
   /** M4-D: the CIM system info (CPU/RAM/video controllers) - the dashboard
    *  CPU card + the real-GPU VRAM suffix source. */
   sysinfo(): Promise<SysInfo>;
+  /** Explicit one-shot read-only Intel-driver PCIe state check. Never polled;
+   *  a timeout reply keeps stillRunning: true because the driver call may
+   *  still be running and was not cancelled. */
+  pcieCheckLink(request: PcieCheckRequest): Promise<PcieCheckReply>;
   /** M17d (round-1 S2): the vendor-lane static info - the no-Intel
    *  dashboard VRAM/Compute rows' source ({ vramBytes, computeCores,
    *  computeUnits } - vendor VRAM and vendor-specific compute metrics). */
@@ -406,6 +476,32 @@ export interface ArcPowerApi {
    *  (shell.openExternal in main). STRICTLY validated: https: + github.com
    *  + the '/YamsSE/Arc-Power' path - anything else rejects. */
   openExternal(url: string): Promise<void>;
+  /** RGB MVP: whether the board maker's RGB app is installed. The native
+   *  seam scans only the vendor's Program Files root; no path is exposed. */
+  rgbVendorStatus(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ installed: boolean }>;
+  /** RGB MVP: launch the vendor RGB app when installed, else open its
+   *  fixed vendor page. Renderer-supplied paths/URLs are never accepted. */
+  rgbVendorOpen(vendor: 'intel' | 'asrock' | 'acer'): Promise<{ opened: 'app' | 'page' }>;
+  /** Intel A770 LE native RGB: controller presence only; no path or
+   *  serial is exposed. Zero reports are sent by this status call. */
+  intelRgbStatus(): Promise<{ state: 'native-ready' | 'controller-not-found' | 'controller-ambiguous' }>;
+  /** Intel A770 LE native RGB: send one colour (or black for Off)
+   *  directly to the controller. Rejects on any send failure. */
+  intelRgbSet(payload: { zones: RgbWireZones }): Promise<{ applied: true }>;
+  /** Intel A770 LE effects: play blocks until frame 0 lands, then
+   *  streams host-side until Stop/page-leave/first failure. */
+  intelRgbEffectPlay(payload: RgbEffectPlayPayload): Promise<{ playing: true; effect: 'breathe' | 'rainbow' }>;
+  /** Stop streaming and restore the pre-Play static lighting once. */
+  intelRgbEffectStop(): Promise<{ playing: false; restored: boolean }>;
+  /** Effect stream state; never writes. */
+  intelRgbEffectStatus(): Promise<{ state: 'stopped' | 'playing' | 'failed'; effect: 'breathe' | 'rainbow' | null }>;
+  /** Intel LE RGB profiles (stored in Arc Power on this PC, never on
+   *  the card). Mock sessions report available:false, never persist. */
+  rgbProfileList(): Promise<RgbProfileListData>;
+  rgbProfileSave(payload: { name: string; zones: RgbWireZones; effectArmed: 'static' | 'breathe' | 'rainbow'; effect: { kind: 'breathe' | 'rainbow'; colourHex: string; speed: number; targets: string[] }; board?: { subsysVendor: number; subsysId: number | null; deviceId: string }; id?: string }): Promise<{ profile: RgbStoredProfile } & RgbProfileListData>;
+  rgbProfileRename(payload: { id: string; name: string }): Promise<RgbProfileListData>;
+  rgbProfileDelete(payload: { id: string }): Promise<RgbProfileListData>;
+  rgbProfileSetStartup(payload: { id: string | null }): Promise<RgbProfileListData>;
   /** Read latest Intel Arc consumer/iGPU and Arc Pro driver metadata. */
   intelDriverUpdateCheck(): Promise<{
     arc: { version: string; releaseDate: string | null; officialPageUrl: string; changelog: string[]; changelogSections?: IntelDriverChangelogEntry[] } | null;
@@ -517,12 +613,29 @@ export interface ArcPowerApi {
   arcSleepStateGet(): Promise<ArcSleepSnapshot | null>;
   profilesExport(): Promise<Record<string, unknown>>;
   profilesImport(payload: Record<string, unknown>): Promise<ProfilesEnvelope & { imported: number }>;
-  /** Native Auto-OC gate (live sweep is debug-build + env + elevation only). */
+  /** No-argument native dialogs. Cancel is a result; host failures reject. Neither result includes a path. */
+  profilesExportFile(): Promise<{ canceled: true } | { canceled: false }>;
+  profilesImportFile(): Promise<
+    | { canceled: true }
+    | {
+        canceled: false;
+        profiles: Profile[];
+        settings: ProfileSettingsState;
+        applied: string[];
+        skipped: string[];
+        orphaned: string[];
+        identityWarnings: Array<Record<string, unknown>>;
+        imported: number;
+      }
+  >;
+  /** Native Auto-OC gate (live sweep needs elevation on a real host; no build-kind or env switch). */
   autoOcGate(): Promise<AutoOcGate>;
+  recoveredRetestStatus(): Promise<RecoveredRetestStatus>;
+  startRecoveredRetest(request: StartRecoveredRetestRequest): Promise<StartRecoveredRetestResult>;
   /** Durable Auto-OC sweep journal (developer live test; null when absent). */
   autoOcJournalGet(): Promise<AutoOcJournal | null>;
   autoOcJournalWrite(journal: AutoOcJournal): Promise<AutoOcJournal>;
-  autoOcJournalClear(): Promise<null>;
+  autoOcJournalClear(options?: RunnerActionOptions): Promise<null>;
   driverMonitorStatus(): Promise<DriverMonitorStatus>;
   driverMonitorCheck(): Promise<DriverMonitorStatus & { changes: unknown[] }>;
   gamesScan(): Promise<{ apps: GameApplication[]; error?: string; sidecarError?: string }>;

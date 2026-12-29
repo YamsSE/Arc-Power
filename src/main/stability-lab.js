@@ -208,7 +208,7 @@ export function createStabilityLabService({
 
   return {
     async start(payload) {
-      if (active && !active.finished) throw new Error('A Stability Lab run is already active');
+      if (active && !active.finished) throw new Error('A Stability test run is already active');
       const request = normalizeStabilityRequest(payload);
       const target = await resolveTarget(request.deviceKey);
       const resolvedKey = stableKeyOf(target);

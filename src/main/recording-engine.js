@@ -438,6 +438,19 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
   // in the UI or profile store.
   const runtimeEncoderId = runtimeEncoderIdOf(encoderId, settings.runtimeEncoderId, settings.encoders);
   const h264Encoder = runtimeEncoderId === 'obs_qsv11_v2' || runtimeEncoderId === 'obs_qsv11_soft_v2';
+  // Intel QSV encoder tuning (null = Auto per-codec default, so untouched
+  // settings keep the established payload byte-identically). This Electron
+  // builder resolves to built-in QSV ids; the oneVPL plugin vocabulary
+  // (TU labels + gop_ref_dist) is applied by the native Rust builder in
+  // src-tauri/src/backend/recording_engine.rs. Limitation: only 'quality'
+  // has pre-existing in-repo proof as an Ascent built-in preset word (see
+  // the preset comment below); 'balanced'/'speed' are passed through
+  // semantically to mirror the native built-in builder, without live
+  // runtime verification (the bundled ascent-obs binary is not present
+  // in this checkout to string-check or START against).
+  const keyframeIntervalSec = [1, 2, 4, 6].includes(settings.keyframeIntervalSec) ? settings.keyframeIntervalSec : null;
+  const bFrames = [0, 1, 2, 3].includes(settings.bFrames) ? settings.bFrames : null;
+  const targetUsage = ['quality', 'balanced', 'speed'].includes(settings.targetUsage) ? settings.targetUsage : 'quality';
   const adapterTarget = normalizedAdapterTarget(settings.encoderTarget ?? selection?.target);
   // The app keeps the complete stable identity (device key/BDF/LUID) for
   // matching, persistence, and diagnostics. The recording runtime must get
@@ -477,8 +490,8 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
         // Intel Media SDK best-quality target usage. Sending the semantic
         // value keeps the setting explicit and avoids relying on a numeric
         // default while retaining the user-controlled CBR bitrate.
-        preset: 'quality',
-        target_usage: 'quality',
+        preset: targetUsage,
+        target_usage: targetUsage,
         rate_control: settings.rateControl,
         // Legacy Ascent builds honor `cbr` ahead of rate_control. Keep it
         // aligned with the selected mode so it cannot override VBR/quality.
@@ -494,9 +507,9 @@ export function buildAscentStartPayload(settings, outputPath, recorderType = ASC
         // bundled runtime can otherwise emit a short B-frame lead-in before
         // the first keyframe, which makes the first second appear corrupted
         // to players even though the remainder of the file is valid.
-        keyint_sec: h264Encoder ? 1 : 2,
+        keyint_sec: keyframeIntervalSec ?? (h264Encoder ? 1 : 2),
         latency: 'normal',
-        bframes: h264Encoder ? 0 : 3,
+        bframes: bFrames ?? (h264Encoder ? 0 : 3),
         enhancements: true,
       },
     },

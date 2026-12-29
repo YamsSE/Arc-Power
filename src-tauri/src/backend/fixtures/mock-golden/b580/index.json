@@ -1,0 +1,178 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "captureScriptNote": "The capture tool was removed with the Electron host; regenerating these goldens requires it from git history, run against the JS oracle closure.",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "b580",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/b580.json": "sha256:003d92f0ef7d55fdff908cb72b235a68e1b6617659b42fbaf683ce6380013286"
+    }
+  },
+  "featureset": "b580",
+  "cases": [
+    {
+      "case": "list-devices",
+      "channel": "list-devices",
+      "file": "b580/list-devices.json"
+    },
+    {
+      "case": "device-get",
+      "channel": "device-get",
+      "file": "b580/device-get.json"
+    },
+    {
+      "case": "device-set",
+      "channel": "device-set",
+      "file": "b580/device-set.json"
+    },
+    {
+      "case": "device-get.after-set",
+      "channel": "device-get",
+      "file": "b580/device-get.after-set.json"
+    },
+    {
+      "case": "get-capabilities",
+      "channel": "get-capabilities",
+      "file": "b580/get-capabilities.json"
+    },
+    {
+      "case": "get-current-settings",
+      "channel": "get-current-settings",
+      "file": "b580/get-current-settings.json"
+    },
+    {
+      "case": "health",
+      "channel": "health",
+      "file": "b580/health.json"
+    },
+    {
+      "case": "sysinfo-get",
+      "channel": "sysinfo:get",
+      "file": "b580/sysinfo-get.json"
+    },
+    {
+      "case": "oc-mode-get",
+      "channel": "oc-mode-get",
+      "file": "b580/oc-mode-get.json"
+    },
+    {
+      "case": "oc-mode-set.stock",
+      "channel": "oc-mode-set",
+      "file": "b580/oc-mode-set.stock.json"
+    },
+    {
+      "case": "oc-mode-get.after-stock",
+      "channel": "oc-mode-get",
+      "file": "b580/oc-mode-get.after-stock.json"
+    },
+    {
+      "case": "get-capabilities.after-stock",
+      "channel": "get-capabilities",
+      "file": "b580/get-capabilities.after-stock.json"
+    },
+    {
+      "case": "oc-mode-set.advanced",
+      "channel": "oc-mode-set",
+      "file": "b580/oc-mode-set.advanced.json"
+    },
+    {
+      "case": "oc-mode-get.after-advanced",
+      "channel": "oc-mode-get",
+      "file": "b580/oc-mode-get.after-advanced.json"
+    },
+    {
+      "case": "waiver-get.before-accept",
+      "channel": "waiver-get",
+      "file": "b580/waiver-get.before-accept.json"
+    },
+    {
+      "case": "waiver-accept",
+      "channel": "waiver-accept",
+      "file": "b580/waiver-accept.json"
+    },
+    {
+      "case": "waiver-get.after-accept",
+      "channel": "waiver-get",
+      "file": "b580/waiver-get.after-accept.json"
+    },
+    {
+      "case": "graphics-get",
+      "channel": "graphics:get",
+      "file": "b580/graphics-get.json"
+    },
+    {
+      "case": "display-get",
+      "channel": "display:get",
+      "file": "b580/display-get.json"
+    },
+    {
+      "case": "power-limits-read",
+      "channel": "power-limits:read",
+      "file": "b580/power-limits-read.json"
+    },
+    {
+      "case": "voltage-offset-read",
+      "channel": "voltage-offset:read",
+      "file": "b580/voltage-offset-read.json"
+    },
+    {
+      "case": "registry-catalog",
+      "channel": "registry-catalog",
+      "file": "b580/registry-catalog.json"
+    },
+    {
+      "case": "profiles-list",
+      "channel": "profiles-list",
+      "file": "b580/profiles-list.json"
+    },
+    {
+      "case": "profiles-save",
+      "channel": "profiles-save",
+      "file": "b580/profiles-save.json"
+    },
+    {
+      "case": "profiles-list.after-save",
+      "channel": "profiles-list",
+      "file": "b580/profiles-list.after-save.json"
+    },
+    {
+      "case": "apply-settings.noop",
+      "channel": "apply-settings",
+      "file": "b580/apply-settings.noop.json"
+    },
+    {
+      "case": "apply-settings.delta",
+      "channel": "apply-settings",
+      "file": "b580/apply-settings.delta.json"
+    },
+    {
+      "case": "get-current-settings.after-delta",
+      "channel": "get-current-settings",
+      "file": "b580/get-current-settings.after-delta.json"
+    },
+    {
+      "case": "telemetry-start",
+      "channel": "telemetry-start",
+      "file": "b580/telemetry-start.json"
+    },
+    {
+      "case": "telemetry-latest",
+      "channel": "telemetry-latest",
+      "file": "b580/telemetry-latest.json"
+    },
+    {
+      "case": "telemetry-stop",
+      "channel": "telemetry-stop",
+      "file": "b580/telemetry-stop.json"
+    },
+    {
+      "case": "mock-list-featuresets",
+      "channel": "mock:list-featuresets",
+      "file": "b580/mock-list-featuresets.json"
+    }
+  ]
+}

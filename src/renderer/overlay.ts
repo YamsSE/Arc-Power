@@ -36,7 +36,7 @@
 import { api } from './ipc.ts';
 import { overlayLines, deriveFrameTimeMs, formatFrametime, clampOverlayScale, isValidOverlayColor, clampOverlayBgOpacity, clampOverlayPollMs, OVERLAY_BG_COLOR_DEFAULT, OVERLAY_THEME_DEFAULT, normalizeOverlayRenderer, isValidOverlayTemperatureUnit, overlayRowPlan, overlayRowLabels, normalizeOverlayRows, OVERLAY_ROW_CATEGORIES, type OverlayRowCategory } from './pure/overlay.ts';
 import { dedupeOverlayStats } from './pure/overlay-layout-editor.ts';
-import { arcpowerPanelModel } from './pure/arcpower-panel.ts';
+import { arcpowerPanelModel, type ArcPowerPanelGpuSection } from './pure/arcpower-panel.ts';
 import { resolveArcPowerPresentation } from './pure/arcpower-presentation.ts';
 import { applyArcPowerSectionFlow } from './components/arcpower-section-flow.ts';
 import { applyArcPowerPresentation } from './components/arcpower-presentation.ts';
@@ -383,6 +383,10 @@ let theme: 'classic' | 'arc' = OVERLAY_THEME_DEFAULT;
 // HUD keeps its untouched six-line stack (render-time fallback: an invalid
 // payload is treated as absent, never as an error).
 let overlayRows: unknown = null;
+// Bumped on every settings push that can change the HUD's layout inputs
+// (scale, rows, stats, renderer). The per-sample render path keys its cached
+// DOM measurements on it instead of forcing layout on every telemetry tick.
+let overlaySettingsRevision = 0;
 let overlayRenderer: OverlayRenderer = 'rtss';
 let softwareRenderer = false;
 let overlayEnabled = false;
@@ -593,6 +597,10 @@ api.onOverlaySettings((settings) => {
   // updates at the user's chosen rate, not the stock 1000 ms).
   applyFpsPollMs(pollMs);
   applyOverlayRowLayout();
+  // Layout inputs changed: every cached measurement (canvas bitmaps, divider
+  // column, panel flow) is stale. The next render re-measures once.
+  invalidateOverlayMeasurements();
+  overlaySettingsRevision += 1;
   if (previousRenderer !== overlayRenderer || previousEnabled !== overlayEnabled) armFpsLoop();
   sizeCanvas();
   render();
@@ -712,25 +720,48 @@ function applyArcPowerRowLayout(gpuCount: number): void {
   root.dataset.arcpowerWindowHeight = String(Math.round(layout.height));
 }
 
+// The classic canvas bitmap only changes with the window/font layout, not
+// with every telemetry sample: cache its CSS box and re-read it after a resize
+// or a settings push (invalidateOverlayMeasurements).
+let classicCanvasBox: { width: number; height: number } | null = null;
+let lastClassicDrawKey = '';
+
 function sizeCanvas(): void {
   // Match the canvas bitmap to its scaled CSS size (the polyline spans the
   // full scaled width).
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(1, Math.round(rect.width));
-  const h = Math.max(1, Math.round(rect.height));
-  if (canvas.width !== w) canvas.width = w;
-  if (canvas.height !== h) canvas.height = h;
+  if (!classicCanvasBox) {
+    const rect = canvas.getBoundingClientRect();
+    classicCanvasBox = {
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(rect.height)),
+    };
+  }
+  if (canvas.width !== classicCanvasBox.width) canvas.width = classicCanvasBox.width;
+  if (canvas.height !== classicCanvasBox.height) canvas.height = classicCanvasBox.height;
+}
+
+/** Drop every cached DOM measurement. Called on resize and on each settings
+ *  push: the next render re-measures once instead of every sample. */
+function invalidateOverlayMeasurements(): void {
+  classicCanvasBox = null;
+  capCanvasBitmap = null;
+  dividerMeasureKey = '';
+  lastArcPowerLayoutKey = '';
+  lastCapSeriesKey = '';
+  lastClassicDrawKey = '';
 }
 
 // Supplementary layout resynchronization for later font/window changes. The
 // render path above remains the authoritative synchronous visibility fix.
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => {
+    invalidateOverlayMeasurements();
     sizeCanvas();
     draw();
   }).observe(canvas);
 }
 window.addEventListener('resize', () => {
+  invalidateOverlayMeasurements();
   sizeCanvas();
   draw();
 });
@@ -744,6 +775,22 @@ function renderedLabel(line: string): string {
 function numberedLabel(line: string, label: 'GPU' | 'VRAM', number: number | null): string {
   const current = renderedLabel(line);
   return number !== null && current === label ? `${label}${number}` : current;
+}
+
+/** Pad a formatted row's label to the shared column width. The value part
+ *  (including the two-space separator) is untouched; an empty row stays
+ *  empty and an unlabeled row (the API badge) is returned as-is. */
+function padOverlayLabel(line: string, width: number): string {
+  if (!line) return line;
+  const separator = line.indexOf('  ');
+  if (separator < 0) return line;
+  const label = line.slice(0, separator);
+  if (label.length >= width) return line;
+  // overlayLines already padded the row to its local max: keep exactly the
+  // two-space separator and the fields, or a short label would end up with
+  // four spaces while a longer one keeps two (same shape as numberedRow).
+  const fields = line.slice(separator).trim();
+  return `${label.padEnd(width)}  ${fields}`;
 }
 
 function numberedRow(line: string, label: 'GPU' | 'VRAM', number: number, labelWidth: number): string {
@@ -772,13 +819,31 @@ function ensureExtraRows(count: number): void {
     extraRowElements.push({ gpu, vram });
   }
   extraRowElements.forEach((row, index) => {
-    row.gpu.style.display = index < count ? 'block' : 'none';
-    row.vram.style.display = index < count ? 'block' : 'none';
+    const display = index < count ? 'block' : 'none';
+    if (row.gpu.style.display !== display) row.gpu.style.display = display;
+    if (row.vram.style.display !== display) row.vram.style.display = display;
   });
 }
 
-function positionOverlayDivider(maxLabelLen: number): void {
-  if (!dividerEl) return;
+// The divider column depends on label widths, font/scale and row structure -
+// never on the per-sample numbers after the label. Cache the measurement and
+// redo it only when one of those inputs changes (or on resize/settings push).
+let dividerMeasureKey = '';
+let dividerMeasure: { left: number | null; top: number | null; bottom: number | null } | null = null;
+
+function dividerKey(maxLabelLen: number): string {
+  return `${maxLabelLen}|${scale}|${secondaryDeviceIds.length}|${chipNamesEnabled ? 1 : 0}|${overlaySettingsRevision}`;
+}
+
+function measureOverlayDivider(maxLabelLen: number): { left: number | null; top: number | null; bottom: number | null } {
+  const rootRect = rootEl.getBoundingClientRect();
+  const fpsRect = fpsEl.getBoundingClientRect();
+  const apiRect = apiEl.getBoundingClientRect();
+  const measured = {
+    left: null as number | null,
+    top: fpsRect.top - rootRect.top,
+    bottom: rootRect.bottom - apiRect.bottom,
+  };
   const rows = [
     fpsEl, cpuEl, memoryEl, gpuEl, vramEl, apiEl,
     gpu2El, vram2El, ...extraRowElements.flatMap((row) => [row.gpu, row.vram]),
@@ -790,10 +855,7 @@ function positionOverlayDivider(maxLabelLen: number): void {
       && (node.textContent?.length ?? 0) >= maxLabelLen + 2;
   });
   const node = row?.querySelector<HTMLElement>('.overlay-row-label')?.firstChild ?? null;
-  if (!row || !node || node.nodeType !== Node.TEXT_NODE) {
-    dividerEl.style.removeProperty('left');
-    return;
-  }
+  if (!row || !node || node.nodeType !== Node.TEXT_NODE) return measured;
 
   // CSS `ch` is usually sufficient, but it can drift from the actual text
   // column when the overlay is scaled or a platform substitutes a font. Use
@@ -810,58 +872,173 @@ function positionOverlayDivider(maxLabelLen: number): void {
   const labelEnd = boundary(maxLabelLen);
   const afterFirstSpace = boundary(maxLabelLen + 1);
   const charWidth = afterFirstSpace - labelEnd;
-  if (!Number.isFinite(labelEnd) || !(charWidth > 0)) {
-    dividerEl.style.removeProperty('left');
-    return;
-  }
-  const rootRect = rootEl.getBoundingClientRect();
-  dividerEl.style.left = `${Math.max(0, labelEnd - rootRect.left + charWidth * 0.75)}px`;
+  if (!Number.isFinite(labelEnd) || !(charWidth > 0)) return measured;
+  measured.left = Math.max(0, labelEnd - rootRect.left + charWidth * 0.75);
+  return measured;
 }
 
+function positionOverlayDivider(maxLabelLen: number): void {
+  if (!dividerEl) return;
+  const key = dividerKey(maxLabelLen);
+  if (key !== dividerMeasureKey || !dividerMeasure) {
+    dividerMeasureKey = key;
+    dividerMeasure = measureOverlayDivider(maxLabelLen);
+  }
+  const { left, top, bottom } = dividerMeasure;
+  if (left === null) dividerEl.style.removeProperty('left');
+  else dividerEl.style.left = `${left}px`;
+  if (top === null) dividerEl.style.removeProperty('top');
+  else dividerEl.style.top = `${top}px`;
+  if (bottom === null) dividerEl.style.removeProperty('bottom');
+  else dividerEl.style.bottom = `${bottom}px`;
+}
+
+// Update the label/value spans in place. The HUD repaints on every telemetry
+// sample; recreating two spans per row per sample was pure garbage - the only
+// thing that changes is the text itself.
 function setColorizedOverlayRow(element: HTMLElement, line: string): void {
   const match = line.match(/^(.*?)(\s{2,})(.*)$/);
+  let header = element.children[0] as HTMLElement | undefined;
+  let values = element.children[1] as HTMLElement | undefined;
   if (!match) {
     if (element.id === 'overlay-api' && line.trim()) {
-      const values = document.createElement('span');
-      values.className = 'overlay-row-values';
-      values.textContent = line.trim();
-      element.replaceChildren(values);
-    } else {
+      if (!header || header.className !== 'overlay-row-values' || element.childElementCount !== 1) {
+        header = document.createElement('span');
+        header.className = 'overlay-row-values';
+        element.replaceChildren(header);
+      }
+      setText(header, line.trim());
+    } else if (element.childElementCount > 0) {
       element.replaceChildren();
     }
     return;
   }
-  const header = document.createElement('span');
-  header.className = 'overlay-row-label';
-  header.textContent = match[1] + match[2];
-  const values = document.createElement('span');
-  values.className = 'overlay-row-values';
-  values.textContent = match[3];
-  element.replaceChildren(header, values);
+  if (!header || !values || element.childElementCount !== 2
+    || header.className !== 'overlay-row-label' || values.className !== 'overlay-row-values') {
+    header = document.createElement('span');
+    header.className = 'overlay-row-label';
+    values = document.createElement('span');
+    values.className = 'overlay-row-values';
+    element.replaceChildren(header, values);
+  }
+  setText(header, match[1] + match[2]);
+  setText(values, match[3]);
 }
 
-function capRow(parent: HTMLElement, label: string, values: string[]): void {
-  const row = document.createElement('div');
-  row.className = 'arcpower-row';
-  const labelEl = document.createElement('span');
-  labelEl.className = 'arcpower-label';
-  labelEl.textContent = label;
-  row.append(labelEl);
-  for (const value of values) {
-    const valueEl = document.createElement('span');
-    valueEl.textContent = value;
-    row.append(valueEl);
-  }
-  parent.append(row);
+function setText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
 }
+
+function setHidden(node: HTMLElement, hidden: boolean): void {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
+interface CapRowRefs {
+  row: HTMLElement;
+  label: HTMLElement;
+  values: HTMLElement[];
+}
+
+interface CapSectionRefs {
+  section: HTMLElement;
+  titleLabel: HTMLElement | null;
+  rows: CapRowRefs[];
+}
+
+function capRowSignature(label: string, valueCount: number): string {
+  return `${label}\u0000${valueCount}`;
+}
+
+/** Reconcile a row list in place: a row keeps its nodes while its label and
+ *  field count are unchanged (only the text updates); it is rebuilt otherwise.
+ *  Structural changes (a stat toggled, a GPU added) are the only rebuilds. */
+function syncCapRows(
+  host: HTMLElement,
+  previous: CapRowRefs[],
+  rows: ReadonlyArray<{ label: string; values: readonly string[] }>,
+): CapRowRefs[] {
+  const next: CapRowRefs[] = [];
+  rows.forEach((model, index) => {
+    const signature = capRowSignature(model.label, model.values.length);
+    let refs = previous[index];
+    if (!refs || refs.row.dataset.capSignature !== signature) {
+      const row = document.createElement('div');
+      row.className = 'arcpower-row';
+      row.dataset.capSignature = signature;
+      const label = document.createElement('span');
+      label.className = 'arcpower-label';
+      label.textContent = model.label;
+      row.append(label);
+      const values = model.values.map((value) => {
+        const valueEl = document.createElement('span');
+        valueEl.textContent = value;
+        row.append(valueEl);
+        return valueEl;
+      });
+      if (refs) refs.row.replaceWith(row);
+      else host.append(row);
+      refs = { row, label, values };
+    } else {
+      setText(refs.label, model.label);
+      refs.values.forEach((node, valueIndex) => setText(node, model.values[valueIndex] ?? ''));
+    }
+    next.push(refs);
+  });
+  for (let index = rows.length; index < previous.length; index += 1) previous[index].row.remove();
+  return next;
+}
+
+function syncCapSections(
+  host: HTMLElement,
+  previous: CapSectionRefs[],
+  sections: ReadonlyArray<ArcPowerPanelGpuSection>,
+  kind: 'gpu' | 'vram',
+): CapSectionRefs[] {
+  const next: CapSectionRefs[] = [];
+  sections.forEach((model, index) => {
+    let refs = previous[index];
+    if (!refs) {
+      const section = document.createElement('section');
+      section.className = kind === 'gpu'
+        ? 'arcpower-section arcpower-gpu-section'
+        : 'arcpower-section arcpower-vram-section';
+      let titleLabel: HTMLElement | null = null;
+      if (kind === 'gpu') {
+        const title = document.createElement('div');
+        title.className = 'arcpower-gpu-title';
+        titleLabel = document.createElement('span');
+        titleLabel.className = 'arcpower-title-label';
+        title.prepend(titleLabel);
+        section.append(title);
+      }
+      host.append(section);
+      refs = { section, titleLabel, rows: [] };
+    }
+    if (refs.titleLabel) setText(refs.titleLabel, model.title);
+    refs.rows = syncCapRows(refs.section, refs.rows, kind === 'gpu' ? model.rows : model.vramRows);
+    next.push(refs);
+  });
+  for (let index = sections.length; index < previous.length; index += 1) previous[index].section.remove();
+  return next;
+}
+
+// The chart bitmap and polyline only change with the panel layout and the
+// FPS series - not with every GPU telemetry sample.
+let capCanvasBitmap: { canvas: HTMLCanvasElement; width: number; height: number } | null = null;
+let lastCapSeriesKey = '';
 
 function capCanvasSize(canvasEl: HTMLCanvasElement | null): void {
   if (!canvasEl) return;
-  const rect = canvasEl.getBoundingClientRect();
-  const width = Math.max(1, Math.round(rect.width));
-  const height = Math.max(1, Math.round(rect.height));
-  if (canvasEl.width !== width) canvasEl.width = width;
-  if (canvasEl.height !== height) canvasEl.height = height;
+  if (!capCanvasBitmap || capCanvasBitmap.canvas !== canvasEl) {
+    const rect = canvasEl.getBoundingClientRect();
+    capCanvasBitmap = {
+      canvas: canvasEl,
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(rect.height)),
+    };
+  }
+  if (canvasEl.width !== capCanvasBitmap.width) canvasEl.width = capCanvasBitmap.width;
+  if (canvasEl.height !== capCanvasBitmap.height) canvasEl.height = capCanvasBitmap.height;
 }
 
 function drawCapSeries(
@@ -873,6 +1050,11 @@ function drawCapSeries(
 ): void {
   if (!canvasEl) return;
   capCanvasSize(canvasEl);
+  const firstPoint = points[0];
+  const lastPoint = points[points.length - 1];
+  const seriesKey = `${canvasEl.width}x${canvasEl.height}|${stroke}|${points.length}|${firstPoint?.t ?? ''}|${lastPoint?.t ?? ''}|${lastPoint?.v ?? ''}`;
+  if (seriesKey === lastCapSeriesKey) return;
+  lastCapSeriesKey = seriesKey;
   const ctx = canvasEl.getContext('2d');
   if (!ctx) return;
   const setAxis = (high: number): void => {
@@ -916,10 +1098,21 @@ function effectiveOverlayStats(): unknown {
   return rows.length > 0 ? dedupeOverlayStats(rows) : stats;
 }
 
+// Cached panel nodes: the Arc Power panel is built once per structural shape
+// (GPU count, enabled stats, labels) and every later sample only rewrites the
+// text nodes - the old path rebuilt the whole panel DOM on each telemetry tick.
+let gpuSectionRefs: CapSectionRefs[] = [];
+let vramSectionRefs: CapSectionRefs[] = [];
+let cpuRowRefs: CapRowRefs[] = [];
+let cpuTitleLabelRef: HTMLElement | null = null;
+let fpsTitleRef: HTMLElement | null = null;
+let frametimeHeadingRef: HTMLElement | null = null;
+let summaryItemRefs: HTMLElement[] | null = null;
+let lastOverlayLabelWidth = '';
+let lastArcPowerLayoutKey = '';
+
 function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
   if (!arcpowerGpuSections) return;
-  arcpowerGpuSections.replaceChildren();
-  arcpowerVramSections?.replaceChildren();
   const primary = currentDisplayDevice();
   const gpuEntries: Array<{ sample: TelemetrySample | null; device: OverlayDeviceIdentity | null; ordinal: number }> = [
     { sample: displaySample, device: primary, ordinal: overlayDisplayOrdinal || 1 },
@@ -957,63 +1150,51 @@ function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
     temperatureUnit,
     rowLabels: overlayRowLabels(overlayRows),
   });
-  model.gpuSections.forEach((sectionModel) => {
-    const section = document.createElement('section');
-    section.className = 'arcpower-section arcpower-gpu-section';
-    const title = document.createElement('div');
-    title.className = 'arcpower-gpu-title';
-    const name = document.createElement('span');
-    name.className = 'arcpower-title-label';
-    name.textContent = sectionModel.title;
-    title.prepend(name);
-    section.append(title);
-    for (const row of sectionModel.rows) capRow(section, row.label, row.values);
-    arcpowerGpuSections.append(section);
-    // The vram row category is its own section (owner decision): the section
-    // holds one memory row per GPU so secondary adapters map into the plan
-    // without nesting inside another GPU's section.
-    if (arcpowerVramSections) {
-      const vramSection = document.createElement('section');
-      vramSection.className = 'arcpower-section arcpower-vram-section';
-      for (const row of sectionModel.vramRows) capRow(vramSection, row.label, row.values);
-      arcpowerVramSections.append(vramSection);
-    }
-  });
+  gpuSectionRefs = syncCapSections(arcpowerGpuSections, gpuSectionRefs, model.gpuSections, 'gpu');
+  // The vram row category is its own section (owner decision): the section
+  // holds one memory row per GPU so secondary adapters map into the plan
+  // without nesting inside another GPU's section.
+  if (arcpowerVramSections) {
+    vramSectionRefs = syncCapSections(arcpowerVramSections, vramSectionRefs, model.gpuSections, 'vram');
+  }
 
   if (arcpowerCpuTitle) {
-    const cpuName = document.createElement('span');
-    cpuName.className = 'arcpower-title-label';
-    cpuName.textContent = model.cpuTitle;
-    arcpowerCpuTitle.replaceChildren(cpuName);
+    let cpuName = cpuTitleLabelRef;
+    if (!cpuName || !cpuName.isConnected) {
+      cpuName = document.createElement('span');
+      cpuName.className = 'arcpower-title-label';
+      arcpowerCpuTitle.replaceChildren(cpuName);
+      cpuTitleLabelRef = cpuName;
+    }
+    setText(cpuName, model.cpuTitle);
   }
   const cpuSection = arcpowerCpuTitle?.parentElement;
-  if (cpuSection) {
-    [...cpuSection.querySelectorAll<HTMLElement>('.arcpower-row')].forEach((row) => row.remove());
-    for (const row of model.cpuRows) capRow(cpuSection, row.label, row.values);
-  }
-  if (arcpowerMemory) arcpowerMemory.textContent = model.ram.value;
+  if (cpuSection) cpuRowRefs = syncCapRows(cpuSection, cpuRowRefs, model.cpuRows);
+  if (arcpowerMemory) setText(arcpowerMemory, model.ram.value);
   if (arcpowerMemoryRow) {
-    arcpowerMemoryRow.hidden = !model.ram.visible;
+    setHidden(arcpowerMemoryRow, !model.ram.visible);
     const label = arcpowerMemoryRow.querySelector<HTMLElement>('.arcpower-label');
-    if (label) label.textContent = model.ram.label;
+    if (label) setText(label, model.ram.label);
   }
-  if (arcpowerApi) arcpowerApi.textContent = model.api.value;
+  if (arcpowerApi) setText(arcpowerApi, model.api.value);
   if (arcpowerApiRow) {
-    arcpowerApiRow.hidden = !model.api.visible;
+    setHidden(arcpowerApiRow, !model.api.visible);
     const label = arcpowerApiRow.querySelector<HTMLElement>('.arcpower-label');
-    if (label) label.textContent = model.api.label;
+    if (label) setText(label, model.api.label);
   }
   if (arcpowerFpsSection) {
-    let title = arcpowerFpsSection.querySelector<HTMLElement>('.arcpower-fps-title');
     if (model.fpsTitle) {
-      if (!title) {
+      let title = fpsTitleRef;
+      if (!title || !title.isConnected) {
         title = document.createElement('div');
         title.className = 'arcpower-section-title arcpower-fps-title';
         arcpowerFpsSection.prepend(title);
+        fpsTitleRef = title;
       }
-      title.textContent = model.fpsTitle;
-    } else {
-      title?.remove();
+      setText(title, model.fpsTitle);
+    } else if (fpsTitleRef) {
+      fpsTitleRef.remove();
+      fpsTitleRef = null;
     }
   }
   const summaryNodes: Record<string, HTMLElement | null> = {
@@ -1025,21 +1206,49 @@ function renderArcPowerOverlay(displaySample: TelemetrySample | null): void {
   };
   for (const item of model.summaryItems) {
     const node = summaryNodes[item.id];
-    if (node) node.textContent = item.value;
+    if (node) setText(node, item.value);
   }
-  if (arcpowerFrametimeValue) arcpowerFrametimeValue.textContent = model.frametimeValue;
-  const frametimeHeading = arcpowerFrametimeCard?.querySelector<HTMLElement>('.arcpower-chart-heading span:first-child');
-  if (frametimeHeading) frametimeHeading.textContent = model.frametimeLabel;
+  if (arcpowerFrametimeValue) setText(arcpowerFrametimeValue, model.frametimeValue);
+  if (arcpowerFrametimeCard) {
+    if (!frametimeHeadingRef || !frametimeHeadingRef.isConnected) {
+      frametimeHeadingRef = arcpowerFrametimeCard.querySelector<HTMLElement>('.arcpower-chart-heading span:first-child');
+    }
+    if (frametimeHeadingRef) setText(frametimeHeadingRef, model.frametimeLabel);
+    setHidden(arcpowerFrametimeCard, !model.frametimeVisible);
+  }
   if (arcpowerSummary) {
-    arcpowerSummary.hidden = !model.summaryVisible;
-    const summaryItems = arcpowerSummary.querySelectorAll<HTMLElement>(':scope > div');
-    summaryItems.forEach((item, index) => {
-      item.hidden = !model.summaryItems[index]?.enabled;
+    setHidden(arcpowerSummary, !model.summaryVisible);
+    if (!summaryItemRefs) summaryItemRefs = [...arcpowerSummary.querySelectorAll<HTMLElement>(':scope > div')];
+    summaryItemRefs.forEach((item, index) => {
+      setHidden(item, !model.summaryItems[index]?.enabled);
     });
   }
-  if (arcpowerFrametimeCard) arcpowerFrametimeCard.hidden = !model.frametimeVisible;
-  applyArcPowerRowLayout(gpuEntries.length);
+  // The row plan only moves with settings, GPU count or the API row's vanish
+  // rule - never with a sample value. The flow helper measures the panel, so
+  // running it per sample was the costliest layout read in this render path.
+  const gpuCount = gpuEntries.length;
+  const layoutKey = `${gpuCount}|${overlaySettingsRevision}|${model.api.visible ? 1 : 0}`;
+  if (layoutKey !== lastArcPowerLayoutKey) {
+    lastArcPowerLayoutKey = layoutKey;
+    applyArcPowerRowLayout(gpuCount);
+    // The flow helper just moved the chart box; re-measure it on next draw.
+    capCanvasBitmap = null;
+    lastCapSeriesKey = '';
+  }
   drawCapSeries(arcpowerFrametimeCanvas, series, '#5bd5ff', arcpowerFrametimeAxisTop, arcpowerFrametimeAxisBottom);
+}
+
+// Telemetry pushes arrive several times per second per adapter lane, and each
+// one used to repaint synchronously. Coalesce them into one animation frame:
+// only the latest sample state is ever visible, so intermediate paints are
+// wasted work. Settings pushes still render synchronously (they own layout).
+let renderFrame: number | null = null;
+function scheduleRender(): void {
+  if (renderFrame !== null) return;
+  renderFrame = window.requestAnimationFrame(() => {
+    renderFrame = null;
+    render();
+  });
 }
 
 function render(): void {
@@ -1100,76 +1309,64 @@ function render(): void {
     ]),
   ];
   const maxLabelLen = Math.max(4, ...labelLengths);
-  const primaryOptions = chipNamesEnabled
-    ? { chipLabels: { cpu: cpuChipLabel, gpu: gpuChipLabel }, labelWidth: maxLabelLen, temperatureUnit }
-    : { labelWidth: maxLabelLen, temperatureUnit };
-  const paddedLines = overlayLines(
-    displaySample, latestFps, stats, latestLow1Pct, latestP99, latestApi,
-    latestAvgFps, latestLow01Pct, displaySample?.memoryUsedBytes ?? null,
-    primaryOptions,
-  );
-  const paddedSecondaryRows = secondaryRows.map(({ sample, gpuLabel, index, ordinal }) => {
-    const options = chipNamesEnabled
-      ? { chipLabels: { cpu: null, gpu: gpuLabel }, labelWidth: maxLabelLen, temperatureUnit }
-      : { labelWidth: maxLabelLen, temperatureUnit };
-    return {
-      index,
-      ordinal,
-      lines: overlayLines(
-        sample, null, stats, null, null, null, null, null,
-        sample?.memoryUsedBytes ?? null,
-        options,
-      ),
-    };
-  });
+  // One formatting pass: overlayLines already padded each row to its own local
+  // max, so the shared column is applied by inserting spaces after the label.
+  // The old path formatted every line twice just to redo that padding.
+  const fpsLine = padOverlayLabel(lines.fpsLine, maxLabelLen);
+  const cpuLine = padOverlayLabel(lines.cpuLine, maxLabelLen);
+  const memoryLine = padOverlayLabel(lines.memoryLine, maxLabelLen);
+  const gpuLine = padOverlayLabel(lines.gpuLine, maxLabelLen);
+  const vramLine = padOverlayLabel(lines.vramLine, maxLabelLen);
 
-  setColorizedOverlayRow(fpsEl, paddedLines.fpsLine);
-  setColorizedOverlayRow(cpuEl, paddedLines.cpuLine);
-  setColorizedOverlayRow(memoryEl, paddedLines.memoryLine);
-  setColorizedOverlayRow(gpuEl, primaryNumber === null ? paddedLines.gpuLine : numberedRow(paddedLines.gpuLine, 'GPU', primaryNumber, maxLabelLen));
-  setColorizedOverlayRow(vramEl, primaryNumber === null ? paddedLines.vramLine : numberedRow(paddedLines.vramLine, 'VRAM', primaryNumber, maxLabelLen));
-  gpu2El.style.display = hasSecondary ? 'block' : 'none';
-  vram2El.style.display = hasSecondary ? 'block' : 'none';
-  gpu2El.textContent = '';
-  vram2El.textContent = '';
-  for (const { index, ordinal, lines: secondaryLines } of paddedSecondaryRows) {
-    const row = index === 0 ? { gpu: gpu2El, vram: vram2El } : extraRowElements[index - 1];
-    setColorizedOverlayRow(row.gpu, chipNamesEnabled
-      ? secondaryLines.gpuLine
-      : numberedRow(secondaryLines.gpuLine, 'GPU', ordinal, maxLabelLen));
-    setColorizedOverlayRow(row.vram, numberedRow(secondaryLines.vramLine, 'VRAM', ordinal, maxLabelLen));
+  setColorizedOverlayRow(fpsEl, fpsLine);
+  setColorizedOverlayRow(cpuEl, cpuLine);
+  setColorizedOverlayRow(memoryEl, memoryLine);
+  setColorizedOverlayRow(gpuEl, primaryNumber === null ? gpuLine : numberedRow(gpuLine, 'GPU', primaryNumber, maxLabelLen));
+  setColorizedOverlayRow(vramEl, primaryNumber === null ? vramLine : numberedRow(vramLine, 'VRAM', primaryNumber, maxLabelLen));
+  const secondaryDisplay = hasSecondary ? 'block' : 'none';
+  if (gpu2El.style.display !== secondaryDisplay) gpu2El.style.display = secondaryDisplay;
+  if (vram2El.style.display !== secondaryDisplay) vram2El.style.display = secondaryDisplay;
+  // Only the no-secondary case needs an explicit clear: with secondary rows
+  // the loop below overwrites the same nodes in place.
+  if (!hasSecondary) {
+    if (gpu2El.textContent !== '') gpu2El.textContent = '';
+    if (vram2El.textContent !== '') vram2El.textContent = '';
   }
-  setColorizedOverlayRow(apiEl, paddedLines.apiLine);
+  for (const { index, ordinal, lines: secondaryLines } of secondaryRows) {
+    const row = index === 0 ? { gpu: gpu2El, vram: vram2El } : extraRowElements[index - 1];
+    const secondaryGpu = padOverlayLabel(secondaryLines.gpuLine, maxLabelLen);
+    const secondaryVram = padOverlayLabel(secondaryLines.vramLine, maxLabelLen);
+    setColorizedOverlayRow(row.gpu, chipNamesEnabled
+      ? secondaryGpu
+      : numberedRow(secondaryGpu, 'GPU', ordinal, maxLabelLen));
+    setColorizedOverlayRow(row.vram, numberedRow(secondaryVram, 'VRAM', ordinal, maxLabelLen));
+  }
+  setColorizedOverlayRow(apiEl, lines.apiLine);
   // M6/M6-amd2: the frametime stat is NOT a line - it toggles the canvas
   // strip's AND the value line's visibility together (a fully-off line
   // writes '' into its KEPT div, but the strip + the number are HIDDEN -
   // an empty 31rem strip / a stale number would still occupy space).
-  canvas.style.display = paddedLines.frametimeEnabled ? '' : 'none';
-  valueEl.style.display = paddedLines.frametimeEnabled ? '' : 'none';
+  const frametimeDisplay = lines.frametimeEnabled ? '' : 'none';
+  if (canvas.style.display !== frametimeDisplay) canvas.style.display = frametimeDisplay;
+  if (valueEl.style.display !== frametimeDisplay) valueEl.style.display = frametimeDisplay;
   // The value line: the latest derived frame time (max 2 decimals; the
   // honest '-' when the last poll had nothing to derive from).
-  valueEl.textContent = paddedLines.frametimeEnabled ? formatFrametime(latestFrameTime) : '';
+  const frametimeText = lines.frametimeEnabled ? formatFrametime(latestFrameTime) : '';
+  if (valueEl.textContent !== frametimeText) valueEl.textContent = frametimeText;
   // M18/M19b: the header-divider column - the --overlay-label-w CSS var in
   // ch (WITH the unit - '4ch' / '9ch', never a bare number: a unit-less
   // value inside the calc is invalid at computed-value time) from the same
   // shared max passed to every formatter above. Physical GPU ordinals widen
   // the column when a non-display adapter is selected on its own, as do the
   // multi-adapter rows and long secondary chip labels.
-  document.documentElement.style.setProperty('--overlay-label-w', `${maxLabelLen}ch`);
-  positionOverlayDivider(maxLabelLen);
-  // M18/M19b: the divider's top/bottom - the FPS row's top to the API
-  // row's bottom, relative to the root (measured like sizeCanvas() reads
-  // the canvas rect - getBoundingClientRect, so it adapts to the scale and
-  // to collapsed empty rows). M19b: the API row JOINED the divider column
-  // - the line now spans fps -> api (the frametime strip stays BELOW the
-  // divider's bottom).
-  if (dividerEl) {
-    const rootRect = rootEl.getBoundingClientRect();
-    const fpsRect = fpsEl.getBoundingClientRect();
-    const apiRect = apiEl.getBoundingClientRect();
-    dividerEl.style.top = `${fpsRect.top - rootRect.top}px`;
-    dividerEl.style.bottom = `${rootRect.bottom - apiRect.bottom}px`;
+  const labelColumnWidth = `${maxLabelLen}ch`;
+  if (labelColumnWidth !== lastOverlayLabelWidth) {
+    lastOverlayLabelWidth = labelColumnWidth;
+    document.documentElement.style.setProperty('--overlay-label-w', labelColumnWidth);
   }
+  // Sets the left/top/bottom of the divider from the cached measurement
+  // (re-measured only when a layout input changes - see measureOverlayDivider).
+  positionOverlayDivider(maxLabelLen);
   // The visibility transition must be ordered display -> backing bitmap -> draw.
   sizeCanvas();
   draw();
@@ -1178,6 +1375,12 @@ function render(): void {
 /** The frametime polyline - ONLY the 1.5px line (no grid, no background
  *  rect). The y axis auto-scales to the series (the pure/graph math). */
 function draw(): void {
+  // The polyline only changes with the series, the stroke or the bitmap size.
+  const firstPoint = series[0];
+  const lastPoint = series[series.length - 1];
+  const drawKey = `${canvas.width}x${canvas.height}|${theme}|${color}|${series.length}|${firstPoint?.t ?? ''}|${lastPoint?.t ?? ''}|${lastPoint?.v ?? ''}`;
+  if (drawKey === lastClassicDrawKey) return;
+  lastClassicDrawKey = drawKey;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1249,7 +1452,7 @@ api.onTelemetrySample((sample) => {
   ) {
     latestSample = sample;
   }
-  render();
+  scheduleRender();
 });
 
 // M3b: the fps poll runs on its OWN loop (the overlay keeps working when
@@ -1365,7 +1568,7 @@ function armFpsLoop(): void {
         const now = Date.now() / 1000;
         series = trimSeriesWindow(pushSeries(series, now, ft, FRAMETIME_DRAW_POINTS), now, FRAMETIME_WINDOW_S);
       }
-      render();
+      scheduleRender();
     })();
   }, pollMs);
 }
@@ -1489,6 +1692,9 @@ async function configureOverlayDevices(
     try { await api.overlayResize(monitored.length); } catch { /* best effort */ }
   }
   if (requestGeneration !== overlayRequestGeneration || generation !== overlayConfigureGeneration) return;
+  // Device set/labels changed: cached measurements (divider column, panel
+  // flow) are stale even when the GPU count happens to stay the same.
+  overlaySettingsRevision += 1;
   render();
 }
 api.onDeviceSelectionUpdated((payload) => {
@@ -1581,6 +1787,7 @@ async function bootNamesFetch(): Promise<void> {
     projectCurrentChipLabels(primaryLabel);
     cpuChipLabel = chipLabelCpu(sysinfo?.cpu?.name ?? null);
     cpuHumanName = humanCpuName(sysinfo?.cpu?.name ?? null);
+    overlaySettingsRevision += 1;
     render();
   } catch {
     // The labels stay null and the overlay keeps honest '-' readouts.

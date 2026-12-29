@@ -16,63 +16,6 @@ pub(crate) mod native_installer;
 
 
 
-#[derive(Debug)]
-pub struct CompatibilityRuntime { pub executable: PathBuf, pub app_argument: Option<PathBuf> }
-
-fn checked(executable: PathBuf, app_argument: Option<PathBuf>) -> Result<CompatibilityRuntime, String> {
-    if !executable.is_absolute() || !executable.is_file() || app_argument.as_ref().is_some_and(|path| !path.is_absolute() || !path.exists()) {
-        return Err("The fixed Arc Power compatibility runtime is missing; rebuild or repair this installation".into());
-    }
-    Ok(CompatibilityRuntime { executable, app_argument })
-}
-
-fn discover_at(host: &Path, development_root: Option<&Path>, override_paths: Option<(PathBuf, PathBuf)>) -> Result<CompatibilityRuntime, String> {
-    if let Some((executable, app)) = override_paths { return checked(executable, Some(app)); }
-    if let Some(root) = development_root {
-        return checked(root.join("node_modules/electron/dist/electron.exe"), Some(root.to_owned()));
-    }
-    let directory = host.parent().ok_or("Cannot locate native host directory")?.join("compatibility-backend");
-    let archive = directory.join("resources/app.asar");
-    if !archive.is_file() { return Err("Packaged compatibility-backend/resources/app.asar is missing".into()); }
-    let packaged = directory.join("ArcPower.Backend.exe");
-    if packaged.is_file() { checked(packaged, None) }
-    else { checked(directory.join("electron.exe"), Some(archive)) }
-}
-
-pub fn discover() -> Result<CompatibilityRuntime, String> {
-    let host = std::env::current_exe().map_err(|e| e.to_string())?;
-    let root = if cfg!(debug_assertions) { Path::new(env!("CARGO_MANIFEST_DIR")).parent() } else { None };
-    // Source-checkout overrides are development-only. A released host can run
-    // only its fixed packaged compatibility-backend directory.
-    let overrides = if cfg!(debug_assertions) {
-        match (std::env::var_os("ARC_POWER_BROKER_EXECUTABLE"), std::env::var_os("ARC_POWER_BROKER_APP_PATH")) {
-            (Some(executable), Some(app)) => Some((executable.into(), app.into())),
-            (None, None) => None,
-            _ => return Err("Both development compatibility runtime overrides must be supplied together".into()),
-        }
-    } else { None };
-    discover_at(&host, root, overrides)
-}
-
-pub fn command(runtime: &CompatibilityRuntime) -> Command {
-    let mut command = Command::new(&runtime.executable);
-    if let Some(app) = &runtime.app_argument { command.arg(app); }
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    command
-}
-
-pub fn run_boot_apply() -> Result<i32, String> {
-    let runtime = discover()?;
-    let status = command(&runtime).arg("--boot-apply")
-        .env_remove("ELECTRON_RUN_AS_NODE")
-        .env_remove("ARC_POWER_TAURI_SESSION").env_remove("ARC_POWER_TAURI_PIPE")
-        .status().map_err(|e| format!("Cannot start the existing boot-apply service: {e}"))?;
-    Ok(status.code().unwrap_or(1))
-}
-
 /// The portable updater helper runs from the already-loaded native host image,
 /// waits for its parent to exit, then replaces the outer wrapper with a
 /// receipt-verified release. It does not initialize Tauri or the compatibility
@@ -521,31 +464,5 @@ mod tests {
         assert!(error.contains("missing"), "{error}");
         assert!(!relaunched);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn discovers_fixed_development_and_staged_distribution_without_executing_them() {
-        let root = std::env::temp_dir().join(format!("ArcPower-Tauri-Discovery-Test-{}", rand::random::<u128>()));
-        let development = root.join("checkout");
-        let electron = development.join("node_modules/electron/dist/electron.exe");
-        std::fs::create_dir_all(electron.parent().unwrap()).unwrap();
-        std::fs::write(&electron, b"not an executable; discovery fixture only").unwrap();
-        let host = root.join("host.exe");
-        let found = discover_at(&host, Some(&development), None).unwrap();
-        assert_eq!(found.executable, electron);
-        assert_eq!(found.app_argument, Some(development.clone()));
-        assert!(discover_at(&host, None, None).is_err());
-        let backend = root.join("compatibility-backend");
-        std::fs::create_dir_all(backend.join("resources")).unwrap();
-        std::fs::write(backend.join("resources/app.asar"), b"archive fixture").unwrap();
-        std::fs::write(backend.join("ArcPower.Backend.exe"), b"binary fixture").unwrap();
-        let found = discover_at(&host, None, None).unwrap();
-        assert_eq!(found.executable, backend.join("ArcPower.Backend.exe"));
-        assert!(found.app_argument.is_none());
-        // Remove only this exact fixture tree, with its resolved root checked.
-        let resolved = root.canonicalize().unwrap();
-        assert_eq!(resolved.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
-        assert!(resolved.file_name().unwrap().to_str().unwrap().starts_with("ArcPower-Tauri-Discovery-Test-"));
-        std::fs::remove_dir_all(resolved).unwrap();
     }
 }

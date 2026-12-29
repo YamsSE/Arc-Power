@@ -48,6 +48,15 @@ export function formatDriverDate(raw: string | null | undefined): string | null 
 }
 
 /**
+ * Driver package size: GB with two decimals at/above 1 GiB, otherwise
+ * whole MB. Callers own any unavailable/invalid guard (the driver library
+ * shows 'Size unavailable' instead of calling this).
+ */
+export function formatDriverSize(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / (1024 ** 3)).toFixed(2)} GB` : `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
+}
+
+/**
  * Shader units for a GPU with `numXeCores` Xe cores: 16 EUs per Xe core,
  * 8 shader lanes per EU (A770: 32 * 16 * 8 = 4096).
  */

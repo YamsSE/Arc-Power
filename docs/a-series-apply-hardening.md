@@ -1,8 +1,8 @@
 # A-series apply hardening (Phase A: JS/renderer)
 
 Status: Phase A (T1-T5) implemented in the JS/renderer surfaces. The native
-half (T6-T11) is blocked on a concurrent A380 branch and is not described as
-done here.
+A380 safety work now lives in `docs/tuning-safety-model.md`; the private
+identity and Sysman diagnostic seams remain mock/fake-only and uninvoked.
 
 Evidence class: **mock/fixture only**. Phase A ran no live Sysman/IGCL probe,
 performed no voltage write and no fan capability probe; every result below
@@ -15,9 +15,10 @@ is a hardware capability claim.
 
 `src/shared/reset-verdict.js` exports `resetStockVerdict(state, caps)`:
 `{ stock, failures, policyNotes, lockHeld }`. It is the single classifier for
-the broker's reset verification (`src/main/ipc-core.js`), the boot/tray apply
-(`src/main/apply-on-boot.js`) and the Profiles page (through
-`tuningStateIsStock` in `src/renderer/pure/settings.ts`).
+the broker's reset verification (`src/main/ipc-core.js`) and the Profiles page
+(through `tuningStateIsStock` in `src/renderer/pure/settings.ts`). The legacy
+Electron boot/tray apply that also used it was removed in the Electron-free
+1.4.2 tree.
 
 - A supported control that is non-finite or outside the driver's live
   `[min, max]` is a failure. A key absent from the state was never read and is
@@ -108,8 +109,8 @@ The A-series temperature rows are 90 C (the A380 row in BOTH shapes, the A750/A7
 (`docs/igcl-integration.md` 8c: 125 -> 115 KMD clamp; 100/110 persist). The
 A380 Advanced row deliberately stays 90 C - there is no evidence for a higher
 A380 KMD ceiling - and the 115 C extended path exists for the A770/A750.
-Reconciling the row with the driver clamp on the native path is PENDING THE
-BLOCKED NATIVE WORK (T6-T11); Phase A changes no ceiling.
+The native path keeps the A380 row at 90 C in both shapes; Phase A changes
+no ceiling.
 
 ### C7 - evidence class: mock-only JS proof is not a hardware claim
 

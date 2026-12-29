@@ -238,8 +238,10 @@ mod tests {
 
     #[test]
     fn shutdown_during_a_slow_write_is_bounded_and_never_hangs() {
+        let (write_started_tx, write_started_rx) = std_mpsc::channel::<()>();
         let (done_tx, _done_rx) = std_mpsc::channel::<()>();
         let worker = Arc::new(SerialWorker::<u32, u32>::spawn("test-shutdown", move |request| {
+            let _ = write_started_tx.send(());
             thread::sleep(Duration::from_millis(600));
             let _ = done_tx.send(());
             Ok(request)
@@ -248,7 +250,9 @@ mod tests {
             let worker = Arc::clone(&worker);
             thread::spawn(move || worker.submit(7, Duration::from_secs(5)))
         };
-        thread::sleep(Duration::from_millis(50));
+        // Wait for the write to enter the worker before starting the bounded
+        // shutdown; a fixed sleep races a slow-to-start submitter thread.
+        write_started_rx.recv_timeout(Duration::from_secs(3)).expect("the slow write started");
         let started = Instant::now();
         let joined = worker.shutdown(Duration::from_millis(80));
         let elapsed = started.elapsed();

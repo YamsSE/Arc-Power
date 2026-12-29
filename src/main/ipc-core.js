@@ -75,7 +75,7 @@ const require = createRequire(import.meta.url);
 // when no electron app exists (tests).
 const PKG_VERSION = require('../../package.json').version ?? '0.0.0';
 
-const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
+const RECORDING_PATCH_KEYS = new Set(['location', 'runtimePath', 'mode', 'fps', 'resolution', 'encoderId', 'rateControl', 'bitrateKbps', 'maxBitrateKbps', 'rateControlQuality', 'keyframeIntervalSec', 'targetUsage', 'bFrames', 'captureTarget', 'captureColorMode', 'showCursor', 'replayLengthSec', 'instantReplayAutoStart', 'replayMarkersEnabled', 'hotkeys', 'audio']);
 export { recordingAbsolutePath };
 
 const execFileAsync = promisify(execFile);
@@ -238,6 +238,9 @@ function recordingPatch(patch) {
   if (patch.rateControl !== undefined && !['CBR', 'VBR', 'CQP', 'ICQ'].includes(patch.rateControl)) throw new Error('recording-settings-save: invalid rate control');
   if (patch.rateControlQuality !== undefined && (!Number.isSafeInteger(patch.rateControlQuality) || patch.rateControlQuality < 1 || patch.rateControlQuality > 63)) throw new Error('recording-settings-save: quality must be an integer from 1 to 63');
   if (patch.rateControl === 'ICQ' && patch.rateControlQuality !== undefined && patch.rateControlQuality > 51) throw new Error('recording-settings-save: ICQ quality must be an integer from 1 to 51');
+  if (patch.keyframeIntervalSec !== undefined && patch.keyframeIntervalSec !== null && ![1, 2, 4, 6].includes(patch.keyframeIntervalSec)) throw new Error('recording-settings-save: invalid keyframe interval');
+  if (patch.targetUsage !== undefined && patch.targetUsage !== null && !['quality', 'balanced', 'speed'].includes(patch.targetUsage)) throw new Error('recording-settings-save: invalid target usage');
+  if (patch.bFrames !== undefined && patch.bFrames !== null && ![0, 1, 2, 3].includes(patch.bFrames)) throw new Error('recording-settings-save: invalid B-frames value');
   if (patch.captureColorMode !== undefined && !RECORDING_CAPTURE_COLOR_MODES.includes(patch.captureColorMode)) throw new Error('recording-settings-save: invalid capture color mode');
   if (patch.showCursor !== undefined && typeof patch.showCursor !== 'boolean') throw new Error('recording-settings-save: show cursor must be a boolean');
   if (patch.instantReplayAutoStart !== undefined && typeof patch.instantReplayAutoStart !== 'boolean') throw new Error('recording-settings-save: auto-start must be a boolean');
@@ -763,6 +766,9 @@ export function sanitizeSettings(payload) {
     } else if (key === 'vfCurveProfileStock') {
       if (value !== true) throw new Error('vfCurveProfileStock must be true');
       out[key] = true;
+    } else if (key === 'vfCurveAdaptiveNormalization' || key === 'vfCurveStrictNormalization' || key === 'vfCurveRestoreWrite') {
+      if (value !== true) throw new Error(`${key} must be true`);
+      out[key] = true;
     } else if (key === 'vfCurve' || key === 'vfCurveBaseline' || key === 'vfCurveStockReference' || key === 'fanCurve') {
       if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CURVE_POINTS) {
         throw new Error(`${key} must be a non-empty array of at most ${MAX_CURVE_POINTS} points`);
@@ -789,6 +795,32 @@ export function sanitizeSettings(payload) {
   if (out.vfCurveResetToDefault === true && !Array.isArray(out.vfCurve)) {
     throw new Error('vfCurveResetToDefault requires vfCurve');
   }
+  if (out.vfCurveAdaptiveNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveAdaptiveNormalization requires vfCurve');
+  }
+  if (out.vfCurveAdaptiveNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveAdaptiveNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && !Array.isArray(out.vfCurve)) {
+    throw new Error('vfCurveStrictNormalization requires vfCurve');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveResetToDefault === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with reset intent');
+  }
+  if (out.vfCurveStrictNormalization === true && out.vfCurveAdaptiveNormalization === true) {
+    throw new Error('vfCurveStrictNormalization cannot be combined with vfCurveAdaptiveNormalization');
+  }
+  // Restore context (UD1): trusted only in the exact validated restore
+  // shape -- vfCurve plus optional vfCurveBaseline and the marker,
+  // nothing else. A manual batch, profile, reset, or mode-flag payload
+  // carrying the marker fails closed here so it can never bypass the
+  // manual bracket-safety verdict through the restore verdict.
+  if (out.vfCurveRestoreWrite === true) {
+    const allowed = new Set(['vfCurve', 'vfCurveBaseline', 'vfCurveRestoreWrite']);
+    if (!Array.isArray(out.vfCurve) || !Object.keys(out).every((key) => allowed.has(key))) {
+      throw new Error('vfCurveRestoreWrite requires the exact validated restore shape');
+    }
+  }
   if (out.vfCurveProfileStock === true
     && (Array.isArray(out.vfCurve) || refs.length > 0 || out.vfCurveResetToDefault === true)) {
     throw new Error('vfCurveProfileStock cannot include explicit VF curve points or reference metadata');
@@ -799,6 +831,32 @@ export function sanitizeSettings(payload) {
     throw new Error('vfCurveProfileStock cannot be combined with nonzero core offsets');
   }
   return out;
+}
+
+// Session/restore markers a persisted profile must never carry: a manual
+// mode flag or the restore marker re-entering a later profile apply would
+// bypass bracket safety. Shared by profiles-save, profiles-update-settings
+// and profiles-import so every persistence path enforces the same shape.
+const PROFILE_SESSION_MARKER_KEYS = [
+  'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite',
+  'vfCurveSearchAdmission', 'vfCurveAutoTuned',
+];
+
+/**
+ * Sanitize profile tuning settings for persistence: strip the session
+ * markers, then run the full apply-settings validator (unknown or malformed
+ * controls throw). Import callers catch the throw per profile and report it
+ * instead of persisting a partially understood settings object.
+ * @param {unknown} settings
+ * @returns {import('./backend/backend.interface.js').Settings}
+ */
+export function sanitizeProfileSettingsForPersist(settings) {
+  if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) {
+    throw new Error('apply-settings payload must be a plain object');
+  }
+  const stripped = { ...settings };
+  for (const key of PROFILE_SESSION_MARKER_KEYS) delete stripped[key];
+  return sanitizeSettings(stripped);
 }
 
 function validateProfileUpdateFanTuple(settings, previous) {
@@ -4655,7 +4713,7 @@ export function createIpcHandlers({
       // device key is the only target authority; numeric ids stay internal
       // to the current telemetry session.
       'stability-run-start': async (payload) => {
-        if (!stabilityService?.start) throw new Error('Stability Lab is unavailable');
+        if (!stabilityService?.start) throw new Error('Stability test is unavailable');
         return stabilityService.start(payload);
       },
       'stability-run-status': async (runId) => {
@@ -4864,6 +4922,37 @@ export function createIpcHandlers({
         // raw result would be a silent-empty CPU card if ever passed
         // directly (the M4-D product bug) - accept both.
         return typeof sysinfo.get === 'function' ? sysinfo.get() : sysinfo;
+      },
+
+      // Explicit one-shot read-only Intel-driver PCIe state check. Electron
+      // has no live driver path: this dev-only compatibility handler answers
+      // honestly unavailable and never probes hardware.
+      'pcie:check-link': async (...args) => {
+        if (args.length !== 1 || !args[0] || typeof args[0] !== 'object' || Array.isArray(args[0])) {
+          throw new Error('pcie:check-link expects one request');
+        }
+        const request = args[0];
+        const raw = request.bdf;
+        const bdf = raw && typeof raw === 'object' && !Array.isArray(raw) ? {
+          domain: Number.isInteger(raw.domain) ? raw.domain : null,
+          bus: Number.isInteger(raw.bus) ? raw.bus : 0,
+          device: Number.isInteger(raw.device) ? raw.device : 0,
+          function: Number.isInteger(raw.function) ? raw.function : 0,
+        } : null;
+        return {
+          v: 1,
+          kind: 'unsupported',
+          target: {
+            deviceKey: typeof request.deviceKey === 'string' ? request.deviceKey : '',
+            bdf,
+            driverVersion: typeof request.driverVersion === 'string' ? request.driverVersion : null,
+            generation: Number.isInteger(request.generation) ? request.generation : 0,
+          },
+          reason: 'driver-unavailable',
+          source: 'sysman',
+          snapshot: true,
+          capturedAt: Date.now(),
+        };
       },
 
       // M4-D: the integrated-title-bar window controls. No payload;
@@ -5093,6 +5182,14 @@ export function createIpcHandlers({
       },
 
       // M25: download an update asset and return only its opaque main-process receipt.
+      // The https check here is SHAPE-ONLY: the authoritative asset-identity
+      // check (the URL must be the asset selected by the latest main-process
+      // release check) lives in downloadUpdate in auto-update.js, which
+      // compares the URL against the checked-assets map that checkForUpdates
+      // populates. That map is module-private to auto-update.js, so this
+      // handler cannot repeat the comparison without widening the updater's
+      // public surface; every accepted call still goes through downloadUpdate
+      // below, so an arbitrary https URL is rejected before any network I/O.
       'update:download': async (assetUrl) => {
         if (typeof assetUrl !== 'string' || !assetUrl.startsWith('https://')) {
           throw new Error('invalid asset URL');
@@ -5487,7 +5584,13 @@ export function createIpcHandlers({
         const existing = await store.loadProfiles();
         const currentSettings = await store.loadSettings();
         const devices = await backend.listDevices();
-        const plan = planProfileTransferImport({ incoming: payload, existing, devices, currentSettings });
+        const plan = planProfileTransferImport({
+          incoming: payload, existing, devices, currentSettings,
+          // Persist-only settings: the same marker strip + full validator as
+          // profiles-save. A profile whose settings fail is rejected and
+          // reported by the planner, never written.
+          sanitizeProfileSettings: sanitizeProfileSettingsForPersist,
+        });
         const recordingSettings = recordingStore?.settings ? await recordingStore.settings() : null;
         try {
           await store.saveProfiles(plan.profiles);
@@ -6058,7 +6161,10 @@ export function createIpcHandlers({
         if (typeof profile.ocOnBoot !== 'boolean') {
           throw new Error('profiles-save: ocOnBoot must be a boolean');
         }
-        const settings = sanitizeSettings(profile.settings ?? {});
+        // Session/restore metadata is never persisted: a saved profile
+        // can never carry a manual mode flag or the restore marker into
+        // a later profile apply (which would bypass bracket safety).
+        const settings = sanitizeProfileSettingsForPersist(profile.settings ?? {});
         const existing = (await store.loadProfiles()).find((p) => p.id === profile.id);
         await store.saveProfile({
           id: profile.id,
@@ -6095,12 +6201,12 @@ export function createIpcHandlers({
         }
         // VF data is hidden in this editor. Never accept it from the client:
         // the store retains the current row's exact values after its stale check.
-        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference'];
+        const vfKeys = ['vfCurve', 'vfCurveResetToDefault', 'vfCurveProfileStock', 'vfCurveBaseline', 'vfCurveStockReference', 'vfCurveAdaptiveNormalization', 'vfCurveStrictNormalization', 'vfCurveRestoreWrite', 'vfCurveSearchAdmission', 'vfCurveAutoTuned'];
         const rawSettings = request.settings;
         if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
           throw new Error('apply-settings payload must be a plain object');
         }
-        const settings = sanitizeSettings(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
+        const settings = sanitizeProfileSettingsForPersist(Object.fromEntries(Object.entries(rawSettings).filter(([key]) => !vfKeys.includes(key))));
         const previous = request.expectedProfile.settings ?? {};
         const stockKeys = ['gpuVoltOffsetV', 'gpuFreqOffsetMhz'];
         const offsetsUnchanged = stockKeys.every((key) => Object.hasOwn(settings, key) === Object.hasOwn(previous, key)
@@ -6405,9 +6511,9 @@ export function createIpcHandlers({
           deviceKey: typeof cur.deviceKey === 'string' && cur.deviceKey.length > 0 ? cur.deviceKey : null,
           // 1.0.1 Themes (M4): the persisted UI theme rides the envelope
           // read-modify-write like the rest. An INVALID patch.theme keeps
-          // the CURRENT theme - never a silent reset to 'dark' (the store
-          // fallback stays 'dark' for absent fields on old files, but a
-          // garbage patch must not blow away the user's choice).
+          // the CURRENT theme - never a silent reset to 'classic' (the
+          // store fallback is 'classic' for absent fields on old files, but
+          // a garbage patch must not blow away the user's choice).
           theme: patch.theme === undefined
             ? cur.theme
             : (THEMES.includes(patch.theme) ? patch.theme : cur.theme),

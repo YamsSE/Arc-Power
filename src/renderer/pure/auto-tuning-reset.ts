@@ -206,7 +206,7 @@ export const RECOVERY_COPY: Record<RecoveryActionKind, Omit<RecoveryAction, 'kin
   },
   both: {
     label: 'Deactivate Profile & Revert Settings',
-    help: 'Clears the active profile, then restores stock tuning on this GPU. The saved profile is kept.',
+    help: 'Clears the active profile, then restores stock tuning. Saved profile kept.',
     confirm: 'This clears the active profile and resets tuning to defaults.',
   },
 };

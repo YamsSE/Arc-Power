@@ -10,15 +10,13 @@
 // main. This module is the classic Cancel/Accept dialog only. There is no
 // auto-accept anywhere in this module.
 
-import { el, clear } from '../dom.ts';
+import { showConfirmModal } from './modal-dialog.ts';
 import { api } from '../ipc.ts';
 import { decideApply } from '../pure/waiver.ts';
 import type { WaiverDialogResult } from '../pure/waiver.ts';
 import { toast } from './toast.ts';
 import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import type { DeviceInfo } from '../types.ts';
-
-const ROOT_ID = 'modal-root';
 
 const WAIVER_TEXT =
   'Overclocking can damage your GPU, cause system instability, crashes, or data loss, and void your warranty. ' +
@@ -32,32 +30,13 @@ const WAIVER_TEXT =
  * entirely - the boot flow only calls this for unaccepted sessions).
  */
 export function showWaiverDialog(deviceName: string): Promise<WaiverDialogResult> {
-  return new Promise((resolve) => {
-    const root = document.getElementById(ROOT_ID) ?? (() => {
-      const r = el('div', { id: ROOT_ID });
-      document.body.append(r);
-      return r;
-    })();
-    clear(root);
-
-    const close = (result: WaiverDialogResult) => {
-      clear(root);
-      resolve(result);
-    };
-
-    const overlay = el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-        el('h2', { class: 'modal-title', text: 'Warranty waiver' }),
-        el('div', { class: 'modal-device', text: deviceName }),
-        el('p', { class: 'modal-text', text: WAIVER_TEXT }),
-        el('div', { class: 'modal-actions' }, [
-          el('button', { class: 'btn btn-ghost', text: 'Cancel', onClick: () => close('cancelled') }),
-          el('button', { class: 'btn btn-danger', text: 'Accept', onClick: () => close('accepted') }),
-        ]),
-      ]),
-    ]);
-    root.append(overlay);
-  });
+  return showConfirmModal({
+    title: 'Warranty waiver',
+    subtitle: deviceName,
+    body: WAIVER_TEXT,
+    confirmLabel: 'Accept',
+    confirmClass: 'btn btn-danger',
+  }).then((accepted) => (accepted ? 'accepted' : 'cancelled'));
 }
 
 /**

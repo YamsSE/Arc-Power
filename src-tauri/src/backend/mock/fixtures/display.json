@@ -1,0 +1,203 @@
+{
+  "deviceKey": "pci:0x00008086:0x0000e20b@3:0.0",
+  "adapterName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+  "displays": [
+    {
+      "id": 0,
+      "displayKey": "pci:0x00008086:0x0000e20b@3:0.0|display|mock-encoder-0",
+      "identityVerified": true,
+      "name": "Arc Power Mock Display",
+      "connection": "DisplayPort",
+      "resolution": {
+        "width": 2560,
+        "height": 1440
+      },
+      "refreshRate": 144,
+      "colorDepth": 10,
+      "colorFormat": "RGB",
+      "quantizationRange": "default",
+      "scalingMode": "identity",
+      "scalingDetails": {
+        "customX": 100,
+        "customY": 100,
+        "hardwareModeSet": false,
+        "preferredScalingType": "identity"
+      },
+      "scalingMethod": {
+        "value": {
+          "enabled": true,
+          "method": "integer"
+        },
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "globalVrrMode": {
+        "value": "fullscreen",
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "vrrMode": {
+        "value": "recommended",
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "variableRefreshRate": {
+        "value": true,
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "vrrCurrentRange": {
+        "value": "90 Hz - 180 Hz",
+        "supported": true,
+        "controllable": false,
+        "reason": "Read-only fixture capability",
+        "source": "mock-fixture"
+      },
+      "vrrMaximumRange": {
+        "value": "48 Hz - 180 Hz",
+        "supported": true,
+        "controllable": false,
+        "reason": "Read-only fixture capability",
+        "source": "mock-fixture"
+      },
+      "hdcpSupport": {
+        "value": true,
+        "supported": true,
+        "controllable": false,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "fourKSupport": {
+        "value": false,
+        "supported": true,
+        "controllable": false,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "hdrSupport": {
+        "value": false,
+        "supported": true,
+        "controllable": false,
+        "reason": null,
+        "source": "mock-fixture"
+      },
+      "hue": {
+        "value": 0,
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-color-correction"
+      },
+      "saturation": {
+        "value": 1,
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-color-correction"
+      },
+      "brightness": {
+        "value": 0,
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-color-correction"
+      },
+      "contrast": {
+        "value": 1,
+        "supported": true,
+        "controllable": true,
+        "reason": null,
+        "source": "mock-color-correction"
+      },
+      "supportedOptions": {
+        "scalingModes": [
+          "identity",
+          "centered",
+          "stretched",
+          "aspect-ratio-centered-max",
+          "custom"
+        ],
+        "scalingMethods": [
+          "integer",
+          "nearest-neighbour"
+        ],
+        "globalVrrModes": [
+          "fullscreen",
+          "fullscreen-windowed",
+          "disabled"
+        ],
+        "vrrModes": [
+          "recommended",
+          "excellent",
+          "good",
+          "compatible",
+          "off",
+          "vesa",
+          "custom"
+        ],
+        "wireFormats": [
+          "RGB",
+          "YCbCr420",
+          "YCbCr422",
+          "YCbCr444"
+        ],
+        "bpcDepths": [
+          8,
+          10
+        ],
+        "quantizationRanges": [
+          "default",
+          "limited",
+          "full"
+        ],
+        "colorRanges": {
+          "hue": {
+            "min": -180,
+            "max": 180,
+            "step": 1,
+            "default": 0
+          },
+          "saturation": {
+            "min": 0,
+            "max": 2,
+            "step": 0.01,
+            "default": 1
+          },
+          "brightness": {
+            "min": -100,
+            "max": 100,
+            "step": 1,
+            "default": 0
+          },
+          "contrast": {
+            "min": 0,
+            "max": 2,
+            "step": 0.01,
+            "default": 1
+          }
+        }
+      },
+      "flags": {
+        "active": true,
+        "attached": true,
+        "dongleConnected": false,
+        "ditheringEnabled": false
+      },
+      "arcSync": {
+        "supported": true,
+        "minRefreshHz": 48,
+        "maxRefreshHz": 180,
+        "profile": "recommended"
+      },
+      "adapterName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6"
+    }
+  ]
+}

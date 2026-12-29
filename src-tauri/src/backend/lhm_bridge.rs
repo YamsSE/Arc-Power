@@ -25,12 +25,9 @@ pub fn locate_bridge() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("ARC_POWER_LHM_BRIDGE") { candidates.push(PathBuf::from(path)); }
     if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(std::path::Path::to_path_buf)) {
         candidates.push(root.join("resources/lhm/ArcPower.LhmBridge.exe"));
-        candidates.push(root.join("compatibility-backend/resources/lhm/ArcPower.LhmBridge.exe"));
-        candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/telemetry/lhm-runtime/ArcPower.LhmBridge.exe"));
-        candidates.push(root.join("compatibility-backend/src/main/telemetry/lhm-runtime/ArcPower.LhmBridge.exe"));
     }
     candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
-        .join("src/main/telemetry/lhm-runtime/ArcPower.LhmBridge.exe"));
+        .join("src-tauri/resources/lhm-runtime/ArcPower.LhmBridge.exe"));
     candidates.into_iter().find(|path| path.is_file())
 }
 

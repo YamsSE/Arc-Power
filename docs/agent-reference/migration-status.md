@@ -1,20 +1,17 @@
+> Historical: describes the Electron-compatibility era; current state is tracked in docs/electron-removal-plan.md
+
+> Wave 2 state (1.4.2): dev/mock runs are brokerless native; the Electron
+> `--ui-verify` driver is replaced by the CDP driver in
+> `src-tauri/tests/webview2/` (ledger:
+> `docs/agent-reference/ui-verify-coverage.md`); recording and advanced-overlay
+> mock surfaces are deferred to Wave 2.5.
+>
+> Wave 3 state (1.4.2): the Electron host in `src/main` is deleted, assets moved
+> to `src-tauri/resources` and shared JS to `src/shared`, and the Electron
+> devDependency is removed; residual compatibility references in the
+> build/launcher scripts and the deferred Wave 2.5 mock surfaces remain.
+
 ## Migration status
-- A380 Advanced power exposure is capped at 75 W only when the raw same-device
-  V2 witness supplies an absolute W range with a positive, on-grid minimum and
-  a positive step. The ceiling is anchored to that grid; missing or invalid
-  witness data leaves the control unavailable. This is an exposure policy, not
-  proof that A380 hardware accepts 75 W. Stock A380, A310, other GPU rows and
-  the non-A380 shared 105 W clamp remain unchanged. A stored-Advanced A380
-  power request above its raw V2 witness now has a private exact V1 attempt
-  between the validated driver minimum and 75 W: one sustained-only set, strict
-  same-device readback, no PL2 companion and no V2/Sysman/compatibility
-  fallback. PL2 was not verified. The shared boot/tray host planner applies the same stored-mode gate:
-  a Stock-stored profile cannot use the exception, and that control is refused
-  rather than delegated to compatibility. Once an A380 power control is
-  present, post-planning Delegate and Declined outcomes are converted to A380
-  refusals instead of broker handoff. Evidence is mock/fake only and
-  hardware acceptance is not claimed. The portable build is a separate
-  packaging surface and was not built in this phase.
 - The private A380 legacy IGCL identity diagnostic is **mock-only and
   uninvoked**: no real provider has been exercised and no hardware support is
   verified. It follows Intel's Code_Ver1.0 x64 ABI evidence: the version-0
@@ -54,7 +51,13 @@
   `profiles-save`, `profiles-delete`, `profiles-export` and `profiles-import`:
   15-control settings sanitizer, profile/id/name identity, createdAt
   preservation, transfer envelope/plan, and compensating three-sidecar import.
-  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 35
+  The native file-dialog transfer channels `profiles-export-file` and
+  `profiles-import-file` (`profile_transfer_channels.rs`,
+  `profile_transfer_files.rs`, `dialogs.rs`) accept no renderer path or
+  payload, issue save/open paths from native dialogs, and are wired through
+  the 188-invoke generated bridge contract, preload bridge and Profiles
+  export/import buttons.
+  `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 37
   keys are native; only unknown keys and values the tagged codec cannot reduce
   to plain JSON still delegate. Successful non-mock native saves push
   a whole `settings-cache` snapshot to the compatibility service, updating
@@ -74,6 +77,13 @@
   maintenance quiesce, and detached install handoff with whole-app exit.
   Downloads/installs are fixture/seam tested; live Intel download and installer
   execution remain gated. No `runas` is used. Mock runs stay on Electron.
+- Intel LE native RGB (`intel_le_rgb.rs`) owns the five `intel-rgb-*` /
+  `intel-rgb-effect-*` channels: per-zone static applies and host-streamed
+  Breathe/Rainbow over USB HID. User profiles (`rgb_profile_store.rs`,
+  `rgb-profiles.json` sidecar) persist staged looks in Arc Power; a
+  startup profile is applied at launch and streams when effect-armed.
+  Fake-transport/fake-clock tested; live apply/stream/persistence
+  remain [hardware] unverified.
 - Native telemetry owns renderer sampling in the Tauri host: the LHM bridge
   and mapper (`lhm_bridge.rs`), IGCL power telemetry, main and overlay lanes,
   and `telemetry-start` / `telemetry-stop` / `telemetry-latest` /
@@ -116,6 +126,52 @@
   (256 KiB rotation). The Electron `sysinfo.js` differential mirrors the same
   precedence. Live evidence is the owner's B580 (ConfigMgr 16 GiB versus WMI
   20 MiB); A-series and OEM-driver behaviour is unverified.
+- Native sysinfo also reads the NEGOTIATED PCIe link per display devnode
+  (unelevated, read-only ConfigMgr devnode properties: `CM_Get_DevNode_PropertyW`
+  plus a bounded `CM_Get_Parent` walk of at most 8 same-device ancestors):
+  `DEVPKEY_PciDevice_CurrentLinkSpeed/CurrentLinkWidth/MaxLinkSpeed/MaxLinkWidth`
+  from the SDK's `pciprop.h` seed GUID, exact `DEVPROP_TYPE_UINT32` 4-byte
+  values only, joined to `videoControllers` by unique normalized PNP identity.
+  Current and maximum are separate fields; an uncorroborated Gen1 x1 endpoint
+  yields to a wider ancestor, which is labelled `parent` because an ancestor
+  link is not necessarily the GPU-to-slot link. A maximum alone is never
+  shown as current, and a node with no PCI surface ends the walk (loops and
+  the depth cap are reported as neutral categories).
+  The Dashboard inline display prefers the validated OS system-info snapshot
+  and shows only the detected current PCIe generation and width inline beside
+  the GPU name (`@ PCIe 4.0 x8` for Gen1-5 and `@ PCIe 6.0 x{width}` for
+  Gen6) with the CPU-frequency accent styling. When the OS snapshot has no
+  validated link, it falls back to the one-shot Intel-driver reply's current
+  `{gen,width}` link (`@ PCIe 3.0 x8`). The OS-snapshot tooltip shows only the current
+  link, source attribution for an ancestor link, and the idle-downtrain caveat:
+  `Current: PCIe 4.0 x8. Last system-info snapshot; the link may downtrain at
+  idle and is not polled live.` An ancestor adds ` reported by {source}
+  (ancestor link may differ from the GPU endpoint)` before the final period.
+  A driver-sourced tooltip states the source and link status honestly (for
+  example `Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot
+  snapshot; not polled live.`). A `link-error` reply never produces an inline
+  or tooltip link. When neither source has a link or the reply has no current
+  link, the row falls back to `@ PCIe -` with a neutral reason. Nothing polls
+  or refreshes either value periodically. No ReBAR or
+  threshold verdict is derived from it. Fake-tested only; no live-device acceptance.
+  The selected payload is canonical nested `pcie.reason` (never a sibling
+  top-level `pcieReason`); the renderer reads the canonical shape first and
+  tolerates the deprecated top-level form only for version skew. The shared
+  `src-tauri/src/backend/fixtures/pcie-controller-shapes.json` fixture pins
+  both sides through real-shape tests; the old renderer check UI model and
+  its `pcie-check-replies.json` fixture are removed.
+- The declared `pcie:check-link` bridge channel and its native backend are
+  used once automatically per app session: on the first Dashboard render
+  with an eligible discrete Intel GPU row (Intel 0x8086, non-integrated,
+  deviceKey, normalized PNP id, nonzero BDF), the renderer invokes the
+  existing channel exactly once behind a module-level session flag. There is
+  no button and no `.pcie-check-*` chrome; remounts, re-renders and
+  navigation never re-call it and nothing polls. The read is one-shot,
+  read-only and unadmitted with the fixed 3 s bound (188 invokes / 23 events;
+  the two profile-transfer file channels are the additional invokes). The
+  backend stays read-only and unadmitted as
+  documented in `docs/tuning-safety-model.md`; no hardware probe or live call
+  is made by this task.
 - The tray right-click surface is a host-owned borderless WebView
   (`tray-menu` role) with the Active Profile chevron flyout, roving-tabindex
   keyboard model, `role=menu`/`menuitem`/`menuitemcheckbox` semantics (several
@@ -298,6 +354,19 @@
   `tdrPolicy` object is added to the existing `registry-catalog` reply and to
   run start/status/report. Fake/fixture tested; no live TDR-policy or watchdog
   pass has been performed.
+  **Host failure taxonomy (additive):** a finished status and its saved report
+  may also carry `verdictClass` (`pass|benign|inconclusive|setting|fatal`),
+  `verdictReasons` (`[{code,class}]` from a fixed host-independent
+  vocabulary) and `segmentSummary` (the first non-pass segment). Precedence is
+  fatal > setting > inconclusive > benign > pass, and the class is the maximum
+  of the run's findings. The renderer treats benign as a noted pass, setting as
+  a step-down, inconclusive as a ladder stop (row unverified, pre-sweep tuple
+  restored, no retry) and fatal as abort/restore; a legacy host that publishes
+  none of the fields keeps the old behavior. The native `outcome`, the revert
+  decision and the combined-session `validation` flag are unchanged.
+  Verification limits: fake/fixture only - native contract/runtime unit
+  fixtures and fake-bridge renderer tests; no live GPU, driver, WebView2 or
+  Event Log proof.
   **Renderer abort/revert surfaces (contract B1, B4):** `stability-run-start`
   accepts additive `onAbort` ('none'|'restore-lkg'|'reset-default') and
   `validation` fields, and status/report may carry `revertState`,
@@ -506,8 +575,19 @@
   plan, journal validation, state machine), plus a durable
   `auto-oc-journal.json` whose pending record the native boot recovery restores
   through the identity-bound `BrokerHardware` before the profile apply; it
-  blocks that apply only while the record stays unverified. The
-  first live pass on a B580 (2026-11-30, driver 32.0.101.9175) verified
+  blocks that apply only while the record stays unverified. The restore
+  sequences its legs through the channels that accept them — the recorded
+  temperature limit first through the broker-leased temperature lane (the
+  direct apply channel declines every temperature payload), then, when a
+  VF curve is recorded, verified zero core offsets, the curve alone, and
+  the recorded scalars/fan — each leg read back before the journal clears,
+  so a partial failure keeps the journal for an idempotent retry. A
+  retained sweep journal also keeps the modal's starts blocked on either
+  tab across close/reopen until that verified recovery clears it. The two
+  live passes below are historical evidence from the core-only plan of that
+  time (**75 s** steps, **150 MHz** cap); the shipped plan uses **20 s** core
+  windows and a **175 MHz** cap (`pure/auto-oc.ts`). The first live pass on a
+  B580 (2026-11-30, driver 32.0.101.9175) verified
   +25..+150 MHz in 25 MHz steps with a 75 s Stability stress test each, zero threshold
   breaches/WHEA, and a verified restore to 0 MHz; the verified 150 MHz profile
   was saved. A second pass on 2026-12-01 (Auto Tuning, B580) ran the full
@@ -525,7 +605,7 @@
   plan: PL = device maximum with a **5 s** stress test, +30 mV voltage or
   bounded negative sweep with a **5 s** stress test, core +25 MHz steps with a
   **20 s** window each and a **60 s** final validation; preflight chips, one
-  progress table, the saved **Auto Tuning** profile); the entry renders in
+  progress table, the saved **Auto OC** profile); the entry renders in
   every build kind (release included) and its live run is gated by the native
   `auto-oc-gate`, which needs only elevation on a real host. A mock host stays
   a labelled, no-write preview. Live tuning in a release build is therefore
@@ -550,8 +630,10 @@
   artifact/WHEA counter read while the session is still `running` is not
   terminal evidence, so it aborts the sweep and restores the pre-sweep tuple,
   as do thermal/TDR/aborted/timeout/unavailable/no-workload. Saved profiles
-  are named **Auto Tuning**, device-bound (`deviceKey`/`deviceName` + a
-  device/offset scoped id); the active
+  are named **Auto OC** (**Auto UV** for Undervolt), device-bound
+  (`deviceKey`/`deviceName` + a device/offset scoped id); the legacy matcher in
+  `components/auto-oc-modal.ts` reads the old **Auto Tuning** name only to
+  migrate an existing profile; the active
   profile resolver and its deactivation patch live in
   `pure/active-profile.ts` because native activation writes both
   `activeProfileIds[deviceKey]` and the legacy scalar. A pending journal also
@@ -568,14 +650,16 @@
   is generic.
 
   Undervolt evidence contract (renderer, 2026-12-09): a shared Stability session
-  hosts the walk, every candidate window is **24 s** (3 s settle kept), and
+  hosts the walk, every candidate window is **24 s** (3 s settle kept), each
+  VRAM rung is a **12 s** screen window (its coverage retest is 12 s too), and
   sessions ask for `probeInterval: 1` to record checks. The shared walk is not
   validation; each 60 s validation runs in its own `validation:true` session,
   enabling the TDR-policy and host load gates and LKG promotion.
   `vfUndervoltSessionSeconds` is computed from the
-  real control flow (two baseline windows, five candidates and five VRAM steps,
-  the `VF_UNDERVOLT_MAX_RETESTS` = 2 same-tuple allowance, the three-window
-  step-back chain and three 60 s validation tuples = 876 s) and **asserted**
+  real control flow (two baseline windows, three candidates
+  (`AUTO_UV_TARGETS_MV` = [20, 40, 60]) and five VRAM steps, the
+  `VF_UNDERVOLT_MAX_RETESTS` = 2 same-tuple allowance, the three-window
+  step-back chain and three 60 s validation tuples = 754 s) and **asserted**
   under the host's 900 s cap instead of being truncated. A soft candidate
   failure (early session end, workload-error/stalled, artifact-error,
   not-stressing, coverage/load/reach) does NOT abort: the failed row keeps the
@@ -589,9 +673,11 @@
   reached the ACHIEVABLE reference `min(requestedRungMhz, baselinePeakMhz)`
   within 50 MHz (a requested curve point above the card's boost ceiling is not
   the bar; a window that cannot hold the clock the card reaches at stock is not
-  credited; no usable baseline peak = unverified) - and a coverage-only failure
-  spends one 60 s same-tuple retest (candidates, VRAM steps and validation
-  tuples alike). A VRAM window that ends the session early is THAT STEP failing:
+  credited; no usable baseline peak = unverified) - and a candidate or
+  final-validation coverage-only failure spends one 60 s same-tuple retest,
+  while a VRAM rung's probe shortfall alone is advisory (no error surfaced, no
+  demotion, no step-back; its coverage retest is 12 s). A VRAM window that ends
+  the session early is THAT STEP failing:
   the ladder reverts to the last passing VRAM value, proves it by read-back, and
   the 60 s combined validation runs on a fresh session. A
   terminal published before a window's own duration is not evidence, a VRAM step
@@ -665,6 +751,23 @@
   the durable journal written before each apply (and the boot apply blocked
   while it is pending), read-back verification with fail-closed restore, a
   bounded step/stress-test budget, and abort on thermal/TDR/WHEA/artifact evidence.
+- Auto Tuning result review (renderer, 2026-12-16): a successful run now ends
+  with `resultReady` instead of an immediate profile save. The tested tuple
+  stays live and the recovery journal stays retained until the user decides in
+  the **Auto Tune Result** fly-in rendered above the dialog
+  (`components/auto-oc-apply-flyin.ts`): **Apply Auto Tune** (tested tuple),
+  **Apply Safe Auto Tune** (one tuner step safer, not re-tested) or
+  **Dismiss** (restores the baseline captured before the run). The fly-in reads
+  one immutable `RunSnapshot` deep-cloned at run start (units, caps, plan,
+  baseline, start mode, pre-run VRAM) and keeps the Auto Tuning panel
+  `inert`/`aria-hidden` while it is open. The comparison and step-back math is
+  the pure `pure/auto-tuning-apply.ts` (rows Setting/Stock/Apply/Safe; safe
+  steps core and VRAM one step, clamps at stock 0 MHz and the pre-run VRAM
+  clock, copies power limit and voltage unchanged, and refuses a VF step
+  beyond the -800 mV product floor). Both runner intake paths (core and VF)
+  carry the deferred fields. A mock host is preview-only: both the Overclock and
+  the Undervolt preview open the fly-in with both apply actions disabled, and
+  Dismiss closes it without a write.
 - Native recording owns the Ascent engine (`recording_engine.rs`), capture
   settings/runtime leases, video and Instant Replay lifecycle, replay save with
   verified duration bounding, APM sampling, markers, editor jobs

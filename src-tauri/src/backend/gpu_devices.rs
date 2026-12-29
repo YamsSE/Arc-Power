@@ -95,6 +95,15 @@ fn luid_parts(text: &str) -> Option<(u32, u32)> {
     Some(((value >> 32) as u32, value as u32))
 }
 
+/// Canonical Windows LUID spelling from the raw pDeviceID hex:
+/// `0x{high:08x}:{low:08x}`. A zero or malformed raw id is unavailable
+/// (`None`), never a comparable string. Both the renderer inventory and
+/// legacy observations use this one helper.
+pub(crate) fn canonical_luid(raw: Option<&str>) -> Option<String> {
+    let (high, low) = luid_parts(raw?)?;
+    (high != 0 || low != 0).then(|| format!("0x{high:08x}:0x{low:08x}"))
+}
+
 pub(crate) fn device_key(device: &Value) -> String {
     let vendor = device["pciVendorId"].as_str().unwrap_or("").to_lowercase();
     let pci = device["pciDeviceId"].as_str().unwrap_or("").to_lowercase();
@@ -116,8 +125,7 @@ pub fn map_adapters(adapters: &[AdapterInfo], vram: impl Fn(&AdapterInfo) -> Opt
         let name = adapter.name.trim().to_owned();
         let integrated = (adapter.graphics_adapter_properties & 1) != 0 || is_integrated_style(&name);
         let vram_bytes = vram(adapter);
-        let luid = adapter.luid.as_deref().and_then(luid_parts)
-            .map(|(high, low)| format!("0x{high:08x}:0x{low:08x}"));
+        let luid = canonical_luid(adapter.luid.as_deref());
         let mut device = json!({
             "id": 0,
             "name": format_device_name(&name, vram_bytes),
@@ -628,12 +636,10 @@ fn driver_store_dll_in(root: &Path, active_version: Option<&str>) -> Option<Path
 fn bundled_dll_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
-        candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
         candidates.push(root.join("resources/app.asar.unpacked/src/main/backend/igcl2023/IntelControlLib.dll"));
-        candidates.push(root.join("compatibility-backend/src/main/backend/igcl2023/IntelControlLib.dll"));
     }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
-        .join("src/main/backend/igcl2023/IntelControlLib.dll"));
+        .join("src-tauri/resources/igcl2023/IntelControlLib.dll"));
     candidates
 }
 
@@ -877,6 +883,28 @@ mod tests {
         let devices = list_devices_merged();
         eprintln!("{}", serde_json::to_string_pretty(&devices).unwrap());
         assert!(devices.as_array().is_some_and(|devices| !devices.is_empty()));
+    }
+    #[test]
+    fn canonical_luid_matches_map_adapters_and_rejects_zero_or_invalid_raw_ids() {
+        assert_eq!(canonical_luid(Some("0100000000000000")).as_deref(),
+            Some("0x00000000:0x00000001"));
+        assert_eq!(canonical_luid(Some("0100000000000000")),
+            canonical_luid(Some("0100000000000000")),
+            "equivalent raw pDeviceID hex reaches one comparable canonical spelling");
+        assert_eq!(canonical_luid(Some("0000000000000000")), None,
+            "a zero raw pDeviceID is unavailable, never a comparable string");
+        assert_eq!(canonical_luid(Some("")), None);
+        assert_eq!(canonical_luid(Some("0100")), None);
+        assert_eq!(canonical_luid(Some("zzzzzzzzzzzzzzzz")), None);
+        assert_eq!(canonical_luid(None), None);
+
+        let mut adapter = adapter("Intel(R) Arc(TM) A770 Graphics", 0x56a0, false);
+        adapter.luid = Some("0000000000000000".into());
+        let zero = map_adapters(&[adapter.clone()], |_| None);
+        assert_eq!(zero[0]["luid"], Value::Null, "zero LUID is unavailable in the inventory too");
+        adapter.luid = Some("0100000000000000".into());
+        let canonical = map_adapters(&[adapter], |_| None);
+        assert_eq!(canonical[0]["luid"], json!("0x00000000:0x00000001"));
     }
     #[test]
     fn maps_and_sorts_discrete_before_integrated() {

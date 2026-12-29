@@ -5,6 +5,7 @@
 // never navigates with a bare anchor, and renders release notes only
 // through textContent-built nodes (see pure/changelog.ts parseReleaseBody).
 import { el } from '../dom.ts';
+import { trapTabKey } from './modal-dialog.ts';
 import {
   parseReleaseBody, parseStrictVersion, validateReleaseHtmlUrl,
   type ChangelogBlock, type ChangelogInlineSpan,
@@ -270,26 +271,7 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
       teardown(true);
       return;
     }
-    if (event.key !== 'Tab') return;
-    let focusable: HTMLElement[] = [];
-    try {
-      focusable = Array.from(panel.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ));
-    } catch {
-      focusable = [];
-    }
-    if (focusable.length === 0) { event.preventDefault(); panel.focus(); return; }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const current = document.activeElement;
-    if (event.shiftKey && (current === first || !panel.contains(current))) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (current === last || !panel.contains(current))) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapTabKey(panel, event);
   }
 
   closeButton.addEventListener('click', () => { teardown(true); });

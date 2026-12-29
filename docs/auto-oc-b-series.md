@@ -1,6 +1,7 @@
 # Auto Tuning for Battlemage / B-series
 
 > 2026-12-10: Corrected the staged constants to the shipped code (core 175 MHz, VRAM 25 MHz to 2500 MHz) and labelled the removed VF Overclock scan details as historical.
+> 2026-12-16: The native-orchestrator sections (75 s soak, 150 MHz cap, planned IPC channels) are historical. The live path is the renderer sweep; `src-tauri/src/backend/auto_oc.rs` is a dormant planning/parity layer.
 
 Status: the renderer-run staged sweep is the core live path; the pure VF
 planner and the continuous-session Undervolt runner are implemented, while the
@@ -12,7 +13,7 @@ tests; there is no native orchestrator, so the renderer-run
 sweep is the only live path. The renderer surface is the Tuning Controls
 header's Auto Tuning entry point, which opens the `auto-oc-modal.ts` dialog:
 preflight, the staged PL/voltage/core plan, per-step progress and the saved
-**Auto Tuning** profile. It renders in every build kind - release, debug and
+**Auto OC** profile. It renders in every build kind - release, debug and
 mock - and its live run is gated by the native
 `auto-oc-gate`, which needs only elevation on a real host. **Live tuning is
 therefore enabled in release builds out of the box.** Every non-build-kind
@@ -113,6 +114,61 @@ a new `power::on_ac() -> Option<bool>` is required and `None` refuses. Condition
 rely on `caps`: a hybrid laptop enumerates its discrete Arc with `integrated:false`, so the
 `deviceKeys` check plus the mobile name fallback are the honest bounds available today.
 
+### Shared VF preflight (Overclock and Undervolt)
+
+The renderer admission for BOTH tabs evaluates the same fourteen predicates from
+one function (`evaluateAutoOcSharedPreflight` in `pure/auto-oc.ts`), so the
+checklist, the summary, the initial admission and the post-consent fresh
+admission cannot disagree. Rows, in order: B-series GPU; Discrete GPU; VF curve
+(writable VF control explicitly supported); Curve range (finite bounds, ordered
+min/max, finite `maxPoints >= 2`); STOCK curve; Live curve; Curve reference
+(both tables valid and `matchesVfCurveReference(stock, live)`); Zero core
+offsets (BOTH frequency and voltage read as zero); Fan Auto; No active profile;
+Arc Sleep idle; Stability test idle; Elevated host; Live gate.
+
+The B570/B580 model restriction stays an additional blocker: B-series alone is
+not enough.
+
+After consent, both modes require fresh successful state, capabilities, gate,
+profile, Arc Sleep, Stability, health and journal reads before proceeding.
+A rejected required read never falls back to cached state. A null Stability
+status or journal denotes no active run or pending journal, respectively.
+Overclock also rechecks the later settings read before mode promotion. A VF
+retest may exempt only a valid reference mismatch; all other shared predicates
+are still evaluated and enforced.
+
+After the waiver and any mode promotion, Overclock reads the complete required
+input set again and rechecks identity, recovery and admission using the exact
+state and capabilities that become the plan and baseline. A failed read or
+refusal stops before the sweep journal or controls. If this attempt promoted
+the mode, its existing pre-run cleanup attempts to restore the captured mode;
+a failed restore is not a verified restoration.
+
+The isolated native mock explicitly reports Arc Sleep disabled and no active
+Stability run; those mock-only fixtures are not live-host safety evidence.
+
+State semantics: Ready means the predicate is known to pass. Not ready is a
+known failure. Unknown means a required read or gate was unavailable - it blocks
+and is never green. Skipped is only for a genuinely inapplicable optional Power
+limit/Voltage stage or the existing preview-only exemptions (Fan Auto, Elevated
+host, Live gate). A failed shared predicate on a live run is never Skipped.
+
+Accepted compatibility consequences (literal copy, enforced identically):
+
+- Overclock now blocks on GPUs without writable VF support, a valid VF range,
+  or valid non-divergent VF telemetry.
+- Both core offsets must be readable and zero; an unreadable offset is never
+  treated as zero.
+- The stricter `matchesVfCurveReference` check can reject a curve the old
+  Overclock divergence check (`vfRestoreMatches`, 150 mV origin tolerance)
+  allowed.
+
+The checklist is a renderer gate only: native hardware and write safeguards
+(apply verification, journal/recovery admission, the write fence) remain
+authoritative. The one retest exception is the VF retest: it may run with its
+verified custom curve live, but it never bypasses invalid or missing curve
+data and never another refusal; a fresh (non-retest) divergent curve blocks.
+
 ## 3. Sweep algorithm
 
 Inputs: `deviceKey`, `durationSec` (60-90, default 75), `capMhz` (default 150, capped
@@ -144,13 +200,18 @@ which is why PL/TL are never written.
    would present correlated evidence as independent evidence.
 7. **Thermal guard, profile.** 85 C aborts even when the run would continue (the runtime's
    own abort is 90 C, `stability_runtime.rs:1141`); the renderer's "hot" band starts at
-   83 C (`thermal.ts:16`). On success save the **Auto Tuning** profile with the verified offset
+   83 C (`thermal.ts:16`). On success save the **Auto OC** profile with the verified offset
    `{gpuFreqOffsetMhz: n, fanMode: 'auto'}` via `profiles-save` (`profile_write.rs:249`),
    then delete the journal.
 
 Cost: `ceil(cap/25) + 1` steps of one apply plus one 75 s soak; the default cap is 7 steps, about 10
-minutes. The sweep is **native, not renderer-driven**: a renderer loop cannot own a durable journal,
-survive a window close or WebView2 crash, or avoid racing the native boot apply.
+minutes. **Historical design:** the native-orchestrator sweep described in this section is superseded.
+The shipped sweep is renderer-run (`src/renderer/auto-oc-runner.ts`): the core ramp caps at 175 MHz
+(`pure/auto-oc.ts:25`), PL and voltage get 5 s windows and the core stage a 60 s final validation
+(`:28-35`), and VRAM walks to 2500 MHz in 25 MHz steps with an 8 s window and a 3 s settle
+(`:52-55`). `src-tauri/src/backend/auto_oc.rs` is a DORMANT planning/parity layer: its
+`OFFSET_CAP_MHZ` 150 and `SOAK_WINDOW_SEC` 75 are not the live plan, and only its journal/recovery
+helpers are used.
 
 ## 4. Durability journal and boot recovery
 
@@ -214,6 +275,12 @@ Boot behavior (implemented):
   `BootApplyStatus::PreflightBlocked` with "An Auto-OC sweep journal is
   pending; the saved profile was not applied."; `maintenance_native_boot_ready`
   is released after the gate either way.
+- VF restore read-back uses the same normalized proof at the curve write and
+  final tuple check: exact point frequencies, a common voltage-origin shift of
+  at most 150 mV and at most 1 mV residual. A mismatching or failed read gets
+  up to three bounded attempts without repeating the write; failure keeps the
+  journal. This does not enable interrupted-run retests: native retest
+  admission remains unavailable as specified by `docs/adr/0001-vram-recovery-authority.md`.
 - **Compatibility:** `src/main/auto-oc-journal.js` is a read-only, fail-closed sidecar
   probe (it never writes or deletes the file). The window-path boot apply (`main.js`)
   and the `--boot-apply` logon mode (`boot-apply-mode.js`) skip their apply while the
@@ -250,7 +317,9 @@ Recovery (implemented):
   boot apply blocked.
 - **Interactive reset.** `reset-to-defaults` drives the SAME `restore_stock`
   flow and fails closed: a refused admission reports busy without writing, and
-  an `Unprovable` read-back is an error, not a silent success.
+  an `Unprovable` read-back is an error, not a silent success. A core
+  frequency offset that is not absolutely 0 MHz is patched once and re-read,
+  and a residual offset fails the reset.
 
 **Manual Tuning-page apply (B2 host).** A supervised manual `apply-settings`
 (`stressTest: true` on the options object) is not a sweep, but its setter has
@@ -451,8 +520,7 @@ New work:
 | Orchestrator / boot / suspend | `Broker` field beside `stability` (`main.rs:210`) plus the recovery owner (`Broker::recovery`), dispatch beside `:4462`, pending-journal recovery before `host_boot_apply` (restore wired through `BrokerHardware`), cancel at `:1697-1712` |
 | Profile save / renderer | `profile_write.rs:249`; `src/renderer/pages/tuning.ts` beside the freq card (`:1661`, `:1760`); new `components/auto-oc-dialog.ts` |
 
-New IPC channels: `auto-oc-status`, `auto-oc-start`, `auto-oc-cancel`, and the main-window-only push
-`auto-oc:status`. Wiring checklist: (1) preload methods beside `preload.cjs:84-88` and the subscription
+**Historical:** the planned IPC channels below (`auto-oc-status`, `auto-oc-start`, `auto-oc-cancel`, and the main-window-only push `auto-oc:status`) were superseded - the shipped sweep runs in the renderer over the existing `auto-oc-gate` and `auto-oc-journal-*` channels, and none of the planned channels exist. Wiring checklist: (1) preload methods beside `preload.cjs:84-88` and the subscription
 beside `:261`; (2) regenerate `src-tauri/generated/bridge-contract.json` with
 `scripts/build-tauri-frontend.mjs` (it also checks invoke/subscription counts); (3) the contract feeds
 `contract_set` (`main.rs:588`) into `permitted` and `roleChannels` (`main.rs:1472`) - add `auto-oc:status` to
@@ -551,8 +619,11 @@ is gone. The two modes therefore have opposite preconditions:
   3360 MHz vs stock 3210 MHz). Reset the VF curve to stock first.` — no journal,
   no writes, no mode change. An active/applied VF profile with a divergent
   curve is refused the same way, because the comparison is against the live
-  curve. An unreadable curve is left to the existing preflight instead of
-  blocking GPUs without VF telemetry.
+  curve. An unreadable, absent or malformed curve is no longer waved through:
+  the shared VF preflight (see section 2) requires valid STOCK and LIVE tables
+  and a matching reference, so Overclock blocks on GPUs without VF telemetry
+  too. A VF retest is the only exception: it runs with its verified custom
+  curve live, but invalid or missing curve data still blocks it.
 - **VF curve writes** (Undervolt, like the removed VF scan) still require
   zero core offsets (driver constraint); the `offset 0 -> curve -> re-apply
   offset -> verify` order is unchanged.

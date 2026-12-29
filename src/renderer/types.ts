@@ -4,6 +4,8 @@
 // layer is the enforcement point, not these types.
 
 import type { Theme } from './pure/theme.ts';
+import type { VfDiagnostic } from './pure/vf-apply-outcome.ts';
+import type { StabilityLivenessChallenge } from './arcpower.d.ts';
 
 export type OcErrorCode =
   | 'waiver-not-set'
@@ -47,6 +49,20 @@ export interface Settings {
    *  runtime control routing. */
   vfCurveProfileStock?: boolean;
   vfCurveBaseline?: Array<{ voltageV: number; freqMhz: number }>;
+  /** Session-only manual opt-in: true only on a direct manual VF apply
+   *  (never persisted, never on profiles/search/Auto Tuning/reset).
+   *  Absent means the bounded default acceptance. */
+  vfCurveAdaptiveNormalization?: boolean;
+  /** Session-only manual opt-in (MD2): true only on a direct manual VF
+   *  apply (never persisted, never on profiles/search/Auto Tuning/reset/
+   *  restore). Absent means the bounded default acceptance. */
+  vfCurveStrictNormalization?: boolean;
+  /** Validated baseline-restore marker (UD1): true only on the exact
+   *  restore write shape ({vfCurve} plus optional vfCurveBaseline, no
+   *  scalars/mode/profile/reset flags) produced by vfCurveRestoreWrite()
+   *  or the host journal leg. A manual or profile payload can never
+   *  carry it; validators fail closed outside that exact shape. */
+  vfCurveRestoreWrite?: boolean;
   /** Direct-apply only: the SEARCH admission (accept a shape-valid upward
    *  re-solve within the adoption allowance). Never valid on a saved profile. */
   vfCurveSearchAdmission?: boolean;
@@ -230,6 +246,8 @@ export interface PerControlResult {
   topDeltaMhz?: number;
   /** Largest absolute frequency divergence from the requested curve (MHz). */
   maxFrequencyDeltaMhz?: number;
+  searchAdmission?: boolean;
+  originDriftMv?: number;
   /** F3: the driver returned SUCCESS but the read-back did not change (silent no-op - must NOT be reported as applied). */
   silentNoop?: boolean;
   /** The driver saved the requested GPU scaler preference while the active
@@ -244,6 +262,15 @@ export interface PerControlResult {
   /** The IGS-compatible preferred scaler was verified even though the
    *  current native desktop timing keeps Identity active. */
   igsPreferredSelectionApplied?: boolean;
+  /** VF only: the physical device this VF envelope belongs to (the shared
+   *  per-device cleanup-latch key). Additive-optional; absent on older hosts. */
+  deviceKey?: string | null;
+  /** VF only: authoritative POST-OP native cleanup-latch state. True means
+   *  custom VF writes stay blocked until a verified stock recovery; the
+   *  renderer never clears its latch on an absent field. */
+  cleanupPending?: boolean;
+  /** VF only: the native first-class VF diagnostic for this write. */
+  vfDiagnostic?: VfDiagnostic | null;
   /** M10b: the honest display-flash note the scaling apply carries. */
   warning?: string;
   /** Backend-only companion write; keep it out of the user-facing toast. */
@@ -280,6 +307,38 @@ export interface ApplyResponse {
 
 export interface ResetResponse {
   state: DeviceState;
+}
+
+/** The renderer's hint for one host-coordinated Auto Tuning recovery. The
+ *  host resolves the adapter itself; a hint that disagrees is refused. */
+export interface RecoveryTransactionRequest {
+  kind: 'reset' | 'deactivate-reset';
+  expectedTarget: {
+    deviceKey: string;
+    physicalTarget: {
+      deviceKey: string;
+      pciVendorId: string;
+      pciDeviceId: string;
+      bdf: { bus: number; device: number; function: number };
+      luid?: string | null;
+    };
+  };
+  expectedActiveProfileId: string | null;
+}
+
+/** The host's recovery decision. A success status is only returned with
+ *  `readBackProven` and a settled journal step. */
+export interface RecoveryTransactionReply {
+  status: 'stock-proven' | 'stock-proven-profile-cleared' | 'already-stock'
+    | 'refused' | 'failed' | 'timeout' | 'journal-changed' | 'profile-changed';
+  code?: 'busy' | 'mock' | 'identity' | 'manual-lease' | 'journal-unreadable'
+    | 'profile-changed' | 'journal-changed' | 'restore-failed' | 'profile-clear-failed' | 'timeout';
+  message: string;
+  state: Settings | null;
+  readBackProven: boolean;
+  journal: 'cleared' | 'kept' | 'none';
+  activeProfile: 'cleared' | 'none' | 'kept';
+  steps: Record<string, unknown>;
 }
 
 export interface DeviceInfo {
@@ -596,6 +655,75 @@ export interface VideoControllerInfo {
   rebarSource?: string | null;
   rebarBarBytes?: number | null;
   rebarDriver?: string | null;
+  /** Negotiated PCIe link from OS devnode properties: current speed/width
+   *  are the live link; max is a separate verified capability (absent when
+   *  unknown). Never a ReBAR or threshold verdict. */
+  pcie?: {
+    currentSpeed?: number | null;
+    currentWidth?: number | null;
+    maxSpeed?: number | null;
+    maxWidth?: number | null;
+    /** 'endpoint' (the GPU itself) or 'parent' (a labelled ancestor fallback). */
+    source?: string | null;
+    /** True only when the GPU endpoint reported the link. */
+    endpoint?: boolean | null;
+    /** Neutral backend category when no usable link was selected. */
+    reason?: string | null;
+  } | null;
+  /** @deprecated Legacy top-level reason shape tolerated for version skew.
+   *  The canonical payload is `pcie.reason`; the backend never emits this. */
+  pcieReason?: string | null;
+}
+
+/** Dormant one-shot Intel-driver PCIe link check (bridge-only; no Dashboard trigger). Read-only. */
+export interface PcieCheckSpeed {
+  gen: number;
+  width: number;
+}
+
+export interface PcieCheckBdf {
+  domain: number | null;
+  bus: number;
+  device: number;
+  function: number;
+}
+
+export interface PcieCheckRequest {
+  v: 1;
+  deviceKey: string;
+  pnpDeviceId: string;
+  bdf: PcieCheckBdf;
+  vendorId: number;
+  deviceId: number;
+  driverVersion: string | null;
+  generation: number;
+}
+
+export interface PcieCheckTarget {
+  deviceKey: string;
+  bdf: PcieCheckBdf | null;
+  driverVersion: string | null;
+  generation: number;
+}
+
+export type PcieCheckKind = 'ok' | 'max-only' | 'status' | 'unknown' | 'unsupported' | 'error';
+export type PcieCheckStatus = 'good' | 'unknown' | 'quality-issues' | 'stability-issues' | 'link-error';
+
+export interface PcieCheckReply {
+  v: 1;
+  kind: PcieCheckKind;
+  target: PcieCheckTarget;
+  current?: PcieCheckSpeed | null;
+  max?: PcieCheckSpeed | null;
+  status?: PcieCheckStatus | null;
+  reason?: string | null;
+  source: 'sysman' | 'mock';
+  snapshot: true;
+  /** UTC epoch milliseconds when this one-shot reply was captured. */
+  capturedAt: number;
+  /** Only true for timeout/busy while a worker may still be running. */
+  stillRunning?: boolean;
+  code?: number | null;
 }
 
 /**
@@ -744,6 +872,12 @@ export interface SegmentEvidence {
   throttleSeen?: boolean;
   artifactChecks?: number;
   uniqueBytesPerSec?: number;
+  /** Copy-engine peak utilization; null = not observed, 0 = observed zero. */
+  copyEnginePeakUtilPct?: number | null;
+  /** Copy-engine utilization samples observed; null = not observed, 0 = observed zero. */
+  copyEngineSamples?: number | null;
+  /** Workload-reported copies in the segment; null = not observed, 0 = observed zero. */
+  segmentCopies?: number | null;
   verdict: StabilitySegmentVerdict;
   failingGate?: string | null;
   freqFellDuringIdle?: boolean;
@@ -911,6 +1045,10 @@ export interface StabilityRunStatus {
     runId?: string | null;
     renderFaults?: StabilityRenderFault[] | null;
   } | null;
+  /** The host-issued lease of this run. A runner action presents it back;
+   *  a revoked generation is refused by the host. */
+  runnerLease?: { runId: string; generation: number } | null;
+  livenessChallenge?: StabilityLivenessChallenge | null;
   /** WebView2 process failures recorded while this run was active. */
   renderFaults?: StabilityRenderFault[] | null;
   thresholdBreaches?: number;
@@ -1217,6 +1355,9 @@ export interface ProfileSettingsState {
   rtssOnBoot?: boolean;
   /** First-launch changelog version last shown to the user (absent on old files). */
   lastSeenChangelogVersion?: string;
+  /** App version whose startup navbar intro already played (absent on old files;
+   *  dedicated to the intro - never the changelog marker). */
+  navIntroSeenVersion?: string;
   startMinimized: boolean;
   /** M4-D: closing the window hides it to the tray instead of quitting. */
   closeToTray: boolean;
@@ -1229,8 +1370,8 @@ export interface ProfileSettingsState {
   /** Persisted GPU selection; numeric ids without deviceKey are unverified. */
   deviceId: number | null;
   deviceKey: string | null;
-  /** 1.0.1: the persisted UI theme ('dark'|'midnight'|'light'; absent on
-   *  old files -> 'dark' - the absent-field default, no schema bump). */
+  /** 1.0.1: the persisted UI theme ('classic'|'dark'|'midnight'|'light'|…; absent
+   *  on old files -> 'classic' - the absent-field default, no schema bump). */
   theme: Theme;
   /** M5: software overlay settings. */
   overlayEnabled: boolean;
@@ -1743,6 +1884,7 @@ export type RecordingSettingsPatch = Partial<Omit<RecordingSettings, 'hotkeys' |
     system?: Partial<RecordingSystemAudioSettings>;
   };
 };
+export type RecordingTargetUsage = 'quality' | 'balanced' | 'speed';
 export interface RecordingSettings {
   location: string;
   runtimePath: string;
@@ -1754,6 +1896,12 @@ export interface RecordingSettings {
   bitrateKbps: number;
   maxBitrateKbps: number;
   rateControlQuality: number;
+  /** Intel QSV only. Seconds between keyframes (1, 2, 4 or 6), or null for the per-codec Auto default (H.264: 1s, otherwise 2s). */
+  keyframeIntervalSec: number | null;
+  /** Intel QSV only. Target usage preset, or null for Auto (plugin: TU4 Balanced; built-in QSV: quality/TU1). */
+  targetUsage: RecordingTargetUsage | null;
+  /** Intel QSV only. B-frames (0-3), or null for Auto (H.264: 0, otherwise 3). */
+  bFrames: number | null;
   captureTarget: RecordingCaptureTarget;
   captureColorMode: RecordingCaptureColorMode;
   showCursor: boolean;

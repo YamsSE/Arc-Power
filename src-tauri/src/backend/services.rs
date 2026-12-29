@@ -10,6 +10,36 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+// Test fixtures are confined to the isolated mock store and cannot enable an
+// action. Production never reads this file or offers a recovered candidate.
+fn recovered_retest_status(context: &ServiceContext<'_>) -> Value {
+    if context.mock_mode {
+        let fixture = std::fs::read(context.store.root().join("recovered-retest-fixture.txt"))
+            .ok().filter(|bytes| bytes.len() <= 64)
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        match fixture.as_deref().map(str::trim) {
+            Some("available") => return json!({"state":"available","offerId":"mock-offer","revision":"mock-revision"}),
+            Some(reason @ ("recovery_pending" | "authority_unproven" | "reconciliation_required" | "device_unavailable")) => return json!({"state":"blocked","reason":reason}),
+            Some(reason @ ("no_proven_candidate" | "not_supported")) => return json!({"state":"unavailable","reason":reason}),
+            Some(state @ ("consumed" | "stale")) => return json!({"state":state}),
+            _ => {}
+        }
+    }
+    let checkpoint = context.store.tuning_checkpoint().read();
+    let gates = checkpoint.as_ref().ok().and_then(Option::as_ref)
+        .map(super::tuning_checkpoint::RetestOfferGates::from_checkpoint)
+        .unwrap_or_default();
+    super::tuning_checkpoint::retest_offer_status(checkpoint, gates)
+}
+
+fn valid_recovered_retest_request(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false; };
+    object.len() == 2 && ["offerId", "revision"].iter().all(|key| {
+        object.get(*key).and_then(Value::as_str).is_some_and(|s|
+            !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    })
+}
+
 /// Electron keeps a session map of accepted extended temperature setpoints
 /// because the legacy V1 getter reports its 90 C sentinel after an extended
 /// write. Mirror that map so a page refresh does not undo the visible setpoint.
@@ -111,12 +141,139 @@ pub struct ServiceContext<'a> {
     pub store: &'a NativeStore,
 }
 
+/// Keep the original identity-bound IGCL handle, but revalidate the selected
+/// physical target before a retry starts a new capture.
+struct RetryBoundVfBackend<'a> {
+    inner: &'a mut dyn super::vf_apply::VfBackend,
+    validate: &'a mut dyn FnMut() -> bool,
+}
+
+impl super::vf_apply::VfBackend for RetryBoundVfBackend<'_> {
+    fn read_stock(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_stock() }
+    fn read_live(&mut self) -> Result<Vec<(u32, u32)>, u32> { self.inner.read_live() }
+    fn read_offsets(&mut self) -> Result<(f64, f64), u32> { self.inner.read_offsets() }
+    fn write_curve(&mut self, points: &[(u32, u32)]) -> u32 { self.inner.write_curve(points) }
+    fn retry_binding_valid(&mut self) -> bool { (self.validate)() }
+}
+
 /// Add the read-only TDR verdict to the registry catalog reply. Kept pure so
 /// the response shape is provable without a live registry read; the verdict
 /// itself comes from `TdrPolicy`, whose only write path is its own state file.
 fn registry_catalog_with_tdr_policy(mut catalog: Value, tdr_policy: Value) -> Value {
     catalog["tdrPolicy"] = tdr_policy;
     catalog
+}
+
+/// Session-only manual adaptive VF normalization gate for the native
+/// apply options: direct (non-profile) applies only, explicit Bool(true)
+/// settings only, and never together with search admission. The VF core
+/// re-checks the same conditions, so a profile or autotune/search apply
+/// can never inherit it by bleed.
+fn vf_manual_adaptive_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveAdaptiveNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveStrictNormalization") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Session-only manual strict VF normalization gate (MD2): direct
+/// (non-profile) applies only, explicit Bool(true) settings only, and
+/// never together with search admission, a reset, or a restore marker —
+/// strict is an editor-session opt-in, never the default. The VF core
+/// re-checks the same conditions.
+fn vf_manual_strict_normalization(settings: &Value, profile_apply: bool, search_admission: bool) -> bool {
+    !profile_apply
+        && !search_admission
+        && settings.get("vfCurveStrictNormalization") == Some(&Value::Bool(true))
+        && settings.get("vfCurveAutoTuned") != Some(&Value::Bool(true))
+        && settings.get("vfCurveResetToDefault") != Some(&Value::Bool(true))
+        && settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true))
+}
+
+/// Restore-leg classification (UD1): the stock-reset leg
+/// (vfCurveResetToDefault), an explicit vfCurveRestoreWrite baseline
+/// restore, or the journal-restore curve leg (which sends the same
+/// marker). Profile applies — including a saved profile's stock marker,
+/// which resolves to a reset-shaped settings map — and search/autotuned
+/// applies can never classify as restore here; the VF core re-checks the
+/// marker (or its already-validated reset intent) before admitting it.
+/// B1 journal authorization for the marker restore leg: the journal
+/// document alone is NOT authority (it is renderer-writable). Authority
+/// is the native-captured provenance record: captured from a device
+/// read at the first sweep-journal write, bound to this device, this
+/// run and its start time, first-capture-wins within bounded retention
+/// (32 records; after eviction only a fresh native capture re-authorizes).
+/// The pending journal must
+/// belong to this device, its recorded target must still shape-match
+/// the provenance capture, and the requested curve must shape-match
+/// it too. Any missing/mismatched link fails closed.
+fn vf_restore_journal_authorized(
+    settings: &Value,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    let (Some(journal), Some(provenance)) = (journal, provenance) else { return false; };
+    if journal.device_key != device_key || !super::auto_oc::journal_pending(journal) {
+        return false;
+    }
+    if provenance.retired || provenance.capture_failed || provenance.device_key != device_key
+        || provenance.run_id != journal.run_id || provenance.started_at != journal.started_at {
+        return false;
+    }
+    // Two independent native obligations (B1.3): the original LIVE
+    // baseline and STOCK, both captured from the device at admission.
+    // A journal-recorded target (schema v2 / manual lease), when
+    // present, must match one of them; the requested curve must match
+    // one of them. Schema-v1 journals carry no target and authorize
+    // on the baseline obligation alone.
+    let matches_obligation = |curve: &[crate::backend::vf_curve::VfCurvePoint]| {
+        super::auto_oc::vf_restore_curve_matches(&provenance.baseline_target_curve, curve)
+            || provenance.stock_target_curve.as_deref().is_some_and(|stock| {
+                super::auto_oc::vf_restore_curve_matches(stock, curve)
+            })
+    };
+    if let Some(journal_target) = journal.vf.as_ref().map(|vf| &vf.restore_curve)
+        .or(journal.stock_vf_curve.as_ref()) {
+        if !matches_obligation(journal_target) { return false; }
+    }
+    let Some(requested_value) = settings.get("vfCurve") else { return false; };
+    let Ok(requested) = serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(
+        requested_value.clone()) else { return false; };
+    matches_obligation(&requested)
+}
+
+fn vf_restore_normalization(
+    settings: &Value,
+    profile_apply: bool,
+    search_admission: bool,
+    journal: Option<&crate::backend::auto_oc::Journal>,
+    provenance: Option<&crate::backend::auto_oc_journal::RestoreProvenance>,
+    device_key: &str,
+) -> bool {
+    if profile_apply || search_admission
+        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    // Stock-reset leg: the VF core replaces any caller-supplied target
+    // with a freshly read driver STOCK curve before writing, so an
+    // arbitrary reset target can never reach the setter -- the target
+    // is native-read and device-bound by construction.
+    if settings.get("vfCurveResetToDefault") == Some(&Value::Bool(true)) { return true; }
+    if settings.get("vfCurveRestoreWrite") != Some(&Value::Bool(true)) { return false; }
+    // Marker leg (B1): exact validated restore shape AND native journal
+    // authorization bound to this device and the captured target. The
+    // direct boolean/shape alone never suffices; the VF core re-checks
+    // the shape, and journal verification stays exact downstream.
+    let Some(map) = settings.as_object() else { return false; };
+    map.contains_key("vfCurve")
+        && map.keys().all(|key| matches!(
+            key.as_str(),
+            "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))
+        && vf_restore_journal_authorized(settings, journal, provenance, device_key)
 }
 
 pub fn invoke<'a>(channel: &str, args: &Value, context: ServiceContext<'a>) -> Option<Result<Value, String>> {
@@ -149,11 +306,27 @@ fn invoke_inner<'a>(
     temperature_lease: Option<&WireValue>,
     attempted_temperature: &mut Option<f64>,
 ) -> Option<Result<Value, String>> {
-    if context.mock_mode && channel.starts_with("stream-") { return None; }
+    // Mock dispatch is FIRST (TD1): the native mock owns the channel before
+    // any real backend arm, and an unserved mock channel fails closed below
+    // instead of reaching the compatibility broker.
+    if context.mock_mode {
+        if let Some(reply) = super::mock::invoke(channel, args, context.store) {
+            return Some(match reply {
+                Ok(super::mock::MockReply::Json(value)) => encode_json(&value),
+                Ok(super::mock::MockReply::Undefined) => Ok(json!({"t":"undefined"})),
+                Err(error) => Err(error),
+            });
+        }
+    }
+    // Stream channels stay broker-owned in real runs; mock runs never reach
+    // the broker, so they are honestly unavailable here.
+    if context.mock_mode && channel.starts_with("stream-") {
+        return Some(Err(format!("{channel} is not available in mock mode")));
+    }
     if let Some(result) = native_system::invoke(channel, args, context.build_kind, context.mock_mode) {
         return Some(result);
     }
-    match channel {
+    let reply = match channel {
         "app-version" => Some((|| {
             no_payload(channel, args)?;
             encode_json(&json!({"version":env!("CARGO_PKG_VERSION"),"commit":option_env!("ARC_POWER_BUILD_COMMIT").unwrap_or("unknown")}))
@@ -179,6 +352,13 @@ fn invoke_inner<'a>(
             no_payload(channel, args)?;
             let elevated = process_is_elevated();
             encode_json(&json!({"elevated":elevated,"workerApply":!elevated}))
+        })()),
+        // Explicit one-shot read-only PCIe state check. It is never part of
+        // sysinfo:get and runs only when the renderer sends this channel.
+        "pcie:check-link" => Some((|| {
+            let request = single_json_payload(channel, args)?;
+            encode_json(&super::pci_state_query::check_link(
+                &request, super::pci_state_query::QUERY_TIMEOUT))
         })()),
         "sysinfo:get" if !context.mock_mode => Some((|| {
             no_payload(channel, args)?;
@@ -212,6 +392,22 @@ fn invoke_inner<'a>(
             let result = super::driver_monitor::check(context.store.root().to_path_buf(), &devices,
                 driver_date.as_deref(), now)?;
             encode_json(&result)
+        })()),
+        // RGB MVP vendor launch: claimed unconditionally (no mock guard);
+        // mock/non-Windows hosts get the module's honest error instead of
+        // falling through to the compatibility service.
+        "rgb-vendor-status" | "rgb-vendor-open" => Some((|| {
+            encode_json(&super::rgb_vendor::invoke(channel, args, context.mock_mode)?)
+        })()),
+        // Intel A770 LE native RGB: claimed unconditionally beside the
+        // vendor seam; the module answers mock/non-Windows honestly.
+        "intel-rgb-status" | "intel-rgb-set" | "intel-rgb-effect-play" | "intel-rgb-effect-stop" | "intel-rgb-effect-status" => Some((|| {
+            encode_json(&super::intel_le_rgb::invoke(channel, args, context.mock_mode)?)
+        })()),
+        // Intel LE RGB profiles: dedicated sidecar store beside the
+        // intel-rgb claim; the module answers mock honestly itself.
+        "rgb-profile-list" | "rgb-profile-save" | "rgb-profile-rename" | "rgb-profile-delete" | "rgb-profile-set-startup" => Some((|| {
+            encode_json(&super::rgb_profile_store::invoke(channel, args, context.store.root(), context.mock_mode)?)
         })()),
         "intel-driver-update-check" if !context.mock_mode => Some((|| {
             no_payload_exact(channel, args)?;
@@ -502,7 +698,17 @@ fn invoke_inner<'a>(
                 encode_json(&super::profile_transfer::import_payload(context.store, &payload, &devices)?)
             })
         })()),
-        "profiles-save" if !context.mock_mode => Some((|| {
+        "profiles-export-file" if !context.mock_mode => Some(
+            super::profile_transfer_channels::export_file(args, context.store)
+                .and_then(|reply| encode_json(&reply))
+        ),
+        "profiles-import-file" if !context.mock_mode => Some(
+            super::profile_transfer_channels::import_file(args, context.store)
+                .and_then(|reply| encode_json(&reply))
+        ),
+        // Store-only: safe in mock mode too (the mock keeps the native store
+        // as the owner of the persisted profile rows).
+        "profiles-save" => Some((|| {
             super::settings_patch::with_save_queue(|| {
                 let WireValue::Array(items) = decode(args)? else { return Err("Expected argument array".into()); };
                 let payload = items.first().cloned().unwrap_or(WireValue::Undefined);
@@ -1130,61 +1336,9 @@ fn invoke_inner<'a>(
                 }
             }
             let ranges = caps.get("ranges");
-            let a380_power_present = settings.get("powerLimitW").is_some_and(|value| !value.is_null())
-                && super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str));
-            if profile_apply && settings.get("powerLimitW").is_some_and(|value| !value.is_null()) {
-                let caps_a380 = super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str));
-                let expected_a380 = expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5;
-                if caps_a380 != expected_a380 {
-                    return Some(Err("A380 capability identity does not match the selected target; no write was attempted".into()));
-                }
-                if caps_a380 {
-                    let stored_gate = super::apply_gates::a380_stored_mode_gate(
-                        caps.get("pciDeviceId").and_then(Value::as_str),
-                        Some(stored_mode.as_str()),
-                        settings.get("powerLimitW").and_then(Value::as_f64),
-                        ranges, caps.get("driverRanges"),
-                    );
-                    if let super::apply_gates::A380StoredGate::Refuse(reason) = stored_gate {
-                        let refusal = a380_power_refusal(reason);
-                        if let Some(map) = settings.as_object_mut() { map.remove("powerLimitW"); }
-                        plan_refusals["powerLimitW"] = refusal.clone();
-                        if settings.as_object().is_some_and(|map| map.is_empty()) {
-                            let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
-                            let result = json!({"ok": false, "perControl": {"powerLimitW": refusal}});
-                            return Some(encode_json(&json!({"result": result, "state": state})));
-                        }
-                    }
-                }
-            }
-            let a380_power_decision = if stored_mode == "advanced"
-                && expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5 {
-                if !super::device_limits::is_a380_pci(caps.get("pciDeviceId").and_then(Value::as_str)) {
-                    return Some(Err("A380 identity changed during apply; refresh and try again".into()));
-                }
-                Some(super::apply_gates::a380_power_decision(
-                    caps.get("pciDeviceId").and_then(Value::as_str), true,
-                    settings.get("powerLimitW").and_then(Value::as_f64),
-                    ranges, caps.get("driverRanges"),
-                ))
-            } else { None };
-            if let Some(super::apply_gates::A380PowerDecision::Refuse(reason)) = a380_power_decision {
-                let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
-                let result = json!({"ok": false, "perControl": {"powerLimitW": a380_power_refusal(reason)}});
-                return Some(encode_json(&json!({"result": result, "state": state})));
-            }
             let mut sysman_context = if sysman_power_requested || voltage_request.is_some() {
                 let (bus, device, function) = (expected_identity.bus, expected_identity.slot, expected_identity.function);
-                let mut session = match super::sysman::SysmanSession::load() {
-                    Ok(session) => session,
-                    Err(_) => {
-                        if let Some(decline) = a380_post_power_decline(a380_power_present,
-                            "A380 power cannot initialize Sysman or fall back to the compatibility path; no write was attempted") {
-                            return Some(decline);
-                        }
-                        return panther_lake_held_decline(panther_lake);
-                    }
-                };
+                let mut session = match super::sysman::SysmanSession::load() { Ok(session) => session, Err(_) => return panther_lake_held_decline(panther_lake) };
                 let bdf = super::sysman::Bdf { domain: 0, bus, device, function };
                 let Some(mut device) = session.device(bdf) else {
                     return Some(Err("the requested GPU has no unique Sysman domain match".into()));
@@ -1200,19 +1354,27 @@ fn invoke_inner<'a>(
                 drop(device);
                 Some((session, bdf))
             } else { None };
-            let (mut igcl, raw_index, _) = match super::gpu_capabilities::open_for_identity(&path, &expected_identity) {
-                Ok(session) => session,
-                Err(error) => return Some(Err(error)),
+            let a380_power_identity = expected_identity.vendor == 0x8086
+                && expected_identity.device == 0x56a5
+                && settings.get("powerLimitW").and_then(Value::as_f64).is_some();
+            let (mut igcl, raw_index, _device, a380_v2_evidence) = if a380_power_identity {
+                match super::gpu_capabilities::open_a380_v2_identity(&path, &expected_identity) {
+                    Ok(opened) => (opened.igcl, opened.raw_index, opened.device, Some(opened.evidence)),
+                    Err(error) => {
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            format!("A380 full-domain PCI identity is unavailable: {error}; no settings were written."),
+                            "pci-identity-unavailable");
+                    }
+                }
+            } else {
+                match super::gpu_capabilities::open_for_identity(&path, &expected_identity) {
+                    Ok((igcl, raw_index, device)) => (igcl, raw_index, device, None),
+                    Err(error) => return Some(Err(error)),
+                }
             };
             let snapshot = match igcl.controls_snapshot(raw_index) {
                 Ok(snapshot) => snapshot,
-                Err(_) => {
-                    let _ = igcl.close();
-                    if a380_power_present {
-                        return Some(Err("A380 power controls could not be read; no write was attempted".into()));
-                    }
-                    return panther_lake_held_decline(panther_lake);
-                }
+                Err(_) => { let _ = igcl.close(); return panther_lake_held_decline(panther_lake); }
             };
             // The legacy Sysman undervolt extends the V/F curve and can make
             // the IGCL frequency-offset getter report a derived positive value
@@ -1221,16 +1383,89 @@ fn invoke_inner<'a>(
             // state so that value is never captured into a profile or sent by
             // the next apply.
             let pre_frequency_offset = snapshot.frequency_offset.filter(|value| value.is_finite());
+            let fresh_driver_ranges = super::gpu_capabilities::raw_limit_ranges(&snapshot);
             if profile_apply && !super::apply_gates::profile_driver_witness_still_matches(
-                &settings, profile_driver_ranges.as_ref().unwrap_or(&Value::Null),
-                &super::gpu_capabilities::raw_limit_ranges(&snapshot),
+                &settings, profile_driver_ranges.as_ref().unwrap_or(&Value::Null), &fresh_driver_ranges,
             ) {
                 let _ = igcl.close();
                 return Some(Err("DriverStore limits changed during profile preflight; no settings were written".into()));
             }
+            let mut a380_v1_power = false;
+            let mut a380_w_companion = false;
+            let mut a380_power_before_range: Option<Value> = None;
+            if expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5 {
+                if let Some(requested_w) = settings.get("powerLimitW").and_then(Value::as_f64) {
+                    let before_range = profile_driver_ranges.as_ref()
+                        .and_then(|ranges| ranges.get("powerLimitW"));
+                    let fresh_range = fresh_driver_ranges.get("powerLimitW");
+                    let (Some(before_range), Some(fresh_range)) = (before_range, fresh_range) else {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "A380 power apply requires a same-device raw DriverStore W range; no settings were written.",
+                            "driver-witness-unavailable");
+                    };
+                    if !super::apply_gates::a380_power_witness_still_matches(before_range, fresh_range) {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "A380 raw DriverStore units/min/max/step changed during preflight; no settings were written.",
+                            "stale-target");
+                    }
+                    // Profiles gate as advanced for ordinary ranges, but that
+                    // does not change the device's persisted interactive mode.
+                    let pair_above_stock = match a380_should_apply_w_pair(&stored_mode, fresh_range, requested_w) {
+                        Ok(needed) => needed,
+                        Err(message) => {
+                            let _ = igcl.close();
+                            return a380_power_preflight_reply(&path, &expected_identity, message, "driver-witness-unavailable");
+                        }
+                    };
+                    let pci_device_id = format!("0x{:08x}", expected_identity.device);
+                    match super::apply_gates::a380_power_exception_route(
+                        Some(&pci_device_id), &stored_mode, waiver, None, Some(before_range), requested_w,
+                    ) {
+                        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { .. }) => {
+                            let evidence = a380_v2_evidence.as_ref()
+                                .expect("A380 power identity uses the strict V2 opener");
+                            match evidence.target {
+                                super::igcl_read_only::PciAddressObservation::Known(address)
+                                    if address.matches_apply_identity(&expected_identity) => {}
+                                super::igcl_read_only::PciAddressObservation::Known(_) => {
+                                    let _ = igcl.close();
+                                    return a380_power_preflight_reply(&path, &expected_identity,
+                                        "ctlPciGetProperties did not match the selected A380 ApplyIdentity; no settings were written.",
+                                        "stale-target");
+                                }
+                                super::igcl_read_only::PciAddressObservation::Unsupported => {
+                                    let _ = igcl.close();
+                                    return a380_power_preflight_reply(&path, &expected_identity,
+                                        "A380 full-domain PCI identity is unavailable: ctlPciGetProperties: IGCL returned 0x4000000a; no settings were written.",
+                                        "pci-identity-unavailable");
+                                }
+                            }
+                            a380_v1_power = true;
+                            a380_w_companion = pair_above_stock;
+                            a380_power_before_range = Some(before_range.clone());
+                        }
+                        Ok(super::apply_gates::A380PowerRoute::DriverStore) => { a380_w_companion = pair_above_stock; }
+                        Ok(super::apply_gates::A380PowerRoute::NotApplicable) => {
+                            let _ = igcl.close();
+                            return a380_power_preflight_reply(&path, &expected_identity,
+                                "The A380 V1 power route could not bind its PCI identity; no settings were written.",
+                                "stale-target");
+                        }
+                        Err(error) => {
+                            let _ = igcl.close();
+                            let code = error.error_code();
+                            return a380_power_preflight_reply(
+                                &path, &expected_identity, error.message, code,
+                            );
+                        }
+                    }
+                }
+            }
             let units = super::gpu_apply::ScalarUnits::from_oc(&snapshot.oc);
             let mut legacy_targets: Vec<(&'static str, f64)> = Vec::new();
-            let split_legacy = if profile_apply {
+            let mut split_legacy = if profile_apply {
                 match super::apply_gates::split_profile_by_driver_witness(
                     &settings, profile_driver_ranges.as_ref(), sysman_power_requested,
                 ) {
@@ -1242,19 +1477,29 @@ fn invoke_inner<'a>(
                     &settings, ranges, Some(&mode), sysman_power_requested, Some(limits),
                 ).1
             };
+            if a380_v1_power {
+                if let (Some(map), Some(value)) = (split_legacy.as_object_mut(), settings.get("powerLimitW")) {
+                    map.insert("powerLimitW".into(), value.clone());
+                }
+            }
             for key in ["powerLimitW", "tempLimitC"] {
                 if let Some(value) = split_legacy.get(key).and_then(Value::as_f64) {
                     legacy_targets.push((if key == "powerLimitW" { "powerLimitW" } else { "tempLimitC" }, value));
                 }
             }
-            let a380_v1 = route_a380_power(a380_power_decision, &mut legacy_targets);
+            if a380_w_companion {
+                legacy_targets.retain(|(key, _)| *key != "powerLimitW");
+            }
             let target_names = legacy_targets.iter().map(|(key, _)| *key).collect::<Vec<_>>();
             let unsupported_legacy = super::apply_gates::unsupported_legacy_targets(&target_names, &caps);
             if !panther_lake && !unsupported_legacy.is_empty() {
                 let _ = igcl.close();
-                if let Some(decline) = a380_post_power_decline(a380_power_present,
-                    "A380 power is unsupported by the bundled V1 runtime; no write was attempted") {
-                    return Some(decline);
+                if a380_v1_power && unsupported_legacy.contains(&"powerLimitW") {
+                    let message = "The A380 V1 power exception is unavailable on this driver; the power limit was not applied.";
+                    let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok().unwrap_or(Value::Null);
+                    return Some(encode_json(&json!({"result":{"ok":false,"perControl":{
+                        "powerLimitW":{"ok":false,"errorCode":"unsupported","message":message}
+                    }},"state":state})));
                 }
                 return None;
             }
@@ -1263,40 +1508,76 @@ fn invoke_inner<'a>(
             // targets stay in legacy_targets so scalar routing still removes
             // them, and the synthetic held verdict is emitted at the legacy
             // apply point.
-            let legacy_context = if panther_lake || legacy_targets.is_empty() { None } else {
+            let mut a380_identity_proof: Option<super::legacy_igcl::A380IdentityProof> = None;
+            let legacy_context = if panther_lake || (legacy_targets.is_empty() && !a380_v1_power) { None } else {
                 let legacy_path = match super::legacy_igcl::locate_dll() {
                     Some(path) => path,
-                    None => {
-                        if let Some(decline) = a380_post_power_decline(a380_power_present,
-                            "A380 power requires the bundled V1 runtime, which is unavailable; no write was attempted") {
-                            return Some(decline);
-                        }
-                        return None;
+                    None if a380_v1_power => {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "The bundled V1 runtime is unavailable for the A380 power exception; no power setter was called.", "unsupported");
                     }
+                    None => return None,
                 };
-                let legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) {
+                let mut legacy = match super::legacy_igcl::LegacyIgcl::load(&legacy_path) {
                     Ok(legacy) => legacy,
-                    Err(_) => {
-                        if let Some(decline) = a380_post_power_decline(a380_power_present,
-                            "A380 power requires the bundled V1 runtime, which could not be loaded; no write was attempted") {
-                            return Some(decline);
+                    Err(_) if a380_v1_power => {
+                        let _ = igcl.close();
+                        return a380_power_preflight_reply(&path, &expected_identity,
+                            "The bundled V1 runtime could not verify the A380 target; no power setter was called.", "unsupported");
+                    }
+                    Err(_) => return None,
+                };
+                // The A380 exception never authorizes a legacy handle from a
+                // PCI-only, ordinal, name, LUID or single-device assumption.
+                // The pure resolver consumes the complete V1 enumeration and
+                // the preserved V2 full-domain evidence before the legacy
+                // waiver and every legacy write.
+                let (index, proof) = if a380_v1_power {
+                    let v2 = a380_v2_evidence.as_ref()
+                        .expect("A380 V1 exception has strict V2 evidence");
+                    let observations = match legacy.complete_observations() {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            let _ = igcl.close();
+                            return a380_power_preflight_reply(
+                                &path, &expected_identity,
+                                format!("A380 V1 full-domain identity proof failed: {error}; no settings were written."),
+                                "stale-target",
+                            );
                         }
-                        return None;
+                    };
+                    let pnp = a380_pnp_evidence(&expected_identity);
+                    match super::legacy_igcl::resolve_a380_identity(
+                        &expected_identity, v2, &observations, true, Some(pnp),
+                        super::legacy_igcl::LuidPolicy::NotRequested,
+                    ) {
+                        Ok(proof) => (proof.index(), Some(proof)),
+                        Err(refusal) => {
+                            let _ = igcl.close();
+                            return a380_identity_refusal_reply(&path, &expected_identity, &refusal);
+                        }
                     }
+                } else {
+                    let (index, pci_fallback) = match bind_legacy_preflight(
+                        None,
+                        &expected_identity,
+                        &mut legacy,
+                        |legacy| legacy.complete_observations(),
+                        |legacy| legacy.unique_index_for_identity(&expected_identity),
+                    ) {
+                        Ok(bound) => bound,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    if pci_fallback {
+                        let current = match igcl.enumerate_adapters() { Ok(rows) => rows, Err(error) => return Some(Err(error.to_string())) };
+                        if !super::legacy_igcl::current_identity_is_unique(&current, &expected_identity, raw_index) {
+                            return Some(Err("legacy IGCL PCI fallback cannot uniquely prove the current GPU".into()));
+                        }
+                    }
+                    (index, None)
                 };
-                let (index, pci_fallback) = match legacy.unique_index_for_identity(&expected_identity) {
-                    Ok(index) => index,
-                    Err(error) => return Some(Err(error)),
-                };
-                if pci_fallback {
-                    if let Err(reason) = a380_legacy_identity_gate(a380_v1.is_some(), true) {
-                        return Some(Err(reason.into()));
-                    }
-                    let current = match igcl.enumerate_adapters() { Ok(rows) => rows, Err(error) => return Some(Err(error.to_string())) };
-                    if !super::legacy_igcl::current_identity_is_unique(&current, &expected_identity, raw_index) {
-                        return Some(Err("legacy IGCL PCI fallback cannot uniquely prove the current GPU".into()));
-                    }
-                }
+                if let Some(proof) = proof { a380_identity_proof = Some(proof); }
                 Some((legacy, index))
             };
             let temp_legacy_requested = legacy_targets.iter().any(|(key, _)| *key == "tempLimitC");
@@ -1304,18 +1585,10 @@ fn invoke_inner<'a>(
             if leased_temperature_control && !temp_legacy_requested
                 && caps.get("controls").and_then(|controls| controls.get("tempLimit")) != Some(&Value::Bool(true)) {
                 let _ = igcl.close();
-                if let Some(decline) = a380_post_power_decline(a380_power_present,
-                    "A380 power cannot proceed because the temperature control is unsupported; no write was attempted") {
-                    return Some(decline);
-                }
                 return panther_lake_held_decline(panther_lake);
             }
             if leased_temperature_control && !temp_legacy_requested && igcl.scalar_backend(raw_index).is_none() {
                 let _ = igcl.close();
-                if let Some(decline) = a380_post_power_decline(a380_power_present,
-                    "A380 power cannot proceed because the temperature backend is unavailable; no write was attempted") {
-                    return Some(decline);
-                }
                 return panther_lake_held_decline(panther_lake);
             }
             // The broker FIFO is already held. Acquire the cross-process GPU
@@ -1328,6 +1601,17 @@ fn invoke_inner<'a>(
                     Err(error) => { let _ = igcl.close(); return Some(Err(error)); }
                 }
             } else { None };
+            if a380_w_companion {
+                if let Err(refusal) = a380_sysman_preflight_for_identity(&expected_identity) {
+                    let _ = igcl.close();
+                    let state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity)
+                        .ok().unwrap_or(Value::Null);
+                    return Some(encode_json(&json!({
+                        "result": {"ok": false, "perControl": {"powerLimitW": refusal}},
+                        "state": state,
+                    })));
+                }
+            }
             // Every runtime/adapter/read availability check above completes
             // before the waiver setters. Once a setter is attempted, errors
             // return an error to this caller and never replay through the
@@ -1387,13 +1671,14 @@ fn invoke_inner<'a>(
             }
             if let Some(map) = scalar_settings.as_object_mut() {
                 for (key, _) in &legacy_targets { map.remove(*key); }
-                if sysman_power_requested { map.remove("powerLimitW"); }
+                if sysman_power_requested || a380_w_companion { map.remove("powerLimitW"); }
             }
             let mut applied = json!({"ok": true, "perControl": {}});
             if let Some(failure) = voltage_cleanup_failure {
                 applied["perControl"]["gpuVoltOffsetV"] = failure;
             }
             let mut sysman_power_applied: Option<f64> = None;
+            let mut a380_companion_entry: Option<Value> = None;
             let lock_first = has_lock && !lock_nonzero
                 && ["gpuFreqOffsetMhz", "gpuVoltOffsetV"].iter()
                     .any(|key| settings.get(*key).is_some_and(|value| !value.is_null()));
@@ -1416,6 +1701,21 @@ fn invoke_inner<'a>(
                 None => json!({"ok": false, "perControl": {}}),
             };
             merge_per_control(&mut applied, &scalar);
+            if a380_w_companion && !a380_v1_power {
+                if let Some(watts) = power_value {
+                    a380_companion_entry = Some(match igcl.scalar_backend(raw_index) {
+                        Some(mut backend) => {
+                            let mut igcl_io = A380V2PowerIo { backend: &mut backend, units, caps: &caps };
+                            let mut unused_driver = || Err("V2 route reads the scalar backend directly".into());
+                            apply_a380_companion_on_device(&expected_identity, watts, A380CompanionRoute::DriverStore, &mut igcl_io, &mut unused_driver)
+                        }
+                        None => a380_power_refusal(
+                            "A380 V2 power setter is unavailable; no power write was sent",
+                            "io-failed",
+                        ),
+                    });
+                }
+            }
             if let Some((session, bdf)) = sysman_context.as_mut() {
                 if negative_voltage && !lock_nonzero {
                     if applied["perControl"]["gpuVoltOffsetV"].get("readBackEqual") == Some(&Value::Bool(true)) {
@@ -1452,33 +1752,54 @@ fn invoke_inner<'a>(
                     }
                 }
             }
+            let mut a380_power_applied: Option<f64> = None;
             if let Some((mut legacy, legacy_index)) = legacy_context {
-                let mut legacy_result = json!({"ok": true, "perControl": {}});
-                for (key, value) in legacy_targets {
-                    let result = if key == "powerLimitW" {
-                        match a380_v1 {
-                            Some((target_w, min_w, step_w)) => super::legacy_igcl::apply_a380_exact_power(
-                                &mut legacy, legacy_index, target_w, min_w, step_w,
-                                super::legacy_igcl::DELAYED_VERIFY_MS),
-                            None => gated_legacy_extended_apply(&mut legacy, key, legacy_index, value, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS),
-                        }
-                    } else {
-                        let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
-                            min: super::legacy_igcl::EXTENDED_TL_MIN_C,
-                            max: super::legacy_igcl::EXTENDED_TL_MAX_C,
-                            step: 1.0,
-                        });
-                        if leased_temperature { *attempted_temperature = Some(target); }
-                        let result = gated_legacy_extended_apply(&mut legacy, key, legacy_index, target, panther_lake, super::legacy_igcl::DELAYED_VERIFY_MS);
-                        if result.get("ok") == Some(&Value::Bool(true)) {
-                            remember_accepted_temperature(&expected_identity.device_key, target);
-                        }
-                        result
-                    };
-                    if result.get("ok") != Some(&Value::Bool(true)) { legacy_result["ok"] = json!(false); }
-                    legacy_result["perControl"][key] = result;
+                let mut sibling_index = legacy_index;
+                let mut sibling_target_valid = true;
+                let mut io = NativeLegacyTargetIo {
+                    legacy: &mut legacy,
+                    expected: &expected_identity,
+                    proof: a380_identity_proof,
+                    refreshed_observations: Vec::new(),
+                    stored_mode: &stored_mode,
+                    waiver,
+                    before_range: a380_power_before_range.as_ref(),
+                    dll_path: &path,
+                    device_id,
+                    store: context.store,
+                    leased_temperature,
+                    attempted_temperature: &mut *attempted_temperature,
+                };
+                if a380_v1_power {
+                    if let Some(watts) = power_value {
+                        // A pair write can precede V1 re-enumeration. Until the
+                        // dispatch proves the legacy handle again, do not send
+                        // sibling writes on the old index.
+                        let mut igcl_io = A380V1PowerIo { io: &mut io, index: legacy_index, target_valid: false };
+                        let mut read_driver = || match igcl.scalar_backend(raw_index) {
+                            Some(mut backend) => super::gpu_apply::ScalarBackend::get_scalar(&mut backend, super::gpu_apply::ScalarControl::PowerLimit)
+                                .map(|raw| super::gpu_units::igcl_to_canonical(raw, f64::from(units.power_limit)))
+                                .map_err(|code| format!("0x{code:08x}")),
+                            None => Err("A380 V2 power getter is unavailable".into()),
+                        };
+                        a380_companion_entry = Some(apply_a380_companion_on_device(
+                            &expected_identity, watts, A380CompanionRoute::LegacyV1, &mut igcl_io, &mut read_driver,
+                        ));
+                        sibling_index = igcl_io.index;
+                        sibling_target_valid = igcl_io.target_valid;
+                    }
                 }
-                merge_per_control(&mut applied, &legacy_result);
+                if !legacy_targets.is_empty() {
+                    let dispatch = dispatch_legacy_targets_with_validity(
+                        &mut io, sibling_index, &legacy_targets,
+                        if a380_w_companion { None } else { a380_v1_power.then_some("powerLimitW") },
+                        sibling_target_valid,
+                    );
+                    if !a380_w_companion {
+                        a380_power_applied = dispatch.exception_power_applied;
+                    }
+                    merge_per_control(&mut applied, &dispatch.result);
+                }
             } else if panther_lake && !legacy_targets.is_empty() {
                 // D-PTL: split/profile routing generated legacy W/C targets
                 // the scalar/Sysman gates do not own. Hold each with the
@@ -1497,6 +1818,10 @@ fn invoke_inner<'a>(
                     legacy_result["perControl"][*key] = panther_lake_held();
                 }
                 merge_per_control(&mut applied, &legacy_result);
+            }
+            if let Some(entry) = a380_companion_entry.as_ref() {
+                merge_a380_companion(&mut applied, entry);
+                a380_power_applied = a380_state_power_watts(entry);
             }
             if let (Some((mut session, bdf)), Some(watts)) = (
                 sysman_context.take(),
@@ -1529,10 +1854,33 @@ fn invoke_inner<'a>(
                 merge_per_control(&mut applied, &fan);
             }
             if has_vf {
+                let search_admission = settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
+                    || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true));
+                // B1: the marker leg is authorized only by the native
+                // journal for THIS device (read fail-closed: no journal
+                // or a read error means unauthorized).
+                let restore_journal = if settings.get("vfCurveRestoreWrite") == Some(&Value::Bool(true)) {
+                    context.store.auto_oc_journal().read().ok().flatten()
+                } else { None };
+                let restore_provenance = restore_journal.as_ref().and_then(|journal| {
+                    context.store.auto_oc_journal().restore_provenance(
+                        &expected_identity.device_key, &journal.run_id, &journal.started_at)
+                });
                 let options = super::vf_apply::VfVerifyOptions {
                     driver_authoritative: super::vf_apply::is_battlemage(&caps),
-                    search_admission: settings.get("vfCurveSearchAdmission") == Some(&Value::Bool(true))
-                        || settings.get("vfCurveAutoTuned") == Some(&Value::Bool(true)),
+                    search_admission,
+                    manual_adaptive_normalization: vf_manual_adaptive_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    manual_strict_normalization: vf_manual_strict_normalization(
+                        &settings, profile_apply, search_admission,
+                    ),
+                    restore_normalization: vf_restore_normalization(
+                        &settings, profile_apply, search_admission,
+                        restore_journal.as_ref(),
+                        restore_provenance.as_ref(),
+                        &expected_identity.device_key,
+                    ),
                     ..Default::default()
                 };
                 let backend_unavailable = || json!({"ok": false, "perControl": {"vfCurve": {
@@ -1541,6 +1889,8 @@ fn invoke_inner<'a>(
                 let mut vf = if profile_vf_bracket {
                     match igcl.vf_backend(raw_index, units) {
                         Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
                             let mut apply_offsets = |frequency: f64, voltage: f64| {
                                 match igcl.scalar_backend(raw_index) {
                                     Some(mut scalar) => super::gpu_apply::apply_scalars(
@@ -1558,7 +1908,11 @@ fn invoke_inner<'a>(
                     }
                 } else {
                     match igcl.vf_backend(raw_index, units) {
-                        Some(mut backend) => super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options),
+                        Some(mut backend) => {
+                            let mut validate = || validate_apply_target(&path, device_id, &expected_identity).is_ok();
+                            let mut backend = RetryBoundVfBackend { inner: &mut backend, validate: &mut validate };
+                            super::vf_apply::apply_vf_curve(&settings, &caps, &mut backend, &options)
+                        },
                         None => backend_unavailable(),
                     }
                 };
@@ -1569,7 +1923,26 @@ fn invoke_inner<'a>(
                         "message": "The applied VF curve did not match the verified STOCK curve.",
                         "readBackEqual": false, "silentNoop": false,
                         "readBackCurve": vf["perControl"]["vfCurve"]["readBackCurve"],
+                        "applyTrace": vf["perControl"]["vfCurve"]["applyTrace"],
                     }}});
+                }
+                // Authoritative per-device latch state on the existing
+                // vfCurve envelope. vf_apply stamps its own key first;
+                // fill only what a replacement/unavailable envelope lacks,
+                // and never touch the retained diagnostic.
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry
+                        .entry("deviceKey")
+                        .or_insert_with(|| json!(expected_identity.device_key));
+                    entry.entry("cleanupPending").or_insert_with(|| {
+                        json!(super::vf_apply::cleanup_latched_for_device(
+                            &expected_identity.device_key,
+                        ))
+                    });
+                }
+                super::vf_apply::append_apply_diagnostic(context.store.root(), &settings, &vf, options.search_admission);
+                if let Some(entry) = vf["perControl"]["vfCurve"].as_object_mut() {
+                    entry.remove("applyTrace");
                 }
                 merge_per_control(&mut applied, &vf);
             }
@@ -1593,11 +1966,19 @@ fn invoke_inner<'a>(
                 }
             }
             let mut result = super::gpu_apply::finalize_apply_result(applied);
+            if let Some(entry) = a380_companion_entry.as_ref() {
+                reattach_a380_power_message(&mut result, entry);
+            }
             if state.is_none() {
                 state = super::gpu_capabilities::current_settings_for_identity(&path, &expected_identity).ok();
             }
             if let (Some(state), Some(watts)) = (state.as_mut(), sysman_power_applied) {
                 if state.is_object() { state["powerLimitW"] = json!(watts); }
+            }
+            if let (Some(state), Some(watts)) = (state.as_mut(), a380_power_applied) {
+                if state.is_object() && state.get("powerLimitW").and_then(Value::as_f64).is_none() {
+                    state["powerLimitW"] = json!(watts);
+                }
             }
             if negative_voltage {
                 preserve_requested_frequency_offset(
@@ -1754,9 +2135,7 @@ fn invoke_inner<'a>(
             encode_json(&native_json(context.store, "game-session-latest", json!([]))?)
         })()),
         // Auto Tuning is native in every host, including the mock harness: the
-        // product has no Electron surface. The entry point is always visible;
-        // the live gate is elevation on a real host (no build-kind or
-        // environment-variable request). Mock mode only reports a preview.
+        // live gate is elevation on a real host. Mock mode only reports a preview.
         "auto-oc-gate" => Some((|| {
             no_payload(channel, args)?;
             let mock = context.mock_mode;
@@ -2072,7 +2451,11 @@ fn invoke_inner<'a>(
             Some(encode_json(&value))
         }
         _ => None,
+    };
+    if reply.is_none() && context.mock_mode {
+        return Some(Err(format!("{channel} is not available in mock mode")));
     }
+    reply
 }
 
 fn optional_object(args: &Value) -> Result<Option<Value>, String> {
@@ -4181,6 +4564,25 @@ pub fn native_profile_apply_candidate(args: &Value) -> Result<Option<NativeApply
     native_apply_payload_of_shape(args, NativeApplyShape::Profile)
 }
 
+/// The additive options a proven Direct or leased-temperature apply may
+/// carry beside `expectedTarget`. `stressTest` must be a real boolean.
+/// `runnerLease` is admitted by presence, not validated here: its contents
+/// are checked against the live lease book by `MediationTicket::begin`, and
+/// a malformed lease must reach that refusal instead of falling back to the
+/// compatibility broker as if no fence had been presented. Any other key is a
+/// future apply policy that may need broker-specific preparation, so it
+/// keeps its broker route.
+fn admits_apply_options(options: &[(String, WireValue)]) -> bool {
+    let stress_test = options.iter().find(|(key, _)| key == "stressTest");
+    if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
+        return false;
+    }
+    let allowed = 1 + usize::from(stress_test.is_some())
+        + usize::from(options.iter().any(|(key, _)| key == "runnerLease"));
+    options.len() == allowed
+        && options.iter().all(|(key, _)| matches!(key.as_str(), "expectedTarget" | "stressTest" | "runnerLease"))
+}
+
 fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Result<Option<NativeApplyPayload>, String> {
     let decoded = decode(args).map_err(|_| "apply-settings requires a stable GPU key and physical proof".to_owned())?;
     let WireValue::Array(items) = decoded else {
@@ -4232,36 +4634,15 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
 
     match shape {
         NativeApplyShape::Direct => {
-            // The ONE additive option is the supervised-apply opt-in the
-            // renderer sends with the same expectedTarget. It must be a real
-            // boolean; any other extra key keeps its broker route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            // Any future apply policy may include broker-specific preparation
-            // or partial-apply behavior. Keep it brokered after proof.
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // Direct and leased-temperature applies share one additive-option
+            // policy; the profile shape below stays strict.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::LeasedTemperature => {
             // Tuning sends the supervised-apply opt-in with the same
             // expectedTarget proof as Direct; mirror that admission here so
-            // a lone tempLimitC apply is not rejected for carrying it. It
-            // must be a real boolean; any other extra key keeps its broker
-            // route.
-            let stress_test = options.iter().find(|(key, _)| key == "stressTest");
-            if stress_test.is_some_and(|(_, value)| !matches!(value, WireValue::Bool(_))) {
-                return Ok(None);
-            }
-            let allowed = 1 + usize::from(stress_test.is_some());
-            if options.len() != allowed
-                || options.iter().any(|(key, _)| key != "expectedTarget" && key != "stressTest") {
-                return Ok(None);
-            }
+            // a lone tempLimitC apply is not rejected for carrying it.
+            if !admits_apply_options(&options) { return Ok(None); }
         }
         NativeApplyShape::Profile => {
             // A profile apply is exactly {profileApply: true, expectedTarget};
@@ -4286,6 +4667,7 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
         && (!entries.iter().any(|(key, _)| key == "vfCurve")
             || entries.iter().any(|(key, _)| ![
                 "vfCurve", "vfCurveBaseline", "vfCurveResetToDefault", "vfCurveSearchAdmission",
+                "vfCurveAdaptiveNormalization", "vfCurveStrictNormalization", "vfCurveRestoreWrite",
             ].contains(&key.as_str()))) {
         return Ok(None);
     }
@@ -4308,6 +4690,18 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
     // An empty profile payload has no proven Electron counterpart here;
     // delegate it rather than guess its envelope.
     if matches!(shape, NativeApplyShape::Profile) && entries.is_empty() { return Ok(None); }
+    // S4 restore context (checked before the consuming loop): a Direct
+    // payload carrying vfCurveRestoreWrite is well-formed only in the
+    // exact validated restore shape. Anything else delegates and fails
+    // closed in the Electron sanitizer.
+    if shape == NativeApplyShape::Direct
+        && entries.iter().any(|(entry_key, _)| entry_key == "vfCurveRestoreWrite")
+        && (!entries.iter().any(|(entry_key, _)| entry_key == "vfCurve")
+            || entries.iter().any(|(entry_key, _)| !matches!(
+                entry_key.as_str(),
+                "vfCurve" | "vfCurveBaseline" | "vfCurveRestoreWrite"))) {
+        return Ok(None);
+    }
     for (key, value) in entries {
         let Ok(value) = value.into_json() else { return Ok(None); };
         if key == "vfCurve" && shape == NativeApplyShape::Profile {
@@ -4326,6 +4720,27 @@ fn native_apply_payload_of_shape(args: &Value, shape: NativeApplyShape) -> Resul
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveSearchAdmission" && shape == NativeApplyShape::Direct {
             // Tuner admission: never accepted on a saved profile as a loose flag.
+            if value != Value::Bool(true) { return Ok(None); }
+        } else if key == "vfCurveAdaptiveNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only opt-in. Any value passes through; the VF
+            // core treats only Bool(true) as adaptive and everything else
+            // (absent/false/non-boolean) as the bounded default. Profile
+            // shapes fall through to the delegate branch below, so a saved
+            // profile can never enable it.
+        } else if key == "vfCurveStrictNormalization" && shape == NativeApplyShape::Direct {
+            // Manual session-only strict opt-in (MD2), mirroring the
+            // adaptive key: any value passes through and the VF core
+            // treats only Bool(true) as strict. Profile shapes delegate,
+            // so a saved profile can never enable it.
+        } else if key == "vfCurveRestoreWrite" && shape == NativeApplyShape::Direct {
+            // Restore-leg marker (UD1/S4): only Bool(true) in the exact
+            // validated restore shape is well-formed -- keys limited to
+            // vfCurve/vfCurveBaseline/vfCurveRestoreWrite with a curve.
+            // Anything else (manual batch, mode flags, scalars) keeps
+            // its broker route and fails closed in the Electron
+            // sanitizer instead of reaching the restore verdict.
+            // Profile shapes fall through to the delegate branch below,
+            // so a saved profile payload can never carry it natively.
             if value != Value::Bool(true) { return Ok(None); }
         } else if key == "vfCurveAutoTuned" && shape == NativeApplyShape::Profile {
             // Marks a saved curve produced by Auto Tuning so apply/activation
@@ -4392,8 +4807,12 @@ fn native_direct_apply_decline_reason(args: &Value) -> Option<&'static str> {
     if settings.contains_key("tempLimitC") && settings.len() > 1 {
         return Some("Apply the temperature limit separately from other tuning controls; no settings were written.");
     }
+    let vf_metadata_len = settings.len()
+        - usize::from(settings.contains_key("vfCurveAdaptiveNormalization"))
+        - usize::from(settings.contains_key("vfCurveStrictNormalization"))
+        - usize::from(settings.contains_key("vfCurveRestoreWrite"));
     if (settings.contains_key("vfCurveBaseline") || settings.contains_key("vfCurveResetToDefault"))
-        && settings.len() > 2 {
+        && vf_metadata_len > 2 {
         return Some("Apply the VF curve separately from other tuning controls; no settings were written.");
     }
     None
@@ -4421,7 +4840,7 @@ fn resolve_profile_vf_settings(
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read. No profile settings were written.", Value::Null));
     };
     let stock = state.get("vfCurveDefault").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(stock.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "readback-unverified", "The driver STOCK VF curve could not be read and verified. No profile settings were written.", state));
     }
@@ -4440,12 +4859,12 @@ fn resolve_profile_vf_settings(
             "Baseline-referenced VF profiles are not supported by the native apply path. No settings were written.", state));
     }
     let requested = map.get("vfCurve").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if !super::vf_curve::is_valid_native_vf_curve(requested.as_deref(), &range) {
         return Err(profile_vf_failure(settings, "out-of-range", "The saved VF curve is invalid for this GPU. No profile settings were written.", state));
     }
     let reference = map.get("vfCurveStockReference").and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     if map.contains_key("vfCurveStockReference") {
         if !super::vf_curve::is_valid_native_vf_curve(reference.as_deref(), &range)
             || !super::vf_curve::matches_vf_profile_reference(reference.as_deref(), stock.as_deref()) {
@@ -4517,7 +4936,7 @@ fn profile_vf_failure(settings: &Value, code: &str, message: &str, state: Value)
 
 fn stock_vf_readback_matches(settings: &Value, result: &Value) -> bool {
     let points = |value: Option<&Value>| value.and_then(Value::as_array)
-        .and_then(|points| serde_json::from_value::<Vec<super::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
+        .and_then(|points| serde_json::from_value::<Vec<crate::backend::vf_curve::VfCurvePoint>>(Value::Array(points.clone())).ok());
     let requested = points(settings.get("vfCurve"));
     let read_back = points(result.get("perControl").and_then(|controls| controls.get("vfCurve"))
         .and_then(|control| control.get("readBackCurve")));
@@ -4800,6 +5219,22 @@ pub fn recovery_state_for_target(target: &Value) -> Result<Value, String> {
         .map_err(|error| format!("recovery state: {error}"))
 }
 
+/// Identity-bound capability read for checkpoint recovery. Unlike the public
+/// capability route this never falls back to the reversible fan write probe.
+pub fn recovery_capabilities_for_target(target: &Value, store: &NativeStore) -> Result<Value, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("recovery capabilities: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "recovery capabilities: Intel graphics runtime was not found".to_owned())?;
+    let (mode, waiver) = native_mode_waiver_for_key(store, &identity.device_key)
+        .ok_or_else(|| "recovery capabilities: GPU mode settings are unavailable".to_owned())?;
+    let mut caps = super::gpu_capabilities::capabilities_for_identity_without_fan_probe(
+        &path, &identity, &mode, waiver)?;
+    let cache = super::profile_apply_preflight::ProfileTempCeilings::snapshot_for_device(&identity.device_key)?;
+    merge_temperature_refusal_cache(&mut caps, &cache, &identity.device_key);
+    Ok(caps)
+}
+
 /// RAW, identity-bound stock witness plus the state it must judge, for
 /// automatic recovery (Stability Lab revert / boot recovery). ONE probe-free
 /// IGCL read: no fan-table write, no driver reset, no mode merge. The caller
@@ -4811,6 +5246,7 @@ pub fn recovery_evidence_for_target(
         .map_err(|error| format!("recovery evidence: {error}"))?;
     let path = super::gpu_devices::locate_dll()
         .ok_or_else(|| "recovery evidence: Intel graphics runtime was not found".to_owned())?;
+    // Sysman exposes the current pair, not independently trusted factory defaults.
     super::gpu_capabilities::recovery_evidence_for_identity(&path, &identity)
         .map_err(|error| format!("recovery evidence: {error}"))
 }
@@ -5071,6 +5507,556 @@ fn gated_sysman_power_apply(
     super::sysman_power::apply_power_pair(backend, watts)
 }
 
+/// Accepted A380 W routes only. Above 75 W, a non-W witness, and every
+/// non-A380 request stay on their existing refusal or route.
+fn a380_accepted_w_route(
+    pci_device_id: Option<&str>,
+    stored_mode: &str,
+    waiver_accepted: bool,
+    raw_range: Option<&Value>,
+    requested_w: f64,
+) -> Option<super::apply_gates::A380PowerRoute> {
+    match super::apply_gates::a380_power_exception_route(
+        pci_device_id, stored_mode, waiver_accepted, Some(true), raw_range, requested_w,
+    ) {
+        Ok(route @ super::apply_gates::A380PowerRoute::LegacyV1 { .. }) => Some(route),
+        Ok(route @ super::apply_gates::A380PowerRoute::DriverStore) => Some(route),
+        _ => None,
+    }
+}
+
+trait A380IgclIo {
+    fn write_power(&mut self, watts: f64) -> Value;
+    fn read_power(&mut self) -> Result<f64, String>;
+}
+
+fn a380_readback_text(label: &str, value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{label} {value} W"),
+        None => format!("{label} unreadable"),
+    }
+}
+
+fn a380_pl1_pl2_failure(
+    requested_w: f64,
+    igcl: Option<f64>,
+    sustained: Option<f64>,
+    burst: Option<f64>,
+    setter_ran: bool,
+) -> Value {
+    let message = format!(
+        "A380 PL1/PL2 apply of {requested_w} W was not verified: {}, {}, {}",
+        a380_readback_text("IGCL powerLimitW", igcl),
+        a380_readback_text("sustained", sustained),
+        a380_readback_text("burst", burst),
+    );
+    let mut entry = json!({
+        "ok": false,
+        "errorCode": "readback-unverified",
+        "readBackEqual": false,
+        "message": message,
+    });
+    if setter_ran {
+        entry["stateMayHaveChanged"] = json!(true);
+    }
+    entry
+}
+
+fn a380_should_apply_w_pair(stored_mode: &str, raw_range: &Value, requested_w: f64) -> Result<bool, &'static str> {
+    if stored_mode != super::apply_gates::OC_MODE_ADVANCED { return Ok(false); }
+    let stock = raw_range.get("default").and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or("A380 stock power default is unavailable; no settings were written.")?;
+    Ok(requested_w > stock)
+}
+
+fn a380_pair_fields(limits: &super::sysman_power::PowerLimits) -> (Option<f64>, Option<f64>) {
+    (Some(limits.sustained_w), Some(limits.burst_w))
+}
+
+fn read_a380_sysman_pair(backend: &mut dyn super::sysman_power::SysmanPower) -> (Option<f64>, Option<f64>) {
+    match backend.read_limits() {
+        Ok(limits) => a380_pair_fields(&limits),
+        Err(_) => (None, None),
+    }
+}
+
+fn a380_pair_matches(requested_w: f64, sustained: Option<f64>, burst: Option<f64>) -> bool {
+    sustained.is_some_and(|value| super::sysman_power::same_power_value(value, requested_w))
+        && burst.is_some_and(|value| super::sysman_power::same_power_value(value, requested_w))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum A380CompanionRoute {
+    /// Request above the raw V2 max. Pair success does not require the V2 scalar.
+    LegacyV1,
+    /// Request at or below the raw V2 max.
+    DriverStore,
+}
+
+fn a380_scalar_gap_message(requested_w: f64, driver_w: f64) -> String {
+    format!("PL1 and PL2 set to {requested_w} W; the driver scalar still reports {driver_w} W.")
+}
+
+/// Sysman pair held. `driver` is the V2 getter used for Driver/In sync, never
+/// the request and never the V1 getter. A different scalar does not fail the
+/// apply; the chip uses `ok`.
+fn a380_pair_hold_success(requested_w: f64, driver: Option<f64>) -> Value {
+    let scalar_matches = driver.is_some_and(|value| super::sysman_power::same_power_value(value, requested_w));
+    let mut entry = json!({
+        "ok": true,
+        "readBackEqual": scalar_matches,
+        "pairVerified": true,
+    });
+    if let Some(driver) = driver {
+        entry["driverPowerW"] = json!(driver);
+        if !scalar_matches {
+            entry["message"] = json!(a380_scalar_gap_message(requested_w, driver));
+            // Finalize demotes ok+readBackEqual:false unless normalized. The
+            // Applied chip reads ok, not the scalar. Reattach restores this
+            // if finalize still rewrites it.
+            entry["normalized"] = json!(true);
+        }
+    }
+    entry
+}
+
+/// Above raw max: pair first, one best-effort V1 write, then at most one pair
+/// re-apply if V1 moved Sysman. No second V1 write. Success is the final pair.
+fn apply_a380_legacy_v1_companion(
+    sysman: &mut dyn super::sysman_power::SysmanPower,
+    requested_w: f64,
+    igcl: &mut dyn A380IgclIo,
+    read_driver: &mut dyn FnMut() -> Result<f64, String>,
+) -> Value {
+    if let Err(refusal) = super::sysman_power::a380_sysman_pair_preflight(sysman) {
+        return refusal;
+    }
+    let pair = super::sysman_power::apply_power_pair(sysman, requested_w);
+    let pair_landed = pair.get("ok") == Some(&Value::Bool(true));
+    let pair_message = pair.get("message").and_then(Value::as_str).unwrap_or("");
+    let pair_wrote = pair_landed || !pair_message.contains("no write was sent");
+    if !pair_landed {
+        let (sustained, burst) = read_a380_sysman_pair(sysman);
+        return a380_pl1_pl2_failure(requested_w, None, sustained, burst, pair_wrote);
+    }
+    // One best-effort V1 write. out-of-range is ignored. Never call V1 again.
+    let _ = igcl.write_power(requested_w);
+    let (mut sustained, mut burst) = read_a380_sysman_pair(sysman);
+    if !a380_pair_matches(requested_w, sustained, burst) {
+        let _ = super::sysman_power::apply_power_pair(sysman, requested_w);
+        (sustained, burst) = read_a380_sysman_pair(sysman);
+    }
+    let driver = read_driver().ok();
+    if a380_pair_matches(requested_w, sustained, burst) {
+        return a380_pair_hold_success(requested_w, driver);
+    }
+    a380_pl1_pl2_failure(requested_w, driver, sustained, burst, true)
+}
+
+/// Pair-write sustained and burst, then the route's IGCL setter.
+/// Both routes succeed only when the final Sysman pair holds the request;
+/// the V2 scalar remains the driver's actual readback.
+fn apply_a380_w_power_companion(
+    sysman: &mut dyn super::sysman_power::SysmanPower,
+    requested_w: f64,
+    route: A380CompanionRoute,
+    igcl: &mut dyn A380IgclIo,
+    read_driver: &mut dyn FnMut() -> Result<f64, String>,
+) -> Value {
+    if route == A380CompanionRoute::LegacyV1 {
+        return apply_a380_legacy_v1_companion(sysman, requested_w, igcl, read_driver);
+    }
+    if let Err(refusal) = super::sysman_power::a380_sysman_pair_preflight(sysman) {
+        return refusal;
+    }
+    let pair = super::sysman_power::apply_power_pair(sysman, requested_w);
+    let pair_landed = pair.get("ok") == Some(&Value::Bool(true));
+    let pair_message = pair.get("message").and_then(Value::as_str).unwrap_or("");
+    let pair_wrote = pair_landed || !pair_message.contains("no write was sent");
+    if !pair_landed {
+        let (sustained, burst) = read_a380_sysman_pair(sysman);
+        let igcl_w = igcl.read_power().ok();
+        return a380_pl1_pl2_failure(requested_w, igcl_w, sustained, burst, pair_wrote);
+    }
+    let _ = igcl.write_power(requested_w);
+    let (sustained, burst) = read_a380_sysman_pair(sysman);
+    let igcl_w = igcl.read_power().ok();
+    if a380_pair_matches(requested_w, sustained, burst) {
+        let mut entry = a380_pair_hold_success(requested_w, igcl_w);
+        if let Some(driver) = igcl_w.filter(|value| super::sysman_power::same_power_value(*value, requested_w)) {
+            entry["readBackValue"] = json!(driver);
+        }
+        return entry;
+    }
+    a380_pl1_pl2_failure(requested_w, igcl_w, sustained, burst, true)
+}
+
+pub(crate) fn verified_a380_power_watts(entry: &Value) -> Option<f64> {
+    if entry.get("ok") == Some(&Value::Bool(true))
+        && entry.get("readBackEqual") == Some(&Value::Bool(true))
+    {
+        entry.get("readBackValue").and_then(Value::as_f64)
+    } else {
+        None
+    }
+}
+
+/// Value written to `state.powerLimitW`. Prefer the V2 getter so Driver/In
+/// sync is never the requested watts when the scalar stayed lower.
+pub(crate) fn a380_state_power_watts(entry: &Value) -> Option<f64> {
+    if entry.get("ok") != Some(&Value::Bool(true)) { return None; }
+    if let Some(driver) = entry.get("driverPowerW").and_then(Value::as_f64) {
+        return Some(driver);
+    }
+    verified_a380_power_watts(entry)
+}
+
+pub(crate) fn reattach_a380_power_message(result: &mut Value, entry: &Value) {
+    let success = entry.get("ok") == Some(&Value::Bool(true));
+    {
+        let Some(per) = result.get_mut("perControl").and_then(Value::as_object_mut).and_then(|map| map.get_mut("powerLimitW")) else { return; };
+        let Some(map) = per.as_object_mut() else { return; };
+        if success {
+            map.insert("ok".into(), json!(true));
+            if let Some(equal) = entry.get("readBackEqual") {
+                map.insert("readBackEqual".into(), equal.clone());
+            }
+            if let Some(message) = entry.get("message").and_then(Value::as_str) {
+                map.insert("message".into(), json!(message));
+            }
+            if let Some(driver) = entry.get("driverPowerW") {
+                map.insert("driverPowerW".into(), driver.clone());
+            }
+            if entry.get("normalized") == Some(&Value::Bool(true)) {
+                map.insert("normalized".into(), json!(true));
+            }
+            map.remove("errorCode");
+        } else if let Some(message) = entry.get("message").and_then(Value::as_str) {
+            map.insert("message".into(), json!(message));
+            map.insert("ok".into(), json!(false));
+            map.insert("readBackEqual".into(), json!(false));
+            if let Some(code) = entry.get("errorCode") {
+                map.insert("errorCode".into(), code.clone());
+            }
+            if let Some(flag) = entry.get("stateMayHaveChanged") {
+                map.insert("stateMayHaveChanged".into(), flag.clone());
+            }
+        }
+    }
+    if success {
+        if let Some(per_control) = result.get("perControl").and_then(Value::as_object) {
+            let ok = per_control.values().all(|item| item.get("ok") == Some(&Value::Bool(true)));
+            result["ok"] = json!(ok);
+        }
+    }
+}
+
+fn merge_a380_companion(applied: &mut Value, entry: &Value) {
+    let mut wrapped = json!({"ok": true, "perControl": {"powerLimitW": entry}});
+    if entry.get("ok") != Some(&Value::Bool(true)) {
+        wrapped["ok"] = json!(false);
+    }
+    merge_per_control(applied, &wrapped);
+}
+
+fn a380_sysman_bdf(identity: &super::gpu_apply_identity::ApplyIdentity) -> super::sysman::Bdf {
+    super::sysman::Bdf {
+        domain: 0,
+        bus: identity.bus,
+        device: identity.slot,
+        function: identity.function,
+    }
+}
+
+fn a380_sysman_preflight_for_identity(
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+) -> Result<(), Value> {
+    let mut session = super::sysman::SysmanSession::load().map_err(|error| a380_power_refusal(
+        format!("Sysman sustainedW and burstW could not be read ({error}); no write was sent"),
+        "io-failed",
+    ))?;
+    let Some(mut device) = session.device(a380_sysman_bdf(identity)) else {
+        return Err(a380_power_refusal(
+            "Sysman power domain is missing; sustainedW and burstW were not read; no write was sent",
+            "unavailable",
+        ));
+    };
+    super::sysman_power::a380_sysman_pair_preflight(&mut device).map(|_| ())
+}
+
+fn apply_a380_companion_on_device(
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    watts: f64,
+    route: A380CompanionRoute,
+    igcl: &mut dyn A380IgclIo,
+    read_driver: &mut dyn FnMut() -> Result<f64, String>,
+) -> Value {
+    let mut session = match super::sysman::SysmanSession::load() {
+        Ok(session) => session,
+        Err(error) => return a380_power_refusal(
+            format!("Sysman sustainedW and burstW could not be read ({error}); no write was sent"),
+            "io-failed",
+        ),
+    };
+    let Some(mut device) = session.device(a380_sysman_bdf(identity)) else {
+        return a380_power_refusal(
+            "Sysman power domain is missing; sustainedW and burstW were not read; no write was sent",
+            "unavailable",
+        );
+    };
+    apply_a380_w_power_companion(&mut device, watts, route, igcl, read_driver)
+}
+
+struct A380V1PowerIo<'a> {
+    io: &'a mut dyn LegacyTargetIo,
+    index: usize,
+    target_valid: bool,
+}
+
+impl A380IgclIo for A380V1PowerIo<'_> {
+    fn write_power(&mut self, watts: f64) -> Value {
+        let dispatch = dispatch_legacy_targets(self.io, self.index, &[("powerLimitW", watts)], Some("powerLimitW"));
+        self.index = dispatch.current_index;
+        self.target_valid = dispatch.target_valid;
+        dispatch.result["perControl"]["powerLimitW"].clone()
+    }
+    fn read_power(&mut self) -> Result<f64, String> {
+        Err("A380 V1 companion reads the V2 scalar instead".into())
+    }
+}
+
+struct A380V2PowerIo<'a> {
+    backend: &'a mut dyn super::gpu_apply::ScalarBackend,
+    units: super::gpu_apply::ScalarUnits,
+    caps: &'a Value,
+}
+
+impl A380IgclIo for A380V2PowerIo<'_> {
+    fn write_power(&mut self, watts: f64) -> Value {
+        let applied = super::gpu_apply::apply_scalars(
+            &json!({"powerLimitW": watts}),
+            self.caps,
+            &self.units,
+            self.backend,
+            true,
+        );
+        applied.get("perControl").and_then(|per| per.get("powerLimitW")).cloned().unwrap_or_else(|| {
+            a380_power_refusal("A380 V2 power setter did not return a power result", "io-failed")
+        })
+    }
+    fn read_power(&mut self) -> Result<f64, String> {
+        let raw = self.backend.get_scalar(super::gpu_apply::ScalarControl::PowerLimit)
+            .map_err(|code| format!("0x{code:08x}"))?;
+        Ok(super::gpu_units::igcl_to_canonical(raw, f64::from(self.units.power_limit)))
+    }
+}
+
+pub(crate) enum A380StockIgclRoute {
+    DriverStore,
+    LegacyV1,
+}
+
+pub(crate) fn a380_stock_igcl_route(raw_max_w: f64, default_w: f64) -> Result<A380StockIgclRoute, String> {
+    if !raw_max_w.is_finite() || !default_w.is_finite() {
+        return Err("A380 stock IGCL Default or raw max is not finite; no power write was sent".into());
+    }
+    if default_w <= raw_max_w {
+        Ok(A380StockIgclRoute::DriverStore)
+    } else if default_w <= 75.0 {
+        Ok(A380StockIgclRoute::LegacyV1)
+    } else {
+        Err("A380 stock IGCL Default is above the 75 W policy; no extended power write was sent".into())
+    }
+}
+
+/// The v0 condition `unique_index_for_identity` reports as a PCI fallback:
+/// every enumerated BDF is 0,0,0 and exactly one vendor/device row matches.
+pub(crate) fn a380_v0_rows_use_pci_fallback(
+    rows: &[(u32, u32, u32, u32, u32)],
+    vendor: u32,
+    device: u32,
+) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| (row.2, row.3, row.4) == (0, 0, 0))
+        && rows.iter().filter(|row| row.0 == vendor && row.1 == device).count() == 1
+}
+
+/// Setter index for an A380 stock V1 restore. A PCI-only fallback, a failed
+/// v0 bind, or a failed full-domain proof returns before any setter. The
+/// index is the resolver's handle, never the v0 fallback index.
+pub(crate) fn a380_stock_v1_setter_index(
+    unique_bind: Result<(usize, bool), String>,
+    full_proof: Result<super::legacy_igcl::A380IdentityProof, super::legacy_igcl::A380IdentityRefusal>,
+) -> Result<usize, String> {
+    let (_v0_index, pci_fallback) = unique_bind
+        .map_err(|error| format!("{error}; no power write was sent"))?;
+    if pci_fallback {
+        return Err("A380 stock V1 restore refused a PCI-only fallback handle; no power write was sent".into());
+    }
+    match full_proof {
+        Ok(proof) => Ok(proof.index()),
+        Err(refusal) => Err(format!(
+            "A380 stock V1 identity proof failed ({}); no power write was sent",
+            refusal.message
+        )),
+    }
+}
+
+/// Sysman pair write then one IGCL write. A LegacyV1 route requires a proved
+/// setter index first; a refused proof returns before either setter.
+pub(crate) fn restore_a380_stock_power_if_v1_proved(
+    sysman: &mut dyn super::sysman_power::SysmanPower,
+    raw_max_w: f64,
+    stock: &super::tuning_recovery::A380StockPowerRestore,
+    v1_index: Option<Result<usize, String>>,
+    mut write_igcl: impl FnMut(A380StockIgclRoute, f64) -> Result<(), String>,
+) -> Result<(), String> {
+    let route = a380_stock_igcl_route(raw_max_w, stock.igcl_default_w)?;
+    if matches!(route, A380StockIgclRoute::LegacyV1) {
+        let _index = v1_index.ok_or_else(|| {
+            "A380 stock V1 identity was not proved; no power write was sent".to_owned()
+        })??;
+    }
+    let pair = super::sysman_power::restore_captured_power_pair(sysman, stock.sustained_w, stock.burst_w);
+    if pair.get("ok") != Some(&Value::Bool(true)) {
+        let message = pair.get("message").and_then(Value::as_str).unwrap_or("Sysman stock pair was not restored");
+        return Err(message.to_owned());
+    }
+    write_igcl(route, stock.igcl_default_w)
+}
+
+pub(crate) fn restore_a380_stock_power_with(
+    sysman: &mut dyn super::sysman_power::SysmanPower,
+    raw_max_w: f64,
+    stock: &super::tuning_recovery::A380StockPowerRestore,
+    write_igcl: impl FnMut(A380StockIgclRoute, f64) -> Result<(), String>,
+) -> Result<(), String> {
+    let route = a380_stock_igcl_route(raw_max_w, stock.igcl_default_w)?;
+    let v1_index = matches!(route, A380StockIgclRoute::LegacyV1).then(|| Ok(0));
+    restore_a380_stock_power_if_v1_proved(sysman, raw_max_w, stock, v1_index, write_igcl)
+}
+
+pub fn read_a380_power_pair_for_target(
+    target: &Value,
+) -> Result<Option<super::tuning_recovery::A380PowerPair>, String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("A380 power pair: {error}"))?;
+    if identity.device != 0x56a5 { return Ok(None); }
+    let mut session = super::sysman::SysmanSession::load()
+        .map_err(|error| format!("sustainedW and burstW could not be read: {error}"))?;
+    let Some(mut device) = session.device(a380_sysman_bdf(&identity)) else {
+        return Err("sustainedW and burstW could not be read: Sysman power domain is missing".into());
+    };
+    match super::sysman_power::SysmanPower::read_limits(&mut device) {
+        Ok(limits) => Ok(Some(super::tuning_recovery::A380PowerPair {
+            sustained_w: limits.sustained_w,
+            burst_w: limits.burst_w,
+        })),
+        Err(code) => Err(format!("sustainedW and burstW could not be read (0x{code:08x})")),
+    }
+}
+
+pub fn restore_a380_stock_power_for_target(
+    target: &Value,
+    stock: &super::tuning_recovery::A380StockPowerRestore,
+) -> Result<(), String> {
+    let identity = super::gpu_apply_identity::identity_from_row(target)
+        .map_err(|error| format!("A380 stock power: {error}"))?;
+    let path = super::gpu_devices::locate_dll()
+        .ok_or_else(|| "A380 stock power: Intel graphics runtime was not found".to_owned())?;
+    let mut session = super::sysman::SysmanSession::load()
+        .map_err(|error| format!("sustainedW and burstW could not be read: {error}"))?;
+    let Some(mut device) = session.device(a380_sysman_bdf(&identity)) else {
+        return Err("Sysman power domain is missing; sustainedW and burstW were not read; no write was sent".into());
+    };
+    let (mut igcl, raw_index, _) = super::gpu_capabilities::open_for_identity(&path, &identity)?;
+    let prepared = (|| -> Result<_, String> {
+        let snapshot = igcl.controls_snapshot(raw_index).map_err(|error| error.to_string())?;
+        let ranges = super::gpu_capabilities::raw_limit_ranges(&snapshot);
+        let raw_max = ranges.get("powerLimitW").and_then(|range| range.get("max")).and_then(Value::as_f64)
+            .ok_or_else(|| "A380 raw power max could not be read; no IGCL write was sent".to_owned())?;
+        let units = super::gpu_apply::ScalarUnits::from_oc(&snapshot.oc);
+        let caps = json!({
+            "controls": {"powerLimit": true},
+            "ranges": {"powerLimitW": ranges.get("powerLimitW").cloned().unwrap_or(Value::Null)},
+        });
+        let route = a380_stock_igcl_route(raw_max, stock.igcl_default_w)?;
+        let mut legacy = None;
+        let v1_index = if matches!(route, A380StockIgclRoute::LegacyV1) {
+            let legacy_path = super::legacy_igcl::locate_dll().ok_or_else(|| {
+                "The bundled V1 runtime is unavailable for the A380 stock power restore; no power write was sent".to_owned()
+            })?;
+            let mut loaded = super::legacy_igcl::LegacyIgcl::load(&legacy_path)?;
+            // v0 enumeration from LegacyIgcl::load, before complete_observations.
+            // A zero-BDF PCI fallback is refused here, before any setter.
+            let unique = loaded.unique_index_for_identity(&identity);
+            let proof = if matches!(unique, Ok((_, false))) {
+                let observations = loaded.complete_observations()
+                    .map_err(|error| format!("{error}; no power write was sent"))?;
+                let v2 = super::gpu_capabilities::a380_v2_evidence(&path, &identity)
+                    .map_err(|error| format!("{error}; no power write was sent"))?;
+                let pnp = a380_pnp_evidence(&identity);
+                super::legacy_igcl::resolve_a380_identity(
+                    &identity, &v2, &observations, true, Some(pnp),
+                    super::legacy_igcl::LuidPolicy::NotRequested,
+                )
+            } else {
+                Err(super::legacy_igcl::A380IdentityRefusal {
+                    stage: super::legacy_igcl::A380RefusalStage::V1Pci,
+                    message: "PCI-only or missing v0 bind is not a stock V1 handle".into(),
+                })
+            };
+            let index = a380_stock_v1_setter_index(unique, proof)?;
+            legacy = Some(loaded);
+            Some(Ok(index))
+        } else {
+            None
+        };
+        Ok((route, units, caps, legacy, v1_index, raw_max))
+    })();
+    let (route, units, caps, mut legacy, v1_index, raw_max) = match prepared {
+        Ok(ready) => ready,
+        Err(error) => { let _ = igcl.close(); return Err(error); }
+    };
+    let proved_v1_index = v1_index.as_ref().and_then(|result| result.as_ref().ok().copied());
+    let write = restore_a380_stock_power_if_v1_proved(
+        &mut device, raw_max, stock, v1_index, |route, watts| {
+            match route {
+                A380StockIgclRoute::DriverStore => {
+                    let Some(mut backend) = igcl.scalar_backend(raw_index) else {
+                        return Err("A380 V2 power setter is unavailable; no IGCL write was sent".into());
+                    };
+                    let applied = super::gpu_apply::apply_scalars(
+                        &json!({"powerLimitW": watts}),
+                        &caps, &units, &mut backend, true,
+                    );
+                    if applied.get("perControl").and_then(|per| per.get("powerLimitW")).and_then(|entry| entry.get("ok")) == Some(&Value::Bool(true)) {
+                        Ok(())
+                    } else {
+                        Err("A380 V2 stock power write was not verified; no further IGCL write was sent".into())
+                    }
+                }
+                A380StockIgclRoute::LegacyV1 => {
+                    let Some(loaded) = legacy.as_mut() else {
+                        return Err("A380 stock V1 runtime was not proved; no power write was sent".into());
+                    };
+                    let index = proved_v1_index
+                        .ok_or_else(|| "A380 stock V1 index was not proved; no power write was sent".to_owned())?;
+                    let verdict = super::legacy_igcl::apply_a380_exception_power(loaded, index, watts);
+                    if verdict.get("ok") == Some(&Value::Bool(true)) {
+                        Ok(())
+                    } else {
+                        Err("A380 V1 stock power write was not verified; no further IGCL write was sent".into())
+                    }
+                }
+            }
+        },
+    );
+    let _ = igcl.close();
+    write
+}
+
 fn gated_sysman_voltage_clear(
     backend: &mut dyn super::sysman_voltage::SysmanVoltage,
     waiver: bool,
@@ -5080,59 +6066,286 @@ fn gated_sysman_voltage_clear(
     super::sysman_voltage::clear_voltage_offset(backend, waiver)
 }
 
-pub(crate) fn a380_power_refusal(reason: super::apply_gates::A380PowerRefusal) -> Value {
-    let (code, message) = match reason {
-        super::apply_gates::A380PowerRefusal::MissingWitness =>
-            ("unsupported", "A380 raw V2 power witness is unavailable; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::InvalidRange =>
-            ("unsupported", "A380 power witness or exposure range is invalid; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::NonWatt =>
-            ("unsupported", "A380 power control is not in W units; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::InvalidValue =>
-            ("invalid-argument", "A380 power target must be finite and positive; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::BelowMinimum =>
-            ("out-of-range", "A380 power target is below the validated driver minimum; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::AboveMaximum =>
-            ("out-of-range", "A380 power target is above 75 W; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::OffGrid =>
-            ("invalid-argument", "A380 power target is not step-aligned; no write was attempted."),
-        super::apply_gates::A380PowerRefusal::StoredStock =>
-            ("out-of-range", "Stored OC mode is Stock; the A380 Advanced power exception is not available."),
-        super::apply_gates::A380PowerRefusal::StoredModeUnavailable =>
-            ("unsupported", "Stored OC mode is invalid; the A380 power exception is unavailable."),
-    };
-    json!({"ok": false, "errorCode": code, "message": message})
+fn a380_power_refusal(message: impl Into<String>, error_code: &str) -> Value {
+    json!({
+        "ok": false, "errorCode": error_code, "stage": "preflight", "readBackEqual": false,
+        "message": message.into(),
+    })
 }
 
-/// The A380 decision owns power exclusively: V2 leaves no legacy entry, V1
-/// replaces any existing one with the exact target. Identity gating happens
-/// before this helper; it never selects an adapter.
-fn a380_post_power_decline(a380_power_present: bool, reason: &'static str)
-    -> Option<Result<Value, String>> {
-    a380_power_present.then(|| Err(reason.to_owned()))
-}
-
-fn a380_legacy_identity_gate(a380_v1: bool, pci_fallback: bool) -> Result<(), &'static str> {
-    if a380_v1 && pci_fallback {
-        Err("A380 exact V1 requires an exact legacy PCI/BDF identity; no write was attempted")
-    } else {
-        Ok(())
-    }
-}
-
-fn route_a380_power(
-    decision: Option<super::apply_gates::A380PowerDecision>,
-    legacy_targets: &mut Vec<(&'static str, f64)>,
-) -> Option<(f64, f64, f64)> {
-    let decision = decision?;
-    legacy_targets.retain(|(key, _)| *key != "powerLimitW");
-    match decision {
-        super::apply_gates::A380PowerDecision::V1 { target_w, min_w, step_w } => {
-            legacy_targets.push(("powerLimitW", target_w));
-            Some((target_w, min_w, step_w))
+/// Complete SetupAPI evidence for the A380 count fallback. An unavailable
+/// snapshot stays `Unavailable`; a complete snapshot counts every devnode at
+/// the target BDF (any vendor/device) without exposing the inventory.
+fn a380_pnp_evidence(expected: &super::gpu_apply_identity::ApplyIdentity)
+    -> super::legacy_igcl::PnpEvidence {
+    match super::os_gpu_inventory::enumerate_for_alias_validation() {
+        Ok(adapters) => {
+            let target_bdf_matches = adapters.iter().filter(|adapter| {
+                adapter.bdf.is_some_and(|(bus, device, function)| {
+                    bus == expected.bus && device == expected.slot && function == expected.function
+                })
+            }).count();
+            super::legacy_igcl::PnpEvidence::Complete { target_bdf_matches }
         }
-        _ => None,
+        Err(_) => super::legacy_igcl::PnpEvidence::Unavailable,
     }
+}
+
+/// Categorical refusal reply for the pure A380 identity resolver. Messages
+/// never contain raw ids, BDFs or LUID values.
+fn a380_identity_refusal_reply(
+    dll_path: &std::path::Path,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    refusal: &super::legacy_igcl::A380IdentityRefusal,
+) -> Option<Result<Value, String>> {
+    let (message, error_code) = match refusal.stage {
+        super::legacy_igcl::A380RefusalStage::V2Pci => (
+            format!("A380 full-domain PCI identity is unavailable: {}; no settings were written.", refusal.message),
+            "pci-identity-unavailable",
+        ),
+        super::legacy_igcl::A380RefusalStage::V1Pci => (
+            format!("A380 V1 full-domain identity proof failed: {}; no settings were written.", refusal.message),
+            "stale-target",
+        ),
+        super::legacy_igcl::A380RefusalStage::V1Fallback => (
+            format!("A380 V1 identity fallback refused: {}; no settings were written.", refusal.message),
+            "stale-target",
+        ),
+    };
+    a380_power_preflight_reply(dll_path, identity, message, error_code)
+}
+
+/// Inputs for the debug-only A380 identity diagnostic report. Every field
+/// is categorical or already-canonicalized evidence; the report never
+/// serializes raw vendor/device ids, BDFs, LUID values or an inventory dump.
+#[derive(Clone)]
+pub(crate) struct A380DiagnosticInput {
+    pub(crate) expected: super::gpu_apply_identity::ApplyIdentity,
+    pub(crate) v2_target_vendor_device: bool,
+    pub(crate) v2: super::legacy_igcl::V2PciEvidence,
+    pub(crate) v1: Vec<super::legacy_igcl::LegacyPciObservation>,
+    pub(crate) v1_statuses: Vec<super::legacy_igcl::PciStatusClass>,
+    pub(crate) v1_enumeration_complete: bool,
+    pub(crate) pnp: Option<super::legacy_igcl::PnpEvidence>,
+    pub(crate) luid_probe: Option<Vec<super::legacy_igcl::LegacyPciObservation>>,
+    pub(crate) luid_probe_complete: bool,
+}
+
+fn bdf_tuple(bdf: super::igcl_read_only::AdapterBdf) -> (u32, u32, u32) {
+    (u32::from(bdf.bus), u32::from(bdf.device), u32::from(bdf.function))
+}
+
+/// Pure categorical report builder. No setter, waiver or acquisition runs
+/// here; the production simulation re-runs the same pure resolver with the
+/// production (no LUID probe) policy.
+pub(crate) fn a380_identity_diagnostic_report(input: &A380DiagnosticInput) -> Value {
+    use super::legacy_igcl::{A380IdentityRefusal, A380RefusalStage, LuidPolicy, PciStatusClass, PnpEvidence};
+    let expected = &input.expected;
+    let target_bdf = (expected.bus, expected.slot, expected.function);
+    let is_target = |row: &super::legacy_igcl::LegacyPciObservation| {
+        row.pci_vendor_id == expected.vendor && row.pci_device_id == expected.device
+    };
+    let v1_handles: Vec<Value> = input.v1.iter().enumerate().map(|(index, row)| {
+        let status = input.v1_statuses.get(index).copied().unwrap_or(PciStatusClass::Error);
+        json!({
+            "targetVendorDevice": is_target(row),
+            "pciStatus": status.as_str(),
+        })
+    }).collect();
+
+    let v2_target_bdf_known = matches!(input.v2.target,
+        super::igcl_read_only::PciAddressObservation::Known(_));
+    let v2_target_bdf_matches = matches!(input.v2.target,
+        super::igcl_read_only::PciAddressObservation::Known(address)
+            if address.matches_apply_identity(expected));
+    let v2_target_rows = input.v2.rows.iter()
+        .filter(|row| row.pci_vendor_id == expected.vendor && row.pci_device_id == expected.device)
+        .collect::<Vec<_>>();
+    let v2_bdf_rows = input.v2.rows.iter()
+        .filter(|row| row.bdf.is_some_and(|bdf| bdf_tuple(bdf) == target_bdf))
+        .collect::<Vec<_>>();
+    let v2_target_bdf_unique = v2_bdf_rows.len() == 1
+        && v2_bdf_rows[0].pci_vendor_id == expected.vendor
+        && v2_bdf_rows[0].pci_device_id == expected.device;
+    let v2_target_vendor_device_unique = v2_target_rows.iter()
+        .filter(|row| row.bdf.is_some_and(|bdf| bdf_tuple(bdf) == target_bdf))
+        .count() == 1
+        && v2_target_rows.iter().all(|row| row.bdf.is_some());
+    let v2_luid_values = v2_target_rows.iter().filter_map(|row| row.luid.as_deref()).collect::<Vec<_>>();
+    let v2_luid_present = !v2_luid_values.is_empty();
+    let v2_luid_complete = !v2_target_rows.is_empty() && v2_target_rows.iter().all(|row| row.luid.is_some());
+    let v2_luid_unique = v2_luid_complete && v2_luid_values.iter().all(|value| *value == v2_luid_values[0]);
+    let v2_luid_matches = v2_luid_unique && expected.luid.as_deref() == Some(v2_luid_values[0]);
+    let v2 = json!({
+        "targetVendorDevice": input.v2_target_vendor_device,
+        "targetBdfKnown": v2_target_bdf_known,
+        "targetBdfMatchesApplyIdentity": v2_target_bdf_matches,
+        "targetVendorDeviceUnique": v2_target_vendor_device_unique,
+        "targetBdfUnique": v2_target_bdf_unique,
+        "targetLuidPresent": v2_luid_present,
+        "targetLuidUnique": v2_luid_unique,
+        "targetLuidMatchesTarget": v2_luid_matches,
+    });
+
+    let (pnp_available, pnp_bdf_unique) = match input.pnp {
+        Some(PnpEvidence::Complete { target_bdf_matches }) => (true, target_bdf_matches == 1),
+        _ => (false, false),
+    };
+    let pnp = json!({"available": pnp_available, "bdfUnique": pnp_bdf_unique});
+
+    let production = if input.v1_statuses.iter().any(|status| *status == PciStatusClass::Error) {
+        Err(A380IdentityRefusal {
+            stage: A380RefusalStage::V1Pci,
+            message: "ctlPciGetProperties was unavailable or failed for a legacy adapter".into(),
+        })
+    } else {
+        super::legacy_igcl::resolve_a380_identity(
+            expected, &input.v2, &input.v1, input.v1_enumeration_complete,
+            input.pnp, LuidPolicy::NotRequested,
+        )
+    };
+    let production = match production {
+        Ok(proof) => json!({
+            "result": proof.basis(),
+            "basis": proof.basis(),
+            "refusalStage": Value::Null,
+        }),
+        Err(refusal) => json!({
+            "result": "refused",
+            "basis": Value::Null,
+            "refusalStage": refusal.stage.as_str(),
+        }),
+    };
+
+    let luid_probe = match input.luid_probe.as_deref() {
+        None => json!({
+            "requested": false, "observed": false, "targetVendorDeviceUnique": false,
+            "complete": false, "uniqueMatch": false, "candidate": false, "countBlocked": false,
+        }),
+        Some(rows) => {
+            let target_rows = rows.iter()
+                .filter(|row| row.pci_vendor_id == expected.vendor && row.pci_device_id == expected.device)
+                .collect::<Vec<_>>();
+            let observed = rows.iter().any(|row| row.luid.is_some());
+            let complete = input.luid_probe_complete && !target_rows.is_empty()
+                && target_rows.iter().all(|row| row.luid.is_some());
+            let unique_target = target_rows.len() == 1;
+            let unique_match = if let Some(expected_luid) = expected.luid.as_deref() {
+                complete
+                    && target_rows.iter().all(|row| row.luid.as_deref() == Some(expected_luid))
+                    && rows.iter().filter(|row| row.luid.as_deref() == Some(expected_luid)).count() == 1
+            } else { false };
+            json!({
+                "requested": true,
+                "observed": observed,
+                "targetVendorDeviceUnique": unique_target,
+                "complete": complete,
+                "uniqueMatch": unique_match,
+                "candidate": observed && complete && unique_match,
+                "countBlocked": observed,
+            })
+        }
+    };
+
+    json!({
+        "kind": "a380-identity-diagnostic",
+        "v1Handles": v1_handles,
+        "v2": v2,
+        "pnp": pnp,
+        "production": production,
+        "luidProbe": luid_probe,
+    })
+}
+
+fn a380_identity_diagnostic_empty() -> Value {
+    let input = A380DiagnosticInput {
+        expected: super::gpu_apply_identity::ApplyIdentity {
+            device_key: String::new(), vendor: 0, device: 0, bus: 0, slot: 0, function: 0, luid: None,
+        },
+        v2_target_vendor_device: false,
+        v2: super::legacy_igcl::V2PciEvidence {
+            target: super::igcl_read_only::PciAddressObservation::Unsupported,
+            rows: Vec::new(),
+        },
+        v1: Vec::new(), v1_statuses: Vec::new(), v1_enumeration_complete: false,
+        pnp: None, luid_probe: None, luid_probe_complete: false,
+    };
+    a380_identity_diagnostic_report(&input)
+}
+
+/// Debug-only read-only A380 identity diagnostic. It never acquires apply
+/// locks and never calls a waiver or setter; it writes one categorical JSON
+/// report and returns, and the caller exits before single-instance/profile/
+/// boot/Tauri startup.
+pub fn a380_identity_diagnostic() -> Value {
+    let devices = super::gpu_devices::list_devices_merged();
+    let mut expected = None;
+    if let Some(rows) = devices.as_array() {
+        let matches = rows.iter().filter(|row| {
+            row["pciVendorId"].as_str() == Some("0x00008086")
+                && row["pciDeviceId"].as_str() == Some("0x000056a5")
+        }).collect::<Vec<_>>();
+        if matches.len() == 1 {
+            expected = super::gpu_apply_identity::identity_from_row(matches[0]).ok();
+        }
+    }
+    let Some(expected) = expected else { return a380_identity_diagnostic_empty(); };
+    let Some(path) = super::gpu_devices::locate_dll() else {
+        return a380_identity_diagnostic_empty();
+    };
+    let mut opened = match super::gpu_capabilities::open_a380_v2_identity(&path, &expected) {
+        Ok(opened) => opened,
+        Err(_) => return a380_identity_diagnostic_empty(),
+    };
+    let vendor = format!("0x{:08x}", expected.vendor);
+    let device = format!("0x{:08x}", expected.device);
+    let v2_target_vendor_device = opened.device["pciVendorId"].as_str() == Some(vendor.as_str())
+        && opened.device["pciDeviceId"].as_str() == Some(device.as_str());
+    let _ = opened.igcl.close();
+    let v2 = opened.evidence;
+    let pnp = Some(a380_pnp_evidence(&expected));
+    let mut v1 = Vec::new();
+    let mut v1_statuses = Vec::new();
+    let mut v1_enumeration_complete = false;
+    let mut luid_probe = None;
+    let mut luid_probe_complete = false;
+    if let Some(legacy_path) = super::legacy_igcl::locate_dll() {
+        if let Ok(mut legacy) = super::legacy_igcl::LegacyIgcl::load(&legacy_path) {
+            let scan = legacy.diagnostic_scan(super::legacy_igcl::LuidPolicy::NotRequested);
+            v1 = scan.observations;
+            v1_statuses = scan.statuses;
+            v1_enumeration_complete = scan.complete;
+            let probe = legacy.diagnostic_scan(super::legacy_igcl::LuidPolicy::DiagnosticProbe);
+            luid_probe_complete = probe.complete;
+            luid_probe = Some(probe.observations);
+        }
+    }
+    let input = A380DiagnosticInput {
+        expected,
+        v2_target_vendor_device,
+        v2,
+        v1,
+        v1_statuses,
+        v1_enumeration_complete,
+        pnp,
+        luid_probe,
+        luid_probe_complete,
+    };
+    a380_identity_diagnostic_report(&input)
+}
+
+fn a380_power_preflight_reply(
+    dll_path: &std::path::Path,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    message: impl Into<String>,
+    error_code: &str,
+) -> Option<Result<Value, String>> {
+    let state = super::gpu_capabilities::current_settings_for_identity(dll_path, identity)
+        .ok().unwrap_or(Value::Null);
+    Some(encode_json(&json!({
+        "result":{"ok":false,"perControl":{"powerLimitW":a380_power_refusal(message,error_code)}},
+        "state":state,
+    })))
 }
 
 fn gated_legacy_extended_apply(
@@ -5149,6 +6362,291 @@ fn gated_legacy_extended_apply(
     } else {
         super::legacy_igcl::apply_extended_temp(backend, index, value, delayed_verify_ms)
     }
+}
+
+/// The production legacy loop IO: one real LegacyIgcl handle, rebound by the
+/// dispatcher when the A380 exception re-enumerates it.
+struct NativeLegacyTargetIo<'a> {
+    legacy: &'a mut super::legacy_igcl::LegacyIgcl,
+    expected: &'a super::gpu_apply_identity::ApplyIdentity,
+    proof: Option<super::legacy_igcl::A380IdentityProof>,
+    refreshed_observations: Vec<super::legacy_igcl::LegacyPciObservation>,
+    stored_mode: &'a str,
+    waiver: bool,
+    before_range: Option<&'a Value>,
+    dll_path: &'a std::path::Path,
+    device_id: u64,
+    store: &'a NativeStore,
+    leased_temperature: bool,
+    attempted_temperature: &'a mut Option<f64>,
+}
+
+impl LegacyTargetIo for NativeLegacyTargetIo<'_> {
+    fn refresh_exact(&mut self) -> Result<usize, String> {
+        let accepted = self.proof.expect("A380 V1 exception has an accepted identity proof");
+        let v2 = super::gpu_capabilities::a380_v2_evidence(self.dll_path, self.expected)
+            .map_err(|error| format!("fresh A380 V2 evidence is unavailable: {error}"))?;
+        let observations = self.legacy.complete_observations()
+            .map_err(|error| format!("fresh A380 V1 observations are unavailable: {error}"))?;
+        let pnp = a380_pnp_evidence(self.expected);
+        let fresh = super::legacy_igcl::resolve_a380_identity(
+            self.expected, &v2, &observations, true, Some(pnp),
+            super::legacy_igcl::LuidPolicy::NotRequested,
+        ).map_err(|refusal| format!(
+            "A380 V1 identity resolution failed ({}): {}", refusal.stage.as_str(), refusal.message,
+        ))?;
+        if !fresh.same_proof(accepted) {
+            return Err("The A380 V1 identity proof changed before the V1 setter; no power setter was called.".into());
+        }
+        self.refreshed_observations = observations;
+        Ok(fresh.index())
+    }
+
+    fn waiver(&mut self, index: usize) -> Result<(), String> {
+        self.legacy.apply_waiver(index)
+    }
+
+    fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value {
+        if key == "powerLimitW" && self.proof.is_some() {
+            let accepted = self.proof.expect("A380 V1 exception has an accepted identity proof");
+            let expected_full = accepted.full();
+            let before_range = self.before_range.expect("A380 V1 power has its raw DriverStore witness");
+            apply_a380_exception_power_with(
+                self.legacy, self.expected, &expected_full, self.stored_mode, self.waiver, Some(true),
+                before_range, value,
+                |expected_identity| {
+                    validate_apply_target(self.dll_path, self.device_id, expected_identity)?;
+                    let fresh_identity = refusal_cache_identity_for_device_id(self.dll_path, self.device_id)?;
+                    let mut opened = super::gpu_capabilities::open_a380_v2_identity(
+                        self.dll_path, &fresh_identity,
+                    )?;
+                    let snapshot = match opened.igcl.controls_snapshot(opened.raw_index) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => { let _ = opened.igcl.close(); return Err(error.to_string()); }
+                    };
+                    let fresh_range = super::gpu_capabilities::raw_limit_ranges(&snapshot)
+                        .get("powerLimitW").cloned();
+                    let fresh_evidence = opened.evidence;
+                    let _ = opened.igcl.close();
+                    let fresh_range = fresh_range
+                        .ok_or_else(|| "fresh A380 DriverStore power range is unavailable".to_owned())?;
+                    let pnp = a380_pnp_evidence(&fresh_identity);
+                    let fresh_proof = super::legacy_igcl::resolve_a380_identity(
+                        &fresh_identity, &fresh_evidence, &self.refreshed_observations, true,
+                        Some(pnp), super::legacy_igcl::LuidPolicy::NotRequested,
+                    ).map_err(|refusal| format!(
+                        "fresh A380 identity resolution failed: {}", refusal.message,
+                    ))?;
+                    if !fresh_proof.same_proof(accepted) {
+                        return Err("The A380 V1 identity proof changed before the V1 setter; no power setter was called.".into());
+                    }
+                    if fresh_proof.index() != index {
+                        return Err("The A380 V1 target handle moved again before the V1 setter; no power setter was called.".into());
+                    }
+                    let fresh_full = fresh_proof.full();
+                    let (fresh_mode, fresh_waiver) = native_mode_waiver_for_key(
+                        self.store, &fresh_identity.device_key,
+                    ).ok_or_else(|| "fresh A380 mode/waiver state is unavailable".to_owned())?;
+                    Ok((fresh_identity, fresh_full, index, fresh_range, true, fresh_mode, fresh_waiver))
+                },
+            )
+        } else if key == "tempLimitC" {
+            let target = super::gpu_units::clamp_and_snap(value, super::gpu_units::Range {
+                min: super::legacy_igcl::EXTENDED_TL_MIN_C,
+                max: super::legacy_igcl::EXTENDED_TL_MAX_C,
+                step: 1.0,
+            });
+            if self.leased_temperature { *self.attempted_temperature = Some(target); }
+            let result = gated_legacy_extended_apply(
+                self.legacy, key, index, target, false, super::legacy_igcl::DELAYED_VERIFY_MS,
+            );
+            if result.get("ok") == Some(&Value::Bool(true)) {
+                remember_accepted_temperature(&self.expected.device_key, target);
+            }
+            result
+        } else {
+            gated_legacy_extended_apply(
+                self.legacy, key, index, value, false, super::legacy_igcl::DELAYED_VERIFY_MS,
+            )
+        }
+    }
+}
+
+/// One legacy apply's control loop. The adapter handle can move when the A380
+/// exception re-enumerates, so every later write must take the rebound index.
+pub(crate) trait LegacyTargetIo {
+    /// Re-enumerate and prove the exact full-domain identity; Ok(current index).
+    fn refresh_exact(&mut self) -> Result<usize, String>;
+    /// Re-establish the waiver on the current handle.
+    fn waiver(&mut self, index: usize) -> Result<(), String>;
+    /// One control write on the proven handle.
+    fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value;
+}
+
+/// The legacy loop's observable result.
+pub(crate) struct LegacyDispatch {
+    pub(crate) result: Value,
+    pub(crate) exception_power_applied: Option<f64>,
+    pub(crate) current_index: usize,
+    target_valid: bool,
+}
+
+/// Run every legacy control against one handle that the A380 exception may rebind
+/// once. exception_control names the one control allowed above the raw V2
+/// maximum. A failed refresh or waiver refuses that control and every later one;
+/// there is no retry, no second refresh and no delegation.
+pub(crate) fn dispatch_legacy_targets(
+    io: &mut dyn LegacyTargetIo,
+    initial_index: usize,
+    targets: &[(&'static str, f64)],
+    exception_control: Option<&'static str>,
+) -> LegacyDispatch {
+    dispatch_legacy_targets_with_validity(io, initial_index, targets, exception_control, true)
+}
+
+fn dispatch_legacy_targets_with_validity(
+    io: &mut dyn LegacyTargetIo,
+    initial_index: usize,
+    targets: &[(&'static str, f64)],
+    exception_control: Option<&'static str>,
+    initial_valid: bool,
+) -> LegacyDispatch {
+    let mut current_index = initial_index;
+    let mut target_valid = initial_valid;
+    let mut result = json!({"ok": true, "perControl": {}});
+    let mut exception_power_applied = None;
+    for (key, value) in targets {
+        let (key, value) = (*key, *value);
+        if !target_valid {
+            result["ok"] = json!(false);
+            result["perControl"][key] = a380_power_refusal(
+                "The A380 V1 target could not be revalidated; this control was not written.",
+                "stale-target",
+            );
+            continue;
+        }
+        if exception_control == Some(key) {
+            match io.refresh_exact() {
+                Err(error) => {
+                    target_valid = false;
+                    result["ok"] = json!(false);
+                    result["perControl"][key] = a380_power_refusal(
+                        format!("A380 V1 full-domain identity refresh failed: {error}; no power setter was called."),
+                        "stale-target",
+                    );
+                    continue;
+                }
+                Ok(index) if index != current_index => {
+                    // The re-enumeration moved the target: the waiver applied
+                    // earlier may belong to another handle.
+                    if let Err(error) = io.waiver(index) {
+                        target_valid = false;
+                        result["ok"] = json!(false);
+                        result["perControl"][key] = a380_power_refusal(
+                            format!("A380 V1 waiver could not be re-established on the current target: {error}; no power setter was called."),
+                            "stale-target",
+                        );
+                        continue;
+                    }
+                    current_index = index;
+                }
+                Ok(_) => {}
+            }
+        }
+        let verdict = io.write(current_index, key, value);
+        if exception_control == Some(key)
+            && (verdict.get("stage").and_then(Value::as_str) == Some("preflight")
+                || verdict.get("errorCode").and_then(Value::as_str) == Some("stale-target"))
+        {
+            target_valid = false;
+        }
+        if verdict.get("ok") == Some(&Value::Bool(true)) {
+            if exception_control == Some(key) {
+                exception_power_applied = verdict.get("readBackValue").and_then(Value::as_f64);
+            }
+        } else {
+            result["ok"] = json!(false);
+        }
+        result["perControl"][key] = verdict;
+    }
+    LegacyDispatch { result, exception_power_applied, current_index, target_valid }
+}
+
+/// Bind the legacy setter index before any legacy waiver or write.
+///
+/// The A380 exception takes the full-domain proof: complete legacy enumeration
+/// plus one ctlPciGetProperties query per handle, uniquely matching the already
+/// proved V2 target. Every other apply keeps the historical exact-or-unique-PCI
+/// selection unchanged. Diagnostics stay categorical: the resolver messages name
+/// the failed proof, never raw ids, LUIDs or the inventory.
+fn bind_legacy_preflight<T>(
+    a380_full: Option<super::igcl_read_only::FullPciAddress>,
+    identity: &super::gpu_apply_identity::ApplyIdentity,
+    legacy: &mut T,
+    enumerate_full: impl FnOnce(&mut T) -> Result<Vec<super::legacy_igcl::LegacyPciObservation>, String>,
+    historical: impl FnOnce(&T) -> Result<(usize, bool), String>,
+) -> Result<(usize, bool), String> {
+    let Some(full) = a380_full else { return historical(legacy); };
+    let observations = enumerate_full(legacy)?;
+    super::legacy_igcl::select_legacy_full_identity(&observations, true, identity, full)
+        .map(|index| (index, false))
+}
+
+/// Fakeable service seam for the single A380 V1 power exception. The first
+/// policy check happens before revalidation or any setter; the fresh proof
+/// returns the current physical identity, V1 index, raw V2 range and exact-
+/// BDF uniqueness result immediately before the before-image and setter.
+fn apply_a380_exception_power_with(
+    backend: &mut dyn super::legacy_igcl::LegacyBackend,
+    expected: &super::gpu_apply_identity::ApplyIdentity,
+    expected_full: &super::igcl_read_only::FullPciAddress,
+    stored_mode: &str,
+    waiver_accepted: bool,
+    initial_identity_unique: Option<bool>,
+    before_range: &Value,
+    requested_w: f64,
+    revalidate: impl FnOnce(&super::gpu_apply_identity::ApplyIdentity)
+        -> Result<(super::gpu_apply_identity::ApplyIdentity, super::igcl_read_only::FullPciAddress, usize, Value, bool, String, bool), String>,
+) -> Value {
+    let pci_device_id = format!("0x{:08x}", expected.device);
+    let refusal = |error: String, code: &str| json!({
+        "ok": false, "errorCode": code, "stage": "preflight", "readBackEqual": false,
+        "message": error,
+    });
+    let initial_route = match super::apply_gates::a380_power_exception_route(
+        Some(&pci_device_id), stored_mode, waiver_accepted,
+        initial_identity_unique, Some(before_range), requested_w,
+    ) {
+        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { ceiling_w }) => ceiling_w,
+        Ok(_) => return refusal("The A380 request is not an eligible V1 power exception.".into(), "out-of-range"),
+        Err(error) => { let code = error.error_code(); return refusal(error.message, code); }
+    };
+    let (fresh_identity, fresh_full, fresh_index, fresh_range, fresh_unique, fresh_mode, fresh_waiver) = match revalidate(expected) {
+        Ok(proof) => proof,
+        Err(error) => return refusal(format!("A380 target revalidation failed: {error}; no power setter was called."), "stale-target"),
+    };
+    if fresh_mode != stored_mode || fresh_waiver != waiver_accepted {
+        return refusal("Persisted A380 Advanced/waiver authorization changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    if let Err(error) = super::gpu_apply_identity::ensure_same_target(expected, &fresh_identity) {
+        return refusal(format!("A380 target identity changed before the V1 setter: {error}; no power setter was called."), "stale-target");
+    }
+    if fresh_full != *expected_full || !fresh_full.matches_apply_identity(&fresh_identity) {
+        return refusal("The A380 full PCI domain/BDF proof changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    if !fresh_unique || !super::apply_gates::a380_power_witness_still_matches(before_range, &fresh_range) {
+        return refusal("The A380 physical identity or raw DriverStore min/max/step witness changed before the V1 setter; no power setter was called.".into(), "stale-target");
+    }
+    match super::apply_gates::a380_power_exception_route(
+        Some(&pci_device_id), &fresh_mode, fresh_waiver, Some(fresh_unique),
+        Some(&fresh_range), requested_w,
+    ) {
+        Ok(super::apply_gates::A380PowerRoute::LegacyV1 { ceiling_w })
+            if (ceiling_w - initial_route).abs() <= f64::EPSILON * 64.0 * ceiling_w.abs().max(1.0) => {},
+        Ok(_) => return refusal("The refreshed A380 power witness no longer selects the approved V1 exception; no power setter was called.".into(), "stale-target"),
+        Err(error) => return refusal(error.message, "stale-target"),
+    }
+    super::legacy_igcl::apply_a380_exception_power(backend, fresh_index, requested_w)
 }
 
 fn sysman_voltage_apply(
@@ -5255,7 +6753,7 @@ pub fn changelog_payload_from_release(release: &Value) -> Option<Value> {
 /// runtime app version when it parses strictly, else the packaged fallback.
 pub fn mock_changelog_fixture() -> Value {
     let version = changelog_version(env!("CARGO_PKG_VERSION"))
-        .unwrap_or_else(|| "1.4.1".to_owned());
+        .unwrap_or_else(|| "1.4.2".to_owned());
     json!({
         "version": version,
         "name": format!("Arc Power {version}"),
@@ -5775,61 +7273,6 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
-    fn a380_exact_v1_never_uses_the_legacy_pci_fallback() {
-        assert!(a380_legacy_identity_gate(true, true).is_err());
-        assert!(a380_legacy_identity_gate(true, false).is_ok());
-        assert!(a380_legacy_identity_gate(false, true).is_ok(), "non-A380 keeps its prior fallback");
-    }
-
-    #[test]
-    fn stored_stock_a380_mixed_control_decline_is_not_a_compatibility_handoff() {
-        use super::super::apply_gates::{a380_stored_mode_gate, A380PowerDecision,
-            A380PowerRefusal, A380StoredGate};
-        let raw = json!({"powerLimitW":{"units":"W","min":21,"max":43,"step":1}});
-        let exposed = json!({"powerLimitW":{"units":"W","min":21,"max":75,"step":1}});
-        // 67 W plus another legacy control, with the profile effective mode
-        // Advanced but the actual stored mode Stock.
-        assert_eq!(a380_stored_mode_gate(Some("0x000056a5"), Some("stock"), Some(67.0),
-            Some(&exposed), Some(&raw)), A380StoredGate::Refuse(A380PowerRefusal::StoredStock));
-        // a380_power_decision is only computed for stored Advanced, so this is
-        // exactly the a380_v1 == None case the old arms mishandled.
-        let a380_power_decision: Option<A380PowerDecision> = None;
-        let mut legacy_targets = vec![("tempLimitC", 90.0)];
-        assert_eq!(route_a380_power(a380_power_decision, &mut legacy_targets), None);
-        let decline = a380_post_power_decline(true,
-            "A380 power is unsupported by the bundled V1 runtime; no write was attempted")
-            .expect("A380 power must return an error, never None/compatibility");
-        let error = decline.unwrap_err();
-        assert!(!error.contains("105"), "no shared 105 W fallback: {error}");
-        assert_eq!(legacy_targets, vec![("tempLimitC", 90.0)],
-            "the unrelated temperature control is preserved for the caller's plan");
-    }
-
-    #[test]
-    fn a380_power_ownership_has_exactly_one_writer() {
-        use super::super::apply_gates::{A380PowerDecision, A380PowerRefusal};
-        let mut legacy = vec![("powerLimitW", 99.0)];
-        assert_eq!(route_a380_power(Some(A380PowerDecision::V2), &mut legacy), None);
-        assert!(legacy.is_empty(), "V2 owns power and leaves no legacy writer");
-        for watts in [44.0, 66.0, 67.0, 75.0] {
-            let mut legacy = vec![("powerLimitW", 99.0), ("tempLimitC", 90.0)];
-            let attempt = route_a380_power(Some(A380PowerDecision::V1 {
-                target_w: watts, min_w: 21.0, step_w: 1.0,
-            }), &mut legacy);
-            assert_eq!(attempt, Some((watts, 21.0, 1.0)));
-            assert_eq!(legacy.iter().filter(|(key, _)| *key == "powerLimitW").count(), 1);
-            assert_eq!(legacy.iter().find(|(key, _)| *key == "powerLimitW").unwrap().1, watts);
-            assert!(legacy.iter().any(|(key, _)| *key == "tempLimitC"), "temperature routing is preserved");
-        }
-        let mut refused = vec![("powerLimitW", 50.0)];
-        assert_eq!(route_a380_power(Some(A380PowerDecision::Refuse(A380PowerRefusal::AboveMaximum)), &mut refused), None);
-        assert!(refused.is_empty(), "a refusal cannot leave a power writer");
-        let mut ineligible = vec![("powerLimitW", 50.0)];
-        assert_eq!(route_a380_power(None, &mut ineligible), None);
-        assert_eq!(ineligible, vec![("powerLimitW", 50.0)], "non-A380 routing is untouched");
-    }
-
-    #[test]
     fn panther_lake_legacy_extended_apply_is_held_with_zero_setter_calls() {
         struct FakeLegacy { power_w: f64, temp_c: f64, sets: usize }
         impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
@@ -5858,6 +7301,990 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(b580.power_w, 250.0);
     }
 
+    fn diagnostic_expected() -> super::super::gpu_apply_identity::ApplyIdentity {
+        super::super::gpu_apply_identity::ApplyIdentity {
+            device_key: "pci:0x0000dead:0x0000beef@29:31.7".into(),
+            vendor: 0xdead, device: 0xbeef, bus: 29, slot: 31, function: 7,
+            luid: Some("0xfeedface:0xdeadbeef".into()),
+        }
+    }
+
+    fn diagnostic_full(expected: &super::super::gpu_apply_identity::ApplyIdentity, domain: u32)
+        -> super::super::igcl_read_only::FullPciAddress {
+        super::super::igcl_read_only::FullPciAddress::from_fields(
+            domain, expected.bus, expected.slot, expected.function).unwrap()
+    }
+
+    fn diagnostic_v2_row(expected: &super::super::gpu_apply_identity::ApplyIdentity,
+        bdf: Option<super::super::igcl_read_only::AdapterBdf>, luid: Option<&str>)
+        -> super::super::legacy_igcl::V2PciObservation {
+        super::super::legacy_igcl::V2PciObservation {
+            pci_vendor_id: expected.vendor, pci_device_id: expected.device, bdf,
+            luid: luid.map(str::to_owned),
+        }
+    }
+
+    fn diagnostic_v1_row(vendor: u32, device: u32,
+        address: super::super::igcl_read_only::PciAddressObservation, luid: Option<&str>)
+        -> super::super::legacy_igcl::LegacyPciObservation {
+        super::super::legacy_igcl::LegacyPciObservation {
+            pci_vendor_id: vendor, pci_device_id: device, address,
+            luid: luid.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a380_identity_diagnostic_report_has_categorical_shape_and_no_raw_values() {
+        use super::super::igcl_read_only::{AdapterBdf, PciAddressObservation};
+        use super::super::legacy_igcl::{PciStatusClass, PnpEvidence, V2PciEvidence};
+        let expected = diagnostic_expected();
+        let full = diagnostic_full(&expected, 0xcafe);
+        let target_bdf = AdapterBdf { bus: expected.bus as u8, device: expected.slot as u8, function: expected.function as u8 };
+        let v2 = V2PciEvidence {
+            target: PciAddressObservation::Known(full),
+            rows: vec![diagnostic_v2_row(&expected, Some(target_bdf), Some("0xfeedface:0xdeadbeef"))],
+        };
+        let v1 = vec![
+            diagnostic_v1_row(0x8086, 0x56a5, PciAddressObservation::Unsupported, None),
+            diagnostic_v1_row(expected.vendor, expected.device, PciAddressObservation::Known(full), None),
+        ];
+        let input = A380DiagnosticInput {
+            expected: expected.clone(),
+            v2_target_vendor_device: true,
+            v2,
+            v1,
+            v1_statuses: vec![PciStatusClass::Unsupported, PciStatusClass::Known],
+            v1_enumeration_complete: true,
+            pnp: Some(PnpEvidence::Complete { target_bdf_matches: 1 }),
+            luid_probe: None,
+            luid_probe_complete: false,
+        };
+        let report = a380_identity_diagnostic_report(&input);
+        assert_eq!(report["kind"], json!("a380-identity-diagnostic"));
+        let handles = report["v1Handles"].as_array().unwrap();
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0]["targetVendorDevice"], json!(false));
+        assert_eq!(handles[0]["pciStatus"], json!("unsupported"));
+        assert_eq!(handles[1]["targetVendorDevice"], json!(true));
+        assert_eq!(handles[1]["pciStatus"], json!("known"));
+        assert_eq!(report["v2"]["targetVendorDevice"], json!(true));
+        assert_eq!(report["v2"]["targetBdfKnown"], json!(true));
+        assert_eq!(report["v2"]["targetBdfMatchesApplyIdentity"], json!(true));
+        assert_eq!(report["v2"]["targetVendorDeviceUnique"], json!(true));
+        assert_eq!(report["v2"]["targetBdfUnique"], json!(true));
+        assert_eq!(report["v2"]["targetLuidPresent"], json!(true));
+        assert_eq!(report["v2"]["targetLuidUnique"], json!(true));
+        assert_eq!(report["v2"]["targetLuidMatchesTarget"], json!(true));
+        assert_eq!(report["pnp"]["available"], json!(true));
+        assert_eq!(report["pnp"]["bdfUnique"], json!(true));
+        assert_eq!(report["production"]["result"], json!("full"));
+        assert_eq!(report["production"]["basis"], json!("full"));
+        assert_eq!(report["production"]["refusalStage"], Value::Null);
+        assert_eq!(report["luidProbe"]["requested"], json!(false));
+        assert_eq!(report["luidProbe"]["observed"], json!(false));
+        assert_eq!(report["luidProbe"]["candidate"], json!(false));
+
+        let text = serde_json::to_string(&report).unwrap();
+        for raw in ["dead", "beef", "feed", "face", "cafe", "pci:0x", "\"bus\"", "\"slot\"", "\"function\"", "\"luid\""] {
+            assert!(!text.contains(raw), "report leaked {raw}: {text}");
+        }
+    }
+
+    #[test]
+    fn a380_identity_diagnostic_v1_failure_is_never_labeled_v2() {
+        use super::super::igcl_read_only::{AdapterBdf, PciAddressObservation};
+        use super::super::legacy_igcl::{PciStatusClass, PnpEvidence, V2PciEvidence};
+        let expected = diagnostic_expected();
+        let full = diagnostic_full(&expected, 0xcafe);
+        let target_bdf = AdapterBdf { bus: expected.bus as u8, device: expected.slot as u8, function: expected.function as u8 };
+        let v2 = V2PciEvidence {
+            target: PciAddressObservation::Known(full),
+            rows: vec![diagnostic_v2_row(&expected, Some(target_bdf), None)],
+        };
+        let mismatch = A380DiagnosticInput {
+            expected: expected.clone(),
+            v2_target_vendor_device: true,
+            v2: v2.clone(),
+            v1: vec![diagnostic_v1_row(expected.vendor, expected.device,
+                PciAddressObservation::Known(diagnostic_full(&expected, 0xbeef)), None)],
+            v1_statuses: vec![PciStatusClass::Known],
+            v1_enumeration_complete: true,
+            pnp: Some(PnpEvidence::Complete { target_bdf_matches: 1 }),
+            luid_probe: None,
+            luid_probe_complete: false,
+        };
+        let report = a380_identity_diagnostic_report(&mismatch);
+        assert_eq!(report["production"]["result"], json!("refused"));
+        assert_eq!(report["production"]["refusalStage"], json!("v1-pci"));
+        assert_ne!(report["production"]["refusalStage"], json!("v2-pci"));
+
+        let fallback = A380DiagnosticInput {
+            v1: vec![
+                diagnostic_v1_row(expected.vendor, expected.device, PciAddressObservation::Unsupported, None),
+                diagnostic_v1_row(expected.vendor, expected.device, PciAddressObservation::Unsupported, None),
+            ],
+            v1_statuses: vec![PciStatusClass::Unsupported, PciStatusClass::Unsupported],
+            ..mismatch.clone()
+        };
+        let report = a380_identity_diagnostic_report(&fallback);
+        assert_eq!(report["production"]["result"], json!("refused"));
+        assert_eq!(report["production"]["refusalStage"], json!("v1-fallback"));
+        assert_ne!(report["production"]["refusalStage"], json!("v2-pci"));
+
+        let v2_failure = A380DiagnosticInput {
+            v2: V2PciEvidence { target: PciAddressObservation::Unsupported, rows: v2.rows.clone() },
+            ..fallback
+        };
+        let report = a380_identity_diagnostic_report(&v2_failure);
+        assert_eq!(report["production"]["refusalStage"], json!("v2-pci"));
+    }
+
+    #[test]
+    fn a380_identity_diagnostic_keeps_luid_probe_candidates_separate_from_production() {
+        use super::super::igcl_read_only::{AdapterBdf, PciAddressObservation};
+        use super::super::legacy_igcl::{PciStatusClass, PnpEvidence, V2PciEvidence};
+        let expected = diagnostic_expected();
+        let full = diagnostic_full(&expected, 0xcafe);
+        let target_bdf = AdapterBdf { bus: expected.bus as u8, device: expected.slot as u8, function: expected.function as u8 };
+        let v2 = V2PciEvidence {
+            target: PciAddressObservation::Known(full),
+            rows: vec![diagnostic_v2_row(&expected, Some(target_bdf), Some("0xfeedface:0xdeadbeef"))],
+        };
+        let input = A380DiagnosticInput {
+            expected: expected.clone(),
+            v2_target_vendor_device: true,
+            v2,
+            v1: vec![diagnostic_v1_row(expected.vendor, expected.device,
+                PciAddressObservation::Unsupported, None)],
+            v1_statuses: vec![PciStatusClass::Unsupported],
+            v1_enumeration_complete: true,
+            pnp: Some(PnpEvidence::Complete { target_bdf_matches: 1 }),
+            luid_probe: Some(vec![diagnostic_v1_row(expected.vendor, expected.device,
+                PciAddressObservation::Unsupported, Some("0xfeedface:0xdeadbeef"))]),
+            luid_probe_complete: true,
+        };
+        let report = a380_identity_diagnostic_report(&input);
+        assert_eq!(report["production"]["result"], json!("count"),
+            "production requests no LUID probe and resolves the count fallback");
+        assert_eq!(report["luidProbe"]["requested"], json!(true));
+        assert_eq!(report["luidProbe"]["observed"], json!(true));
+        assert_eq!(report["luidProbe"]["targetVendorDeviceUnique"], json!(true));
+        assert_eq!(report["luidProbe"]["complete"], json!(true));
+        assert_eq!(report["luidProbe"]["uniqueMatch"], json!(true));
+        assert_eq!(report["luidProbe"]["candidate"], json!(true));
+        assert_eq!(report["luidProbe"]["countBlocked"], json!(true));
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("feedface") && !text.contains("deadbeef"));
+    }
+
+    #[test]
+    fn a380_identity_diagnostic_never_calls_a_setter_waiver_or_apply_lock() {
+        const SOURCE: &str = include_str!("services.rs");
+        let start = SOURCE.find("pub(crate) fn a380_identity_diagnostic_report").expect("report builder");
+        let end = SOURCE[start..].find("fn a380_power_preflight_reply").expect("report end") + start;
+        let region = &SOURCE[start..end];
+        for forbidden in [
+            "apply_waiver(", "set_power_limit_mw(", "set_temp_limit_c(",
+            "apply_a380_exception_power(", "apply_a380_exception_power_with(",
+            "apply_lock::acquire(", "waiver_accept", "LegacyBackend",
+        ] {
+            assert!(!region.contains(forbidden), "diagnostic must not invoke {forbidden}");
+        }
+        const LEGACY: &str = include_str!("legacy_igcl.rs");
+        let scan_start = LEGACY.find("pub(crate) fn diagnostic_scan").expect("legacy diagnostic scan");
+        let scan_end = LEGACY[scan_start..].find("pub fn supports_power").expect("scan end") + scan_start;
+        let scan = &LEGACY[scan_start..scan_end];
+        for forbidden in [
+            "apply_waiver(", "legacy_set_power", "legacy_set_temp",
+            "set_power_limit_mw(", "set_temp_limit_c(",
+        ] {
+            assert!(!scan.contains(forbidden), "legacy diagnostic must not invoke {forbidden}");
+        }
+    }
+
+    #[test]
+    fn a380_preflight_proves_the_full_domain_handle_before_any_waiver_or_setter() {
+        use super::super::{igcl_read_only::{FullPciAddress, PciAddressObservation}, legacy_igcl::LegacyPciObservation};
+        #[derive(Default)]
+        struct FakePreflight { full_queries: usize, historical_calls: std::cell::Cell<usize> }
+        let identity = super::super::gpu_apply_identity::identity_from_row(&json!({
+            "deviceKey":"pci:0x00008086:0x000056a5@9:0.0",
+            "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+            "bdf":{"bus":9,"device":0,"function":0},
+        })).unwrap();
+        let full = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        let observation = |bus: u32, domain: u32, address: Option<FullPciAddress>| LegacyPciObservation {
+            pci_vendor_id: 0x8086, pci_device_id: 0x56a5,
+            address: PciAddressObservation::Known(
+                address.unwrap_or_else(|| FullPciAddress::from_fields(domain, bus, 0, 0).unwrap())),
+            luid: None,
+        };
+        // Tester shape: historical V1 rows carry a zero BDF, so the old
+        // selector answers the PCI-only fallback (index 0). The complete
+        // full-domain enumeration still proves the bus-9 handle at index 1.
+        let mut session = FakePreflight::default();
+        let (index, pci_fallback) = bind_legacy_preflight(
+            Some(full), &identity, &mut session,
+            |session| { session.full_queries += 1; Ok(vec![
+                observation(3, 0x1234, None), observation(9, 0x1234, None),
+            ]) },
+            |session| { session.historical_calls.set(session.historical_calls.get() + 1); Ok((0, true)) },
+        ).unwrap();
+        assert_eq!((index, pci_fallback), (1, false),
+            "the proven full-domain index, never the PCI-only index");
+        assert_eq!(session.full_queries, 1);
+        assert_eq!(session.historical_calls.get(), 0,
+            "the PCI-only selector must not run for any A380 V1 exception");
+
+        // The proven index is what the waiver and the one-shot writer use.
+        struct FakeLegacy { power_w: f64, gets: usize, sets: usize, index: usize, set_values: Vec<f64> }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.index = index; self.set_values.push(milliwatts);
+                self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, index: usize) -> Result<f64, u32> {
+                self.gets += 1; self.index = index; Ok(self.power_w)
+            }
+            fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+        }
+        let raw = json!({"units":"W","min":21,"max":43,"step":1,"default":31});
+        for (requested, milliwatts) in [(53.0, 53_000.0), (50.0, 50_000.0), (75.0, 75_000.0)] {
+            let mut backend = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+            let result = apply_a380_exception_power_with(
+                &mut backend, &identity, &full, "advanced", true, Some(true), &raw, requested,
+                |_| Ok((identity.clone(), full, index, raw.clone(), true, "advanced".to_owned(), true)),
+            );
+            assert_eq!(result["ok"], true, "{requested} W: {result}");
+            assert_eq!(backend.sets, 1, "{requested} W: exactly one V1 setter");
+            assert_eq!(backend.gets, 2, "{requested} W: before-image plus same-target read-back");
+            assert_eq!(backend.index, index, "{requested} W: the proven index is the setter target");
+            assert_eq!(backend.set_values, [milliwatts]);
+        }
+        assert_eq!(super::super::apply_gates::a380_power_exception_route(
+            Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), 43.0).unwrap(),
+            super::super::apply_gates::A380PowerRoute::DriverStore,
+            "at or below raw V2 max stays on the normal V2 path");
+        for requested in [44.5, 76.0] {
+            assert!(super::super::apply_gates::a380_power_exception_route(
+                Some("0x000056a5"), "advanced", true, Some(true), Some(&raw), requested).is_err(),
+                "{requested} W is outside the approved grid/ceiling");
+        }
+
+        // Negative preflight shapes: no handle is bound and no setter runs.
+        let mut refused = FakePreflight::default();
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Err("ctlPciGetProperties is unavailable".into()),
+            |_| { panic!("historical selector must not run") }).is_err());
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Ok(vec![observation(9, 0x1234, None), observation(9, 0x5678, None)]),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "two exact BDF matches across domains are ambiguous");
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            |_| Ok(vec![observation(3, 0x1234, None)]),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "no exact match is refused");
+        let mut missing_domain = vec![observation(9, 0x1234, None)];
+        missing_domain[0].address = PciAddressObservation::Unsupported;
+        assert!(bind_legacy_preflight(Some(full), &identity, &mut refused,
+            move |_| Ok(missing_domain),
+            |_| { panic!("historical selector must not run") }).is_err(),
+            "a missing domain is never filled in");
+
+        // Non-A380 applies keep the historical selector byte-identically.
+        let mut ordinary = FakePreflight::default();
+        assert_eq!(bind_legacy_preflight(None, &identity, &mut ordinary,
+            |_| panic!("full enumeration only runs for the A380 exception"),
+            |session| { session.historical_calls.set(session.historical_calls.get() + 1); Ok((2, true)) }).unwrap(),
+            (2, true));
+        assert_eq!(ordinary.historical_calls.get(), 1);
+    }
+
+    #[test]
+    fn a380_power_exception_revalidates_exact_identity_and_raw_grid_before_the_setter() {
+        struct FakeLegacy { power_w: f64, gets: usize, sets: usize, index: usize, set_values: Vec<f64> }
+        impl super::super::legacy_igcl::LegacyBackend for FakeLegacy {
+            fn set_power_limit_mw(&mut self, index: usize, milliwatts: f64) -> Result<(), u32> {
+                self.sets += 1; self.index = index; self.set_values.push(milliwatts);
+                self.power_w = milliwatts / 1000.0; Ok(())
+            }
+            fn get_power_limit_w(&mut self, index: usize) -> Result<f64, u32> {
+                self.gets += 1; self.index = index; Ok(self.power_w)
+            }
+            fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+            fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+        }
+        let row = json!({
+            "deviceKey":"pci:0x00008086:0x000056a5@9:0.0",
+            "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+            "bdf":{"bus":9,"device":0,"function":0},
+        });
+        let expected = super::super::gpu_apply_identity::identity_from_row(&row).unwrap();
+        let full = super::super::igcl_read_only::FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        let raw = json!({"units":"W","min":21,"max":43,"step":1,"default":31});
+        let mut backend = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+        let result = apply_a380_exception_power_with(
+            &mut backend, &expected, &full, "advanced", true, Some(true), &raw, 50.0,
+            |identity| Ok((identity.clone(), full, 4, raw.clone(), true, "advanced".to_owned(), true)),
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["readBackValue"], 50.0);
+        assert_eq!(backend.sets, 1, "exactly one V1 power setter");
+        assert_eq!(backend.gets, 2, "before-image and independent same-target read-back");
+        assert_eq!(backend.index, 4, "the fresh unique V1 index is used for both reads and the setter");
+        assert_eq!(backend.set_values, [50_000.0], "the exact 50 W request reaches the setter in mW once");
+
+        for (mode, waiver, unique, fresh_identity, fresh_full, fresh_range, fresh_unique, fresh_mode, fresh_waiver) in [
+            ("stock", true, true, expected.clone(), full, raw.clone(), true, "stock".to_owned(), true),
+            ("advanced", false, true, expected.clone(), full, raw.clone(), true, "advanced".to_owned(), false),
+            ("advanced", true, false, expected.clone(), full, raw.clone(), false, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), super::super::igcl_read_only::FullPciAddress::from_fields(0x5678, 3, 0, 0).unwrap(), raw.clone(), true, "advanced".to_owned(), true),
+            ("advanced", true, true, super::super::gpu_apply_identity::identity_from_row(&json!({
+                "deviceKey":"pci:0x00008086:0x000056a5@4:0.0",
+                "pciVendorId":"0x00008086", "pciDeviceId":"0x000056a5",
+                "bdf":{"bus":4,"device":0,"function":0},
+            })).unwrap(), full, raw.clone(), true, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), full, json!({"units":"W","min":22,"max":43,"step":1,"default":31}), true, "advanced".to_owned(), true),
+            ("advanced", true, true, expected.clone(), full, json!({"units":"W","min":21,"max":43,"step":2,"default":31}), true, "advanced".to_owned(), true),
+        ] {
+            let mut refused = FakeLegacy { power_w: 43.0, gets: 0, sets: 0, index: usize::MAX, set_values: Vec::new() };
+            let result = apply_a380_exception_power_with(
+                &mut refused, &expected, &full, mode, waiver, Some(unique), &raw, 50.0,
+                |_| Ok((fresh_identity, fresh_full, 4, fresh_range, fresh_unique, fresh_mode, fresh_waiver)),
+            );
+            assert_eq!(result["ok"], false, "mode={mode} waiver={waiver} unique={unique}");
+            assert_eq!(refused.sets, 0, "all stale/unauthorized plans fail before a V1 power setter");
+            assert!(refused.set_values.is_empty());
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeLegacyLoop {
+        log: Vec<String>,
+        refresh: Vec<Result<usize, String>>,
+        waiver: Vec<Result<(), String>>,
+        writes: Vec<(usize, &'static str, f64)>,
+        fail_write: Option<&'static str>,
+    }
+    impl LegacyTargetIo for FakeLegacyLoop {
+        fn refresh_exact(&mut self) -> Result<usize, String> {
+            self.log.push("refresh".into());
+            self.refresh.remove(0)
+        }
+        fn waiver(&mut self, index: usize) -> Result<(), String> {
+            self.log.push(format!("waiver:{index}"));
+            self.waiver.remove(0)
+        }
+        fn write(&mut self, index: usize, key: &'static str, value: f64) -> Value {
+            self.log.push(format!("write:{index}:{key}"));
+            self.writes.push((index, key, value));
+            if self.fail_write == Some(key) {
+                json!({"ok": false, "stateMayHaveChanged": true})
+            } else {
+                json!({"ok": true, "readBackEqual": true, "readBackValue": value})
+            }
+        }
+    }
+
+    const A380_TARGETS: [(&str, f64); 2] = [("powerLimitW", 50.0), ("tempLimitC", 100.0)];
+
+    #[test]
+    fn an_unchanged_legacy_index_skips_the_redundant_waiver() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(2)], ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "write:2:powerLimitW", "write:2:tempLimitC"]);
+        assert_eq!(dispatch.exception_power_applied, Some(50.0));
+        assert_eq!(dispatch.result["ok"], true);
+        assert_eq!(dispatch.current_index, 2);
+    }
+
+    #[test]
+    fn a380_w_power_legacy_companion_rebinds_siblings_and_refuses_them_after_refresh_failure() {
+        let mut io = FakeLegacyLoop::default();
+        let siblings = dispatch_legacy_targets_with_validity(&mut io, 2, &[("tempLimitC", 100.0)], None, false);
+        assert!(io.writes.is_empty(), "a pair failure before V1 leaves the legacy index unproven");
+        assert_eq!(siblings.result["perControl"]["tempLimitC"]["errorCode"], "stale-target");
+
+        let mut io = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Ok(())], ..FakeLegacyLoop::default() };
+        let mut power = A380V1PowerIo { io: &mut io, index: 2, target_valid: true };
+        let _ = power.write_power(75.0);
+        let (index, valid) = (power.index, power.target_valid);
+        let siblings = dispatch_legacy_targets_with_validity(&mut io, index, &[("tempLimitC", 100.0)], None, valid);
+        assert_eq!(siblings.current_index, 5);
+        assert_eq!(io.log, ["refresh", "waiver:5", "write:5:powerLimitW", "write:5:tempLimitC"]);
+
+        let mut io = FakeLegacyLoop { refresh: vec![Err("identity changed".into())], ..FakeLegacyLoop::default() };
+        let mut power = A380V1PowerIo { io: &mut io, index: 2, target_valid: true };
+        let _ = power.write_power(75.0);
+        let (index, valid) = (power.index, power.target_valid);
+        let siblings = dispatch_legacy_targets_with_validity(&mut io, index, &[("tempLimitC", 100.0)], None, valid);
+        assert!(io.writes.is_empty());
+        assert_eq!(siblings.result["perControl"]["tempLimitC"]["errorCode"], "stale-target");
+
+        let mut io = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Err("waiver refused".into())], ..FakeLegacyLoop::default() };
+        let mut power = A380V1PowerIo { io: &mut io, index: 2, target_valid: true };
+        let _ = power.write_power(75.0);
+        let (index, valid) = (power.index, power.target_valid);
+        let siblings = dispatch_legacy_targets_with_validity(&mut io, index, &[("tempLimitC", 100.0)], None, valid);
+        assert!(io.writes.is_empty());
+        assert_eq!(siblings.result["perControl"]["tempLimitC"]["errorCode"], "stale-target");
+    }
+
+    #[test]
+    fn a_reordered_legacy_target_reapplies_the_waiver_then_writes_every_later_control_there() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Ok(())], ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "waiver:5", "write:5:powerLimitW", "write:5:tempLimitC"],
+            "one waiver on the rebound handle precedes the exception; the sibling follows it");
+        assert_eq!(dispatch.current_index, 5);
+        assert_eq!(fake.log.iter().filter(|entry| *entry == "refresh").count(), 1,
+            "the exception re-enumerates exactly once, with no retry");
+        assert_eq!(fake.log.iter().filter(|entry| entry.starts_with("waiver")).count(), 1);
+    }
+
+    #[test]
+    fn a_failed_refresh_or_waiver_prevents_the_exception_and_every_later_sibling_write() {
+        for fake in [
+            FakeLegacyLoop { refresh: vec![Err("the adapter set changed".into())], ..FakeLegacyLoop::default() },
+            FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Err("the waiver was refused".into())], ..FakeLegacyLoop::default() },
+        ] {
+            let mut fake = fake;
+            let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+            assert!(fake.writes.is_empty(), "no stale or partial legacy write: {:?}", fake.writes);
+            assert_eq!(dispatch.result["ok"], false);
+            assert_eq!(dispatch.result["perControl"]["powerLimitW"]["errorCode"], "stale-target");
+            assert_eq!(dispatch.result["perControl"]["tempLimitC"]["errorCode"], "stale-target",
+                "the sibling is refused, never delegated or written");
+            assert_eq!(dispatch.exception_power_applied, None);
+            assert_eq!(fake.log.iter().filter(|entry| entry.starts_with("write")).count(), 0);
+        }
+    }
+
+    #[test]
+    fn an_uncertain_exception_write_does_not_retry_but_a_proven_handle_still_serves_the_sibling() {
+        let mut fake = FakeLegacyLoop { refresh: vec![Ok(5)], waiver: vec![Ok(())],
+            fail_write: Some("powerLimitW"), ..FakeLegacyLoop::default() };
+        let dispatch = dispatch_legacy_targets(&mut fake, 2, &A380_TARGETS, Some("powerLimitW"));
+        assert_eq!(fake.log, ["refresh", "waiver:5", "write:5:powerLimitW", "write:5:tempLimitC"]);
+        assert_eq!(dispatch.result["ok"], false);
+        assert_eq!(dispatch.result["perControl"]["powerLimitW"]["stateMayHaveChanged"], true);
+        assert_eq!(dispatch.exception_power_applied, None);
+        assert_eq!(fake.writes.iter().filter(|(_, key, _)| *key == "powerLimitW").count(), 1,
+            "the exception setter is never retried");
+    }
+
+    #[test]
+    fn the_a380_legacy_loop_uses_the_dispatch_seam() {
+        const SOURCE: &str = include_str!("services.rs");
+        let start = SOURCE.find("let mut a380_power_applied").expect("A380 apply arm");
+        let end = SOURCE[start..].find("if has_lock && !lock_first").expect("apply arm end") + start;
+        let arm = &SOURCE[start..end];
+        assert!(arm.contains("dispatch_legacy_targets_with_validity("),
+            "the production loop runs through the testable dispatcher with the rebound validity");
+        assert!(arm.contains("a380_v1_power.then_some(\"powerLimitW\")"));
+        let adapter_start = SOURCE.find("impl A380IgclIo for A380V1PowerIo").expect("V1 companion adapter");
+        let adapter_end = SOURCE[adapter_start..].find("\n}\n").expect("adapter end") + adapter_start;
+        assert!(SOURCE[adapter_start..adapter_end].contains("dispatch_legacy_targets("),
+            "the companion V1 attempt refreshes identity and rebinds through the dispatcher");
+        let impl_start = SOURCE.find("impl LegacyTargetIo for NativeLegacyTargetIo").expect("production IO");
+        let impl_end = SOURCE[impl_start..].find("\n}\n").expect("impl end") + impl_start;
+        let implementation = &SOURCE[impl_start..impl_end];
+        assert!(implementation.contains("resolve_a380_identity("),
+            "refresh re-runs the same pure A380 identity resolver");
+        assert!(implementation.contains("same_proof(accepted)"),
+            "refresh compares the resolved proof before any waiver or setter");
+        assert!(implementation.contains("self.legacy.apply_waiver(index)"));
+        assert!(implementation.contains("apply_a380_exception_power_with("));
+    }
+
+    struct A380PairMock {
+        limits: super::super::sysman_power::PowerLimits,
+        reads: std::collections::VecDeque<Result<super::super::sysman_power::PowerLimits, u32>>,
+        sets: Vec<(f64, f64, i32)>,
+        burst_after_set: Option<f64>,
+    }
+    impl A380PairMock {
+        fn enabled(sustained: f64, burst: f64) -> Self {
+            Self {
+                limits: super::super::sysman_power::PowerLimits {
+                    sustained_enabled: 1, sustained_w: sustained, burst_enabled: 1,
+                    burst_w: burst, peak_w: 0.0, interval_ms: 28000,
+                },
+                reads: std::collections::VecDeque::new(),
+                sets: Vec::new(),
+                burst_after_set: None,
+            }
+        }
+    }
+    impl super::super::sysman_power::SysmanPower for A380PairMock {
+        fn read_limits(&mut self) -> Result<super::super::sysman_power::PowerLimits, u32> {
+            match self.reads.pop_front() {
+                Some(Ok(limits)) => { self.limits = limits; Ok(limits) }
+                Some(Err(error)) => Err(error),
+                None => Ok(self.limits),
+            }
+        }
+        fn set_limits(&mut self, sustained_w: f64, burst_w: f64, interval_ms: i32) -> u32 {
+            self.sets.push((sustained_w, burst_w, interval_ms));
+            self.limits.sustained_w = sustained_w;
+            self.limits.burst_w = self.burst_after_set.unwrap_or(burst_w);
+            self.limits.interval_ms = interval_ms;
+            0
+        }
+    }
+
+    struct A380IgclMock {
+        power_w: f64,
+        writes: Vec<f64>,
+        stick: bool,
+        reads: Vec<Result<f64, String>>,
+    }
+    impl A380IgclIo for A380IgclMock {
+        fn write_power(&mut self, watts: f64) -> Value {
+            self.writes.push(watts);
+            if self.stick { self.power_w = watts; }
+            json!({"ok": self.stick, "readBackEqual": self.stick, "readBackValue": self.power_w})
+        }
+        fn read_power(&mut self) -> Result<f64, String> {
+            self.reads.pop().unwrap_or(Ok(self.power_w))
+        }
+    }
+
+    struct A380V1Mock {
+        power_w: f64,
+        writes: Vec<f64>,
+        stick: bool,
+    }
+    impl super::super::legacy_igcl::LegacyBackend for A380V1Mock {
+        fn set_power_limit_mw(&mut self, _index: usize, milliwatts: f64) -> Result<(), u32> {
+            self.writes.push(milliwatts);
+            if self.stick { self.power_w = milliwatts / 1000.0; }
+            Ok(())
+        }
+        fn get_power_limit_w(&mut self, _index: usize) -> Result<f64, u32> { Ok(self.power_w) }
+        fn set_temp_limit_c(&mut self, _index: usize, _celsius: f64) -> Result<(), u32> { unreachable!() }
+        fn get_temp_limit_c(&mut self, _index: usize) -> Result<f64, u32> { unreachable!() }
+    }
+    impl A380IgclIo for A380V1Mock {
+        fn write_power(&mut self, watts: f64) -> Value {
+            super::super::legacy_igcl::apply_a380_exception_power(self, 0, watts)
+        }
+        fn read_power(&mut self) -> Result<f64, String> {
+            super::super::legacy_igcl::LegacyBackend::get_power_limit_w(self, 0).map_err(|code| format!("0x{code:08x}"))
+        }
+    }
+
+    fn apply_v1(sysman: &mut dyn super::super::sysman_power::SysmanPower, watts: f64, igcl: &mut dyn A380IgclIo, driver_w: f64) -> Value {
+        let mut driver = || Ok(driver_w);
+        apply_a380_w_power_companion(sysman, watts, A380CompanionRoute::LegacyV1, igcl, &mut driver)
+    }
+    fn apply_store(sysman: &mut dyn super::super::sysman_power::SysmanPower, watts: f64, igcl: &mut dyn A380IgclIo) -> Value {
+        let mut driver = || Err("V2 route reads the setter backend".into());
+        apply_a380_w_power_companion(sysman, watts, A380CompanionRoute::DriverStore, igcl, &mut driver)
+    }
+
+    #[test]
+    fn a380_w_power_75_pair_and_v1_readback_75_is_ok() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let mut igcl = A380V1Mock { power_w: 64.0, writes: Vec::new(), stick: true };
+        let result = apply_v1(&mut sysman, 75.0, &mut igcl, 75.0);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["readBackEqual"], true);
+        assert_eq!(sysman.sets, vec![(75.0, 75.0, 28000)]);
+        assert_eq!(igcl.writes, vec![75_000.0]);
+    }
+
+    #[test]
+    fn a380_w_power_75_burst_43_fails_and_message_survives_finalize() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        sysman.burst_after_set = Some(43.0);
+        let mut igcl = A380V1Mock { power_w: 64.0, writes: Vec::new(), stick: true };
+        let result = apply_v1(&mut sysman, 75.0, &mut igcl, 64.0);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_ne!(result["readBackEqual"], true);
+        assert_eq!(result["errorCode"], "readback-unverified");
+        assert_eq!(result["stateMayHaveChanged"], true, "a setter ran, so state may have changed");
+        assert!(igcl.writes.is_empty(), "pair readback burst 43 must not call V1: {:?}", igcl.writes);
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("PL1/PL2"), "{message}");
+        assert!(message.contains("75"), "{message}");
+        assert!(message.contains("43"), "{message}");
+        assert!(!message.contains("slider clamps"), "{message}");
+        assert_ne!(result["errorCode"], "out-of-range");
+        let applied = json!({"ok": false, "perControl": {"powerLimitW": result.clone()}});
+        let mut finalized = super::super::gpu_apply::finalize_apply_result(applied);
+        reattach_a380_power_message(&mut finalized, &result);
+        let kept = finalized["perControl"]["powerLimitW"]["message"].as_str().unwrap().to_owned();
+        assert!(kept.contains("PL1/PL2"), "{kept}");
+        assert!(!kept.contains("slider clamps"), "{kept}");
+        assert_eq!(verified_a380_power_watts(&result), None);
+        let mut state = json!({"powerLimitW": 64.0});
+        if let Some(watts) = verified_a380_power_watts(&result) {
+            state["powerLimitW"] = json!(watts);
+        }
+        assert_eq!(state["powerLimitW"], 64.0, "V1 readback must not overwrite state");
+    }
+
+    #[test]
+    fn a380_w_power_at_raw_max_pair_writes_and_uses_v2() {
+        struct ScalarMock { sets: Vec<f64>, watts: f64 }
+        impl super::super::gpu_apply::ScalarBackend for ScalarMock {
+            fn set_scalar(&mut self, control: super::super::gpu_apply::ScalarControl, igcl_value: f64) -> u32 {
+                assert_eq!(control, super::super::gpu_apply::ScalarControl::PowerLimit);
+                self.sets.push(igcl_value);
+                self.watts = igcl_value / 1000.0;
+                0
+            }
+            fn get_scalar(&mut self, _control: super::super::gpu_apply::ScalarControl) -> Result<f64, u32> {
+                Ok(self.watts * 1000.0)
+            }
+        }
+        let mut scalar = ScalarMock { sets: Vec::new(), watts: 30.0 };
+        let caps = json!({"controls": {"powerLimit": true}, "ranges": {"powerLimitW": {"min": 21.0, "max": 43.0, "step": 1.0, "units": "W"}}});
+        let units = super::super::gpu_apply::ScalarUnits { power_limit: 10, ..Default::default() };
+        let mut igcl = A380V2PowerIo { backend: &mut scalar, units, caps: &caps };
+        let mut sysman = A380PairMock::enabled(30.0, 30.0);
+        let result = apply_store(&mut sysman, 43.0, &mut igcl);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(sysman.sets, vec![(43.0, 43.0, 28000)]);
+        assert_eq!(scalar.sets, vec![43_000.0], "at raw max uses the V2 setter");
+    }
+
+    #[test]
+    fn a380_w_power_every_44_through_75_writes_the_exact_pair_on_the_correct_route() {
+        let raw = json!({"units": "W", "min": 21.0, "max": 64.0, "step": 1.0, "default": 43.0});
+        for watts in 44..=75 {
+            let watts = f64::from(watts);
+            assert_eq!(a380_should_apply_w_pair("advanced", &raw, watts), Ok(true));
+            let route = a380_accepted_w_route(Some("0x000056a5"), "advanced", true, Some(&raw), watts).unwrap();
+            let mut sysman = A380PairMock::enabled(64.0, 43.0);
+            match route {
+                super::super::apply_gates::A380PowerRoute::DriverStore => {
+                    assert!(watts <= 64.0);
+                    let mut igcl = A380IgclMock { power_w: 64.0, writes: Vec::new(), stick: true, reads: Vec::new() };
+                    assert_eq!(apply_store(&mut sysman, watts, &mut igcl)["ok"], true);
+                    assert_eq!(igcl.writes, vec![watts]);
+                }
+                super::super::apply_gates::A380PowerRoute::LegacyV1 { .. } => {
+                    assert!(watts > 64.0);
+                    let mut igcl = V1OutOfRange { writes: Vec::new() };
+                    assert_eq!(apply_v1(&mut sysman, watts, &mut igcl, 64.0)["ok"], true);
+                    assert_eq!(igcl.writes, vec![watts * 1000.0]);
+                }
+                _ => panic!("A380 W request must select a companion route"),
+            }
+            assert_eq!(sysman.sets, vec![(watts, watts, 28000)]);
+            assert_eq!((sysman.limits.sustained_w, sysman.limits.burst_w), (watts, watts));
+        }
+    }
+
+    #[test]
+    fn a380_w_power_pair_starts_above_the_runtime_stock_default() {
+        let raw = json!({"units":"W", "min":21.0, "max":64.0, "step":1.0, "default":43.0});
+        for watts in [42.0, 43.0] {
+            assert_eq!(a380_should_apply_w_pair("advanced", &raw, watts), Ok(false));
+            let mut sysman = A380PairMock::enabled(64.0, 43.0);
+            let mut igcl = A380IgclMock { power_w: 64.0, writes: Vec::new(), stick: true, reads: Vec::new() };
+            if a380_should_apply_w_pair("advanced", &raw, watts).unwrap() {
+                let _ = apply_store(&mut sysman, watts, &mut igcl);
+            } else {
+                let _ = igcl.write_power(watts);
+            }
+            assert!(sysman.sets.is_empty(), "stock-or-lower leaves the Sysman pair alone");
+            assert_eq!(igcl.writes, vec![watts], "stock-or-lower retains the V2 scalar write");
+        }
+        for watts in [44.0, 64.0, 65.0, 75.0] {
+            assert_eq!(a380_should_apply_w_pair("advanced", &raw, watts), Ok(true));
+        }
+        let other_stock = json!({"default":50.0});
+        assert_eq!(a380_should_apply_w_pair("advanced", &other_stock, 44.0), Ok(false));
+        for raw in [json!({}), json!({"default":null}), json!({"default":0.0})] {
+            assert!(a380_should_apply_w_pair("advanced", &raw, 44.0).is_err());
+        }
+    }
+
+    #[test]
+    fn a380_w_power_pair_is_advanced_only_even_when_profile_gate_is_advanced() {
+        let raw = json!({"units":"W", "min":21.0, "max":64.0, "step":1.0, "default":43.0});
+        for watts in [44.0, 64.0, 65.0, 75.0] {
+            assert_eq!(a380_should_apply_w_pair("advanced", &raw, watts), Ok(true));
+            assert_eq!(a380_should_apply_w_pair("stock", &raw, watts), Ok(false));
+            let mut sysman = A380PairMock::enabled(64.0, 43.0);
+            let mut igcl = A380IgclMock { power_w: 64.0, writes: Vec::new(), stick: true, reads: Vec::new() };
+            let route = super::super::apply_gates::a380_power_exception_route(
+                Some("0x000056a5"), "stock", true, Some(true), Some(&raw), watts,
+            );
+            if matches!(route, Ok(super::super::apply_gates::A380PowerRoute::DriverStore)) {
+                if a380_should_apply_w_pair("stock", &raw, watts).unwrap() {
+                    let _ = apply_store(&mut sysman, watts, &mut igcl);
+                } else {
+                    let _ = igcl.write_power(watts);
+                }
+                assert_eq!(igcl.writes, vec![watts]);
+            } else {
+                assert!(route.is_err(), "stock-mode above-raw-max requests remain refused");
+                assert!(igcl.writes.is_empty());
+            }
+            assert!(sysman.sets.is_empty(), "stock mode never uses the pair companion");
+        }
+        assert_eq!(a380_should_apply_w_pair("advanced", &raw, 43.0), Ok(false));
+        assert_eq!(a380_should_apply_w_pair("stock", &json!({}), 44.0), Ok(false),
+            "stock mode must not require the new companion's stock witness");
+    }
+
+    #[test]
+    fn a380_w_power_v2_burst_left_at_stock_is_not_ok() {
+        let mut sysman = A380PairMock::enabled(30.0, 30.0);
+        let before = sysman.limits;
+        let landed = super::super::sysman_power::PowerLimits { sustained_w: 43.0, burst_w: 43.0, ..before };
+        let burst_stock = super::super::sysman_power::PowerLimits { sustained_w: 43.0, burst_w: 30.0, ..before };
+        sysman.reads.extend([Ok(before), Ok(before), Ok(before), Ok(landed), Ok(burst_stock)]);
+        let mut igcl = A380IgclMock { power_w: 43.0, writes: Vec::new(), stick: true, reads: Vec::new() };
+        let result = apply_store(&mut sysman, 43.0, &mut igcl);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(igcl.writes, vec![43.0], "burst mismatch does not re-apply IGCL");
+        assert!(result["message"].as_str().unwrap().contains("PL1/PL2"));
+    }
+
+    #[test]
+    fn a380_w_power_v2_scalar_mismatch_keeps_pair_success_and_actual_driver() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let mut igcl = A380IgclMock { power_w: 64.0, writes: Vec::new(), stick: false, reads: Vec::new() };
+        let result = apply_store(&mut sysman, 60.0, &mut igcl);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["readBackEqual"], false);
+        assert_eq!(result["pairVerified"], true);
+        assert_eq!(result["message"], "PL1 and PL2 set to 60 W; the driver scalar still reports 64 W.");
+        assert_eq!(a380_state_power_watts(&result), Some(64.0));
+        assert_eq!(igcl.writes, vec![60.0], "V2 is written once");
+        assert_eq!(sysman.sets, vec![(60.0, 60.0, 28000)]);
+        assert_eq!((sysman.limits.sustained_w, sysman.limits.burst_w), (60.0, 60.0));
+        let applied = json!({"ok": true, "perControl": {"powerLimitW": result.clone()}});
+        let mut finalized = super::super::gpu_apply::finalize_apply_result(applied);
+        reattach_a380_power_message(&mut finalized, &result);
+        assert_eq!(finalized["perControl"]["powerLimitW"]["ok"], true, "Applied uses ok");
+        assert_eq!(finalized["perControl"]["powerLimitW"]["message"], result["message"]);
+    }
+
+    #[test]
+    fn a380_w_power_v2_unreadable_scalar_does_not_invent_driver_watts() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let mut igcl = A380IgclMock {
+            power_w: 64.0, writes: Vec::new(), stick: false, reads: vec![Err("unavailable".into())],
+        };
+        let result = apply_store(&mut sysman, 60.0, &mut igcl);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(a380_state_power_watts(&result), None);
+        assert_eq!(igcl.writes, vec![60.0]);
+        let applied = json!({"ok": true, "perControl": {"powerLimitW": result.clone()}});
+        let mut finalized = super::super::gpu_apply::finalize_apply_result(applied);
+        reattach_a380_power_message(&mut finalized, &result);
+        assert_eq!(finalized["perControl"]["powerLimitW"]["ok"], true);
+    }
+
+    #[test]
+    fn a380_w_power_disabled_unreadable_or_unrestorable_sysman_refuses_before_igcl() {
+        let mut igcl = A380IgclMock { power_w: 64.0, writes: Vec::new(), stick: true, reads: Vec::new() };
+        let mut disabled = A380PairMock::enabled(64.0, 43.0);
+        disabled.limits.burst_enabled = 0;
+        let result = apply_v1(&mut disabled, 75.0, &mut igcl, 64.0);
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["message"].as_str().unwrap().contains("burstW"));
+        assert!(result["message"].as_str().unwrap().contains("no write was sent"));
+        assert!(disabled.sets.is_empty());
+        assert!(igcl.writes.is_empty());
+
+        let mut unreadable = A380PairMock::enabled(64.0, 43.0);
+        unreadable.reads.push_back(Err(0x7800_0009));
+        let result = apply_v1(&mut unreadable, 75.0, &mut igcl, 64.0);
+        assert!(result["message"].as_str().unwrap().contains("sustainedW"));
+        assert!(result["message"].as_str().unwrap().contains("no write was sent"));
+        assert!(unreadable.sets.is_empty());
+        assert!(igcl.writes.is_empty());
+
+        let mut unrestorable = A380PairMock::enabled(64.0, 43.0);
+        unrestorable.limits.interval_ms = 0;
+        let result = apply_v1(&mut unrestorable, 75.0, &mut igcl, 64.0);
+        assert!(result["message"].as_str().unwrap().contains("intervalMs"));
+        assert!(result["message"].as_str().unwrap().contains("no write was sent"));
+        assert!(unrestorable.sets.is_empty());
+        assert!(igcl.writes.is_empty());
+    }
+
+    struct V1OutOfRange {
+        writes: Vec<f64>,
+    }
+    impl A380IgclIo for V1OutOfRange {
+        fn write_power(&mut self, watts: f64) -> Value {
+            self.writes.push(watts * 1000.0);
+            json!({"ok": false, "errorCode": "out-of-range", "readBackEqual": false, "message": "out-of-range"})
+        }
+        fn read_power(&mut self) -> Result<f64, String> { Ok(64.0) }
+    }
+
+    #[test]
+    fn a380_w_power_75_pair_holds_when_v1_is_out_of_range() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let mut igcl = V1OutOfRange { writes: Vec::new() };
+        let result = apply_v1(&mut sysman, 75.0, &mut igcl, 64.0);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(igcl.writes, vec![75_000.0], "exactly one V1 call");
+        assert_eq!(sysman.sets, vec![(75.0, 75.0, 28000)], "pair is not rolled back");
+        assert_eq!(result["driverPowerW"], 64.0);
+        assert_eq!(a380_state_power_watts(&result), Some(64.0), "Driver stays the V2 getter");
+        assert_ne!(a380_state_power_watts(&result), Some(75.0));
+        assert_eq!(result["message"], "PL1 and PL2 set to 75 W; the driver scalar still reports 64 W.");
+        let applied = json!({"ok": true, "perControl": {"powerLimitW": result.clone()}});
+        let mut finalized = super::super::gpu_apply::finalize_apply_result(applied);
+        reattach_a380_power_message(&mut finalized, &result);
+        assert_eq!(finalized["perControl"]["powerLimitW"]["ok"], true);
+        assert_eq!(finalized["perControl"]["powerLimitW"]["message"], result["message"]);
+    }
+
+    #[test]
+    fn a380_w_power_65_pair_holds_when_driver_scalar_stays_64() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let mut igcl = V1OutOfRange { writes: Vec::new() };
+        let result = apply_v1(&mut sysman, 65.0, &mut igcl, 64.0);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(igcl.writes, vec![65_000.0]);
+        assert_eq!(sysman.sets.len(), 1);
+        assert_eq!(a380_state_power_watts(&result), Some(64.0));
+        assert_eq!(result["message"], "PL1 and PL2 set to 65 W; the driver scalar still reports 64 W.");
+    }
+
+    #[test]
+    fn a380_w_power_v1_drop_of_sustained_reapplies_the_pair_once() {
+        let mut sysman = A380PairMock::enabled(64.0, 43.0);
+        let before = sysman.limits;
+        let landed = super::super::sysman_power::PowerLimits { sustained_w: 75.0, burst_w: 75.0, ..before };
+        let dropped = super::super::sysman_power::PowerLimits { sustained_w: 64.0, burst_w: 75.0, ..before };
+        // preflight, pair before/recheck/verify, then the post-V1 re-read.
+        sysman.reads.extend([Ok(before), Ok(before), Ok(before), Ok(landed), Ok(dropped)]);
+        let mut igcl = V1OutOfRange { writes: Vec::new() };
+        let result = apply_v1(&mut sysman, 75.0, &mut igcl, 64.0);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(igcl.writes, vec![75_000.0], "no second V1 write");
+        assert_eq!(sysman.sets.len(), 2, "one pair re-apply after V1 moved sustained: {:?}", sysman.sets);
+        assert_eq!(sysman.sets[1], (75.0, 75.0, 28000));
+        assert_eq!((sysman.limits.sustained_w, sysman.limits.burst_w), (75.0, 75.0));
+        assert_eq!(a380_state_power_watts(&result), Some(64.0));
+    }
+
+    #[test]
+    fn a380_w_power_above_75_percent_and_non_a380_do_not_select_the_pair_path() {
+        let raw = json!({"units": "W", "min": 21.0, "max": 64.0, "step": 1.0});
+        assert!(a380_accepted_w_route(Some("0x000056a5"), "advanced", true, Some(&raw), 76.0).is_none());
+        let percent = json!({"units": "%", "min": 0.0, "max": 100.0, "step": 1.0});
+        assert!(a380_accepted_w_route(Some("0x000056a5"), "advanced", true, Some(&percent), 75.0).is_none());
+        assert!(a380_accepted_w_route(Some("0x000056a0"), "advanced", true, Some(&raw), 75.0).is_none());
+        assert!(matches!(
+            a380_accepted_w_route(Some("0x000056a5"), "advanced", true, Some(&raw), 75.0),
+            Some(super::super::apply_gates::A380PowerRoute::LegacyV1 { .. })
+        ));
+        assert!(matches!(
+            a380_accepted_w_route(Some("0x000056a5"), "advanced", true, Some(&raw), 64.0),
+            Some(super::super::apply_gates::A380PowerRoute::DriverStore)
+        ));
+        assert!(super::super::apply_gates::is_sysman_primary_power_request(
+            &json!({"powerLimitW": 320.0}),
+            Some(&json!({"powerLimitW": {"units": "W"}})),
+            true,
+        ));
+        assert!(!super::super::apply_gates::is_sysman_primary_power_request(
+            &json!({"powerLimitW": 75.0}),
+            Some(&json!({"powerLimitW": {"units": "W"}})),
+            true,
+        ));
+    }
+
+    #[test]
+    fn a380_stock_power_restore_keeps_independent_fields_and_chooses_v1_or_v2_once() {
+        let mut sysman = A380PairMock::enabled(64.0, 64.0);
+        let stock = super::super::tuning_recovery::A380StockPowerRestore {
+            sustained_w: 43.0, burst_w: 50.0, igcl_default_w: 43.0,
+        };
+        let mut routes = Vec::new();
+        restore_a380_stock_power_with(&mut sysman, 64.0, &stock, |route, watts| {
+            routes.push((watts, matches!(route, A380StockIgclRoute::DriverStore)));
+            Ok(())
+        }).unwrap();
+        assert_eq!(sysman.sets, vec![(43.0, 50.0, 28000)]);
+        assert_eq!(routes, vec![(43.0, true)], "at or below raw max uses V2 once");
+
+        let mut sysman = A380PairMock::enabled(64.0, 64.0);
+        let raised = super::super::tuning_recovery::A380StockPowerRestore {
+            sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 75.0,
+        };
+        let mut routes = Vec::new();
+        restore_a380_stock_power_with(&mut sysman, 43.0, &raised, |route, watts| {
+            routes.push((watts, matches!(route, A380StockIgclRoute::LegacyV1)));
+            Ok(())
+        }).unwrap();
+        assert_eq!(routes, vec![(75.0, true)], "above raw max and within 75 W uses exact V1 once");
+        assert!(a380_stock_igcl_route(43.0, 76.0).is_err(), "above 75 W sends no extended power write");
+    }
+
+    #[test]
+    fn a380_stock_power_restores_pair_only_75_and_igcl_default() {
+        let mut sysman = A380PairMock::enabled(75.0, 75.0);
+        let stock = super::super::tuning_recovery::A380StockPowerRestore {
+            sustained_w: 64.0, burst_w: 43.0, igcl_default_w: 64.0,
+        };
+        let mut driver_writes = Vec::new();
+        restore_a380_stock_power_with(&mut sysman, 64.0, &stock, |route, watts| {
+            driver_writes.push((matches!(route, A380StockIgclRoute::DriverStore), watts));
+            Ok(())
+        }).unwrap();
+        assert_eq!(sysman.sets, vec![(64.0, 43.0, 28000)]);
+        assert_eq!(driver_writes, vec![(true, 64.0)]);
+        assert_eq!((sysman.limits.sustained_w, sysman.limits.burst_w), (64.0, 43.0));
+    }
+
+    #[test]
+    fn a380_stock_power_zero_bdf_v1_bind_refuses_before_any_setter() {
+        let rows = [(0x8086u32, 0x56a5, 0, 0, 0)];
+        assert!(a380_v0_rows_use_pci_fallback(&rows, 0x8086, 0x56a5), "every v0 BDF is 0,0,0");
+        let refused = a380_stock_v1_setter_index(
+            Ok((0, true)),
+            Err(super::super::legacy_igcl::A380IdentityRefusal {
+                stage: super::super::legacy_igcl::A380RefusalStage::V1Pci,
+                message: "unused".into(),
+            }),
+        ).expect_err("PCI fallback is not a setter index");
+        assert!(refused.contains("PCI-only fallback"));
+        assert!(refused.contains("no power write was sent"));
+        let mut sysman = A380PairMock::enabled(64.0, 64.0);
+        let stock = super::super::tuning_recovery::A380StockPowerRestore {
+            sustained_w: 43.0, burst_w: 43.0, igcl_default_w: 75.0,
+        };
+        let mut igcl_writes = 0usize;
+        let error = restore_a380_stock_power_if_v1_proved(
+            &mut sysman, 43.0, &stock, Some(Err(refused)), |_, _| { igcl_writes += 1; Ok(()) },
+        ).expect_err("refused V1 bind must not write");
+        assert!(error.contains("no power write was sent"), "{error}");
+        assert!(sysman.sets.is_empty(), "Sysman pair write must not run: {:?}", sysman.sets);
+        assert_eq!(igcl_writes, 0, "IGCL setter must not run");
+    }
+
+    #[test]
+    fn a380_w_power_apply_arm_removes_power_from_scalar_batch_and_legacy_targets() {
+        const SOURCE: &str = include_str!("services.rs");
+        let start = SOURCE.find("let mut a380_w_companion").expect("companion flag");
+        let end = SOURCE[start..].find("if has_lock && !lock_first").expect("apply arm end") + start;
+        let arm = &SOURCE[start..end];
+        assert!(arm.contains("legacy_targets.retain(|(key, _)| *key != \"powerLimitW\")"),
+            "companion must drop powerLimitW from legacy targets");
+        assert!(arm.contains("sysman_power_requested || a380_w_companion"),
+            "companion must drop powerLimitW from the scalar batch");
+        assert!(arm.contains("a380_should_apply_w_pair(&stored_mode, fresh_range, requested_w)"));
+        assert!(arm.contains("expected_identity.vendor == 0x8086 && expected_identity.device == 0x56a5"),
+            "the companion mode gate is confined to the A380");
+        assert_eq!(arm.matches("a380_w_companion = pair_above_stock").count(), 2,
+            "both V1 and V2 use the runtime stock threshold");
+    }
+
     #[test]
     fn panther_lake_waiver_accept_is_held_with_zero_setter_calls() {
         // PTL: held before the IGCL waiver setter and before the settings
@@ -5878,6 +8305,16 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let failed = gated_waiver_accept(false, || { calls += 1; Err("boom".to_owned()) }).unwrap_err();
         assert_eq!(failed, "boom");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn recovered_retest_channels_are_intercepted_only_by_the_native_host() {
+        let (_root, store) = fixture();
+        for channel in ["recovered-retest-status", "recovered-retest-start"] {
+            assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
+                ServiceContext { mock_mode: false, ..context(&store) }).is_none(),
+                "{channel} must not be intercepted in the service layer");
+        }
     }
 
     #[test]
@@ -6045,8 +8482,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         ];
         for channel in channels {
             assert!(invoke(channel, &encode_json(&json!([])).unwrap(),
-                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none(),
-                "{channel} must stay broker-owned in mock mode");
+                ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+                .expect("mock mode claims the channel").is_err(),
+                "{channel} must fail closed in mock mode");
         }
         let get = invoke("postprocess-sharpening:get", &encode_json(&json!([])).unwrap(), context(&store))
             .unwrap().unwrap();
@@ -6128,7 +8566,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let build = invoke("app:build-info", &json!({"t":"array","v":[]}), context(&store)).unwrap().unwrap();
         assert_eq!(decode(&build).unwrap().into_json().unwrap(), json!({"kind":"dev"}));
         assert!(invoke("driver-info", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock mode claims the channel").is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[{"t":"string","v":"https://github.com.evil.example/YamsSE/Arc-Power"}]}), context(&store)).unwrap().is_err());
         assert!(invoke("open-external", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
@@ -6289,7 +8728,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(latest["c:\\games\\game.exe"]["id"], "a");
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["game-session-list", "game-session-latest"] {
-            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).is_none(), "{channel} delegates in mock mode");
+            assert!(invoke(channel, &json!({"t":"array","v":[]}), mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6323,7 +8763,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(store.settings_store().load_settings_sync().unwrap().unwrap()["overlayPosition"], "top-left");
 
         // Mock mode keeps the compatibility service for every channel.
-        for channel in CHANNELS { assert!(invoke(channel, &list_args, mock).is_none(), "{channel} delegates in mock mode"); }
+        for channel in CHANNELS {
+            assert!(invoke(channel, &list_args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
+        }
 
         // Direct special-number and bigint values in fields with known JS
         // coercions are handled natively. A top-level null keeps its TypeError.
@@ -6393,7 +8836,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for patch in [json!({"theme":"light"}), json!({"startWithWindows":true}), json!({"arcSleep":{"idleEnabled":true}})] {
             let args = encode_json(&json!([patch])).unwrap();
-            assert!(invoke("profiles-settings-save", &args, mock).is_none(), "mock mode delegates");
+            assert!(invoke("profiles-settings-save", &args, mock).expect("mock mode claims the channel").is_err(),
+                "mock mode fails closed");
         }
         // Every React-owned key, and every mixed patch, delegates the WHOLE
         // patch before the settings file is read or written.
@@ -6446,14 +8890,15 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
             "format": "arc-power-profile-transfer", "schemaVersion": 1, "profiles": [],
         }]))
         .unwrap();
+        // profiles-save is store-only and stays native in mock mode.
         for (channel, args) in [
             ("profiles-export", &export_args),
-            ("profiles-save", &save_args),
             ("profiles-update-settings", &update_mock_args),
             ("profiles-delete", &delete_args),
             ("profiles-import", &import_args),
         ] {
-            assert!(invoke(channel, args, mock).is_none(), "{channel}");
+            assert!(invoke(channel, args, mock).expect("mock mode claims the channel").is_err(),
+                "{channel} fails closed in mock mode");
         }
         let saved = invoke("profiles-save", &save_args, context(&store))
             .unwrap()
@@ -6812,14 +9257,17 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([null])).unwrap();
         let set = encode_json(&json!(["stock", null, null, "advanced"])).unwrap();
-        assert!(invoke("oc-mode-get", &get, mock).is_none());
-        assert!(invoke("oc-mode-set", &set, mock).is_none());
-        // Nothing native ran: the store still holds the fixture's mode.
-        let untouched = native_json(&store, "load-settings", json!([])).unwrap();
-        assert_eq!(untouched["ocMode"], "advanced");
-        // The real host still claims both channels and persists the write.
-        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        let read = invoke("oc-mode-get", &get, mock).expect("mock owns the read").unwrap();
         assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "advanced");
+        let written = invoke("oc-mode-set", &set, mock).expect("mock owns the write").unwrap();
+        assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
+        // The no-id form owns the scalar fallback, exactly like the JS mock.
+        let saved = native_json(&store, "load-settings", json!([])).unwrap();
+        assert_eq!(saved["ocMode"], "stock");
+        // The real host still claims both channels and persists the write.
+        // The mock above already persisted the scalar, so the host reads stock.
+        let read = invoke("oc-mode-get", &get, context(&store)).unwrap().unwrap();
+        assert_eq!(decode(&read).unwrap().into_json().unwrap()["ocMode"], "stock");
         let written = invoke("oc-mode-set", &set, context(&store)).unwrap().unwrap();
         assert_eq!(decode(&written).unwrap().into_json().unwrap()["ocMode"], "stock");
         let saved = native_json(&store, "load-settings", json!([])).unwrap();
@@ -6827,24 +9275,31 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn list_devices_proxies_in_mock_mode() {
+    fn list_devices_is_mock_owned_in_mock_mode() {
         let (root, store) = fixture();
-        assert!(invoke("list-devices", &json!({"t":"array","v":[]}),
-            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store }).is_none());
+        let reply = invoke("list-devices", &json!({"t":"array","v":[]}),
+            ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store })
+            .expect("mock owns list-devices").unwrap();
+        let devices = decode(&reply).unwrap().into_json().unwrap();
+        assert!(devices.as_array().is_some_and(|rows| !rows.is_empty()));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn device_selection_channels_proxy_in_mock_mode() {
         let (root, store) = fixture();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
+        // device-set is mock-owned (it persists the selection); the other
+        // selection channels have no mock implementation and fail closed.
+        assert!(invoke("device-set", &encode_json(&json!([0])).unwrap(), mock)
+            .expect("mock owns device-set").is_ok());
         for (channel, payload) in [
             ("device-preferred-get", json!([])),
-            ("device-set", json!([0])),
             ("device-selection-generation-get", json!([])),
             ("device-selection-request", json!(["pci:gpu"])),
             ("device-selection-push", json!([{"deviceId": 0, "deviceKey": null, "caps": {}, "state": {}}])),
         ] {
-            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock).is_none(), "{channel}");
+            assert!(invoke(channel, &encode_json(&payload).unwrap(), mock)
+                .expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6853,8 +9308,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let encoded = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("get-capabilities", &encoded, mock).is_none());
-        assert!(invoke("get-current-settings", &encoded, mock).is_none());
+        assert!(invoke("get-capabilities", &encoded, mock).expect("mock owns caps").is_ok());
+        assert!(invoke("get-current-settings", &encoded, mock).expect("mock owns state").is_ok());
         assert!(invoke("get-capabilities", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         assert!(invoke("get-current-settings", &json!({"t":"array","v":[-1]}), context(&store)).unwrap().is_err());
         assert_eq!(device_id_arg("test", &encoded).unwrap(), 0);
@@ -6888,8 +9343,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let (root, store) = fixture();
         let args = encode_json(&json!([0])).unwrap();
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("waiver-get", &args, mock).is_none());
-        assert!(invoke("waiver-accept", &args, mock).is_none());
+        assert!(invoke("waiver-get", &args, mock).expect("mock owns the read").is_ok());
+        assert!(invoke("waiver-accept", &args, mock).expect("mock owns the write").is_ok());
         assert!(invoke("waiver-get", &json!({"t":"array","v":[]}), context(&store)).unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7236,6 +9691,45 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     }
 
     #[test]
+    fn native_apply_payload_admits_the_runner_lease_option() {
+        let key = "pci:0x00008086:0x0000e20b@3:0.0";
+        let expected = apply_target(key, 3);
+        let lease = json!({"runId": "run-7", "generation": 3});
+        // The renderer shape Auto Tuning sends: [deviceId, patch,
+        // {expectedTarget, runnerLease}].
+        let renderer = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert_eq!(native_apply_payload(&renderer).unwrap().unwrap().device_id, 0,
+            "the runner lease is admitted beside the target proof");
+        // The lease composes with the supervised-apply opt-in.
+        let with_stress = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "stressTest": true, "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&with_stress).unwrap().is_some());
+        // The lease is admitted by presence: a malformed one reaches the
+        // mediation refusal instead of taking the broker route as if absent.
+        let malformed = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": {"runId": "run-7"}}])).unwrap();
+        assert!(native_apply_payload(&malformed).unwrap().is_some());
+        // A future option still declines, even beside a lease.
+        let unknown = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone(), "futureOption": true}])).unwrap();
+        assert!(native_apply_payload(&unknown).unwrap().is_none());
+        // A lease alone is never the target proof.
+        let lease_only = encode_json(&json!([0, {"gpuFreqOffsetMhz": 25},
+            {"runnerLease": lease.clone()}])).unwrap();
+        assert!(native_apply_payload(&lease_only).unwrap().is_none());
+        // The leased-temperature shape mirrors Direct.
+        let leased_temperature = encode_json(&json!([0, {"tempLimitC": 90},
+            {"expectedTarget": expected.clone(), "runnerLease": lease.clone()}])).unwrap();
+        assert!(native_temperature_apply_candidate(&leased_temperature).unwrap().is_some(),
+            "a leased single-temperature apply admits the runner lease");
+        // Profiles stay strict: the Profiles page sends no lease.
+        let profile = encode_json(&json!([0, {"powerLimitW": 200},
+            {"profileApply": true, "expectedTarget": expected, "runnerLease": lease}])).unwrap();
+        assert!(native_apply_payload(&profile).unwrap().is_none());
+    }
+
+    #[test]
     fn profile_apply_stays_brokered_after_physical_target_proof_validation() {
         let missing = encode_json(&json!([0, {"powerLimitW": 200}])).unwrap();
         assert!(native_apply_payload(&missing).unwrap().is_none(), "absent proof delegates");
@@ -7281,6 +9775,328 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert!(native_apply_payload(&bad_baseline).unwrap().is_none());
     }
 
+    #[test]
+    fn manual_adaptive_normalization_is_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Explicit true on a direct manual apply parses natively.
+        let adaptive = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": true}));
+        assert!(native_apply_payload(&adaptive).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&adaptive), None);
+        // With a baseline the flag is VF metadata, not a mixed-control apply.
+        let based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&based), None);
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveAdaptiveNormalization": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&mixed).unwrap().contains("VF curve separately"));
+        // Invalid values still parse on the direct shape; vf_apply treats
+        // anything but Bool(true) as strict, never as adaptive.
+        let invalid = direct(json!({"vfCurve": curve, "vfCurveAdaptiveNormalization": "true"}));
+        assert!(native_apply_payload(&invalid).unwrap().is_some());
+
+        // The same key on a saved profile never reaches the native profile
+        // path (no profile bleed): it stays broker-owned.
+        let profile = encode_json(&json!([0,
+            {"vfCurve": curve, "vfCurveAdaptiveNormalization": true},
+            {"profileApply": true, "expectedTarget": expected}])).unwrap();
+        assert!(native_profile_apply_candidate(&profile).unwrap().is_none());
+
+        // The options gate itself: direct + explicit true + not search.
+        let settings = json!({"vfCurveAdaptiveNormalization": true});
+        assert!(vf_manual_adaptive_normalization(&settings, false, false));
+        assert!(!vf_manual_adaptive_normalization(&settings, true, false), "profile bleed");
+        assert!(!vf_manual_adaptive_normalization(&settings, false, true), "search bleed");
+        assert!(!vf_manual_adaptive_normalization(&json!({}), false, false), "absent is strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": 1}), false, false), "invalid is strict");
+    }
+
+    #[test]
+    fn manual_strict_and_restore_markers_are_direct_only_and_explicit() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        let profile = |settings: Value| {
+            encode_json(&json!([0, settings,
+                {"profileApply": true, "expectedTarget": expected.clone()}])).unwrap()
+        };
+
+        // Strict marker: parses direct, delegates on a saved profile, and
+        // as VF metadata it does not turn a baseline apply mixed.
+        let strict = direct(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_apply_payload(&strict).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict), None);
+        let strict_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveStrictNormalization": true,
+        }));
+        assert!(native_apply_payload(&strict_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&strict_based), None);
+        let strict_profile = profile(json!({"vfCurve": curve, "vfCurveStrictNormalization": true}));
+        assert!(native_profile_apply_candidate(&strict_profile).unwrap().is_none(),
+            "a saved profile can never enable strict");
+
+        // Restore marker: Bool(true) parses direct (alone or with a
+        // baseline, still isolated VF metadata); any other value and any
+        // profile shape delegate instead of being guessed.
+        let restore = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_apply_payload(&restore).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore), None);
+        let restore_based = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true,
+        }));
+        assert!(native_apply_payload(&restore_based).unwrap().is_some());
+        assert_eq!(native_direct_apply_decline_reason(&restore_based), None);
+        let restore_mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveRestoreWrite": true, "powerLimitW": 150,
+        }));
+        assert!(native_direct_apply_decline_reason(&restore_mixed).unwrap().contains("VF curve separately"));
+        assert!(native_apply_payload(&restore_mixed).unwrap().is_none(),
+            "S4: a manual batch shape carrying restore delegates fail-closed, never native restore");
+        let restore_invalid = direct(json!({"vfCurve": curve, "vfCurveRestoreWrite": 1}));
+        assert!(native_apply_payload(&restore_invalid).unwrap().is_none());
+        let restore_profile = profile(json!({"vfCurve": curve, "vfCurveRestoreWrite": true}));
+        assert!(native_profile_apply_candidate(&restore_profile).unwrap().is_none(),
+            "a saved profile can never classify as restore");
+
+        // Classification gates themselves.
+        let strict_settings = json!({"vfCurveStrictNormalization": true});
+        assert!(vf_manual_strict_normalization(&strict_settings, false, false));
+        assert!(!vf_manual_strict_normalization(&strict_settings, true, false), "profile bleed");
+        assert!(!vf_manual_strict_normalization(&strict_settings, false, true), "search bleed");
+        assert!(!vf_manual_strict_normalization(&json!({}), false, false), "absent is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": 1}), false, false), "invalid is bounded");
+        assert!(!vf_manual_strict_normalization(
+            &json!({"vfCurveStrictNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore wins over strict");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveStrictNormalization": true}),
+            false, false), "strict strips adaptive");
+
+        // B1: restore authority is the native journal, never the direct
+        // marker/shape. Without journal authorization every marker
+        // shape fails closed; only a pending journal for THIS device
+        // whose captured target matches the requested curve authorizes.
+        let journal_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2000.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        let make_journal = |device_key: &str, phase: &str| crate::backend::auto_oc::Journal {
+            schema_version: 2, run_id: "run-1".into(), device_key: device_key.into(),
+            phase: phase.into(), attempt: 1, target_mhz: 0, last_verified_mhz: 0,
+            stock_power_limit: None, stock_temp_limit: None, stock_fan_mode: None,
+            started_at: "2026-12-14T00:00:00Z".into(), updated_at: "2026-12-14T00:00:00Z".into(),
+            stage: Some("manual".into()), target: None, stock_volt_offset_raw: None,
+            stock_freq_offset_mhz: None, stock_vram_freq_offset: None, vf: None,
+            stock_vf_curve: Some(journal_curve.clone()),
+            tdr_policy_override: false, tdr_policy: None,
+        };
+        let authorized = make_journal("gpu-a", "soaking");
+        let no_journal: Option<&crate::backend::auto_oc::Journal> = None;
+        let restore_settings = json!({"vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: the marker boolean alone is never proof");
+        let restore_exact = json!({"vfCurve": curve, "vfCurveRestoreWrite": true});
+        let restore_based_settings = json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&restore_exact, false, false, no_journal, None, "gpu-a"),
+            "B1: syntactically valid direct restore without journal authorization fails closed");
+        assert!(!vf_restore_normalization(&restore_based_settings, false, false, no_journal, None, "gpu-a"),
+            "B1: baseline shape alone is not authorization");
+        // B1 provenance: a renderer-writable journal alone never
+        // authorizes. The native-captured provenance record (device
+        // read at first journal write, first-capture-wins) must exist
+        // and match BOTH the journal target and the requested curve.
+        let stock_curve_points = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 1900.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2400.0 },
+        ];
+        let provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-a".into(), run_id: "run-1".into(), started_at: "2026-12-14T00:00:00Z".into(),
+            baseline_target_curve: journal_curve.clone(),
+            stock_target_curve: Some(stock_curve_points.clone()),
+            retired: false, capture_failed: false,
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), None, "gpu-a"),
+            "B1: pending matching journal WITHOUT native provenance fails closed (renderer-writable path)");
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "journal curve-leg shape with matching pending journal + provenance");
+        assert!(vf_restore_normalization(&restore_based_settings, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "validated baseline restore shape with matching pending journal + provenance");
+        let mutated_journal = make_journal("gpu-a", "soaking");
+        let mut mutated_journal = mutated_journal;
+        mutated_journal.stock_vf_curve = Some(vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ]);
+        let forged_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_request, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: a journal rewritten after capture cannot confer authority on a forged target");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&mutated_journal), Some(&provenance), "gpu-a"),
+            "B1: journal target mutated away from provenance fails closed");
+        // B1.3: schema-v1 journal (no stockVfCurve target at all) still
+        // authorizes against the native baseline obligation alone.
+        let mut v1_journal = authorized.clone();
+        v1_journal.stock_vf_curve = None;
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v1_journal), Some(&provenance), "gpu-a"),
+            "B1.3: schema-v1 journal + native baseline obligation authorizes");
+        // B1.3: schema-v2 journal records STOCK as its restore curve while
+        // the modal finally restores the distinct captured baseline.
+        // Both obligations are native; either requested target authorizes
+        // as long as the journal target matches its own obligation.
+        let mut v2_journal = authorized.clone();
+        v2_journal.stock_vf_curve = None;
+        v2_journal.vf = Some(crate::backend::auto_oc::VfJournal {
+            point_index: 1, point_voltage_v: 1.0, target_freq_mhz: 2400.0,
+            voltage_trial_mv: -10, step: 1,
+            stock_curve: stock_curve_points.clone(),
+            restore_curve: stock_curve_points.clone(),
+            verified_curve: stock_curve_points.clone(),
+        });
+        assert!(vf_restore_normalization(&restore_exact, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal (stock target) + baseline request authorize independently");
+        let stock_request = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":1900},{"voltageV":1.0,"freqMhz":2400}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&stock_request, false, false, Some(&v2_journal), Some(&provenance), "gpu-a"),
+            "B1.3: v2 journal + stock-obligation request authorizes");
+        let mut v2_forged = v2_journal.clone();
+        v2_forged.vf.as_mut().unwrap().restore_curve = vec![
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 0.8, freq_mhz: 2100.0 },
+            crate::backend::vf_curve::VfCurvePoint { voltage_v: 1.0, freq_mhz: 2500.0 },
+        ];
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&v2_forged), Some(&provenance), "gpu-a"),
+            "B1.3: a journal target matching NEITHER obligation fails closed");
+        let retired_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            retired: true, ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&retired_provenance), "gpu-a"),
+            "B1.1: retired provenance (completed run) never authorizes a replay");
+        let wrong_device_provenance = crate::backend::auto_oc_journal::RestoreProvenance {
+            device_key: "gpu-b".into(), ..provenance.clone()
+        };
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&authorized), Some(&wrong_device_provenance), "gpu-a"),
+            "B1: provenance for another device never authorizes");
+        let wrong_device = make_journal("gpu-b", "soaking");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&wrong_device), Some(&provenance), "gpu-a"),
+            "B1: a journal for another device never authorizes");
+        let completed = make_journal("gpu-a", "completed");
+        assert!(!vf_restore_normalization(&restore_exact, false, false, Some(&completed), Some(&provenance), "gpu-a"),
+            "B1: a completed journal is not a live restore authority");
+        let mismatched = json!({"vfCurve": [{"voltageV":0.8,"freqMhz":2100},{"voltageV":1.0,"freqMhz":2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&mismatched, false, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "B1: a target mismatching the journal capture fails closed");
+        assert!(!vf_restore_normalization(&restore_exact, true, false, Some(&authorized), Some(&provenance), "gpu-a"), "profile bleed");
+        assert!(!vf_restore_normalization(&restore_exact, false, true, Some(&authorized), Some(&provenance), "gpu-a"), "search bleed");
+        assert!(!vf_restore_normalization(&json!({}), false, false, Some(&authorized), Some(&provenance), "gpu-a"), "absent is not restore");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveAutoTuned": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "autotuned bleed");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveBaseline": curve, "vfCurveRestoreWrite": true, "powerLimitW": 150}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a manual batch shape carrying the marker fails closed even with a journal");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurve": curve, "vfCurveRestoreWrite": true, "vfCurveStrictNormalization": true}),
+            false, false, Some(&authorized), Some(&provenance), "gpu-a"), "B1: a crafted dual-marker payload fails closed, never restore");
+        assert!(vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), false, false, no_journal, None, "gpu-a"),
+            "the stock-reset leg classifies restore (core binds the target to a fresh STOCK read)");
+        assert!(!vf_restore_normalization(
+            &json!({"vfCurveResetToDefault": true}), true, false, Some(&authorized), Some(&provenance), "gpu-a"),
+            "a resolved saved-profile stock reset is a profile apply, never restore");
+        assert!(!vf_manual_adaptive_normalization(
+            &json!({"vfCurveAdaptiveNormalization": true, "vfCurveRestoreWrite": true}),
+            false, false), "restore strips adaptive");
+    }
+
+    #[test]
+    fn restore_admission_sequence_blocks_forgery_replay_and_survives_restart() {
+        // B1.1-B1.3 admission sequence against a real durable store:
+        // malformed rejection leaves no authority; genuine admission
+        // (journal write, then native capture) authorizes the baseline;
+        // a forged journal rewrite cannot confer authority; authority
+        // survives restart; completion tombstones it so replay fails.
+        let (root, store) = fixture();
+        let journal_store = store.auto_oc_journal();
+        let pt = |voltage_v: f64, freq_mhz: f64| crate::backend::vf_curve::VfCurvePoint { voltage_v, freq_mhz };
+        let baseline = vec![pt(0.8, 2000.0), pt(1.0, 2500.0)];
+        let stock = vec![pt(0.8, 1900.0), pt(1.0, 2400.0)];
+        let v1 = json!({"schemaVersion": 1, "runId": "run-9", "deviceKey": "gpu-a",
+            "phase": "soaking", "attempt": 1, "targetMhz": 0, "lastVerifiedMhz": 0,
+            "stockPowerLimit": null, "stockTempLimit": null, "stockFanMode": null,
+            "startedAt": "t0", "updatedAt": "t0"});
+        assert!(journal_store.write(&json!({"runId": "run-9"})).is_err(), "malformed record rejected");
+        assert!(journal_store.restore_provenance("gpu-a", "run-9", "t0").is_none(),
+            "rejected admission leaves no authority");
+        journal_store.write(&v1).unwrap();
+        journal_store.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        let journal = journal_store.read().unwrap().unwrap();
+        let provenance = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let baseline_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2000}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal), provenance.as_ref(), "gpu-a"),
+            "genuine admission authorizes the captured baseline (schema v1, no journal target)");
+        let mut forged = v1.clone();
+        forged["startedAt"] = json!("t-forged");
+        forged["updatedAt"] = json!("t-forged");
+        journal_store.write(&forged).unwrap();
+        let journal2 = journal_store.read().unwrap().unwrap();
+        let prov2 = journal_store.restore_provenance("gpu-a", "run-9", "t0");
+        let forged_req = json!({"vfCurve": [{"voltageV": 0.8, "freqMhz": 2100}, {"voltageV": 1.0, "freqMhz": 2500}], "vfCurveRestoreWrite": true});
+        assert!(!vf_restore_normalization(&forged_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "forged journal update (rebound start) cannot confer authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal2), prov2.as_ref(), "gpu-a"),
+            "journal target mutated away from both obligations fails closed");
+        drop(store);
+        let reopened = crate::backend::auto_oc_journal::AutoOcJournalStore::new(root.clone()).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| !p.retired),
+            "provenance survives restart");
+        reopened.write(&v1).unwrap();
+        let journal4 = reopened.read().unwrap().unwrap();
+        let prov4 = reopened.restore_provenance("gpu-a", "run-9", "t0");
+        assert!(vf_restore_normalization(&baseline_req, false, false, Some(&journal4), prov4.as_ref(), "gpu-a"),
+            "restarted genuine admission still authorizes");
+        reopened.clear_if_matches(&journal4).unwrap();
+        assert!(reopened.restore_provenance("gpu-a", "run-9", "t0").is_some_and(|p| p.retired),
+            "completion tombstones the provenance");
+        reopened.write(&v1).unwrap();
+        let journal5 = reopened.read().unwrap().unwrap();
+        let recaptured = reopened.capture_restore_provenance("gpu-a", "run-9", "t0", &baseline, Some(&stock)).unwrap();
+        assert!(recaptured.retired, "replayed retired ids cannot recapture authority");
+        assert!(!vf_restore_normalization(&baseline_req, false, false, Some(&journal5), Some(&recaptured), "gpu-a"),
+            "replayed retired run never re-authorizes");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_adaptive_search_flags_parse_direct_and_autotuned_direct_delegates() {
+        let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
+        let curve = json!([{"voltageV":0.8,"freqMhz":2000},{"voltageV":1.0,"freqMhz":2500}]);
+        let direct = |settings: Value| {
+            encode_json(&json!([0, settings, {"expectedTarget": expected.clone()}])).unwrap()
+        };
+        // Mixed adaptive+search on a direct payload parses natively; the
+        // handler strips adaptive in the search context (search wins).
+        let mixed = direct(json!({
+            "vfCurve": curve, "vfCurveBaseline": curve,
+            "vfCurveSearchAdmission": true, "vfCurveAdaptiveNormalization": true,
+        }));
+        assert!(native_apply_payload(&mixed).unwrap().is_some());
+        // vfCurveAutoTuned is not a Direct key: it delegate-fails-closed
+        // rather than reaching the native writer with ambiguous flags.
+        let autotuned_direct = direct(json!({
+            "vfCurve": curve, "vfCurveAdaptiveNormalization": true, "vfCurveAutoTuned": true,
+        }));
+        assert!(native_apply_payload(&autotuned_direct).unwrap().is_none());
+    }
     #[test]
     fn profile_candidate_parses_native_vf_profiles_and_delegates_unsupported_metadata() {
         let expected = apply_target("pci:0x00008086:0x0000e20b@3:0.0", 3);
@@ -7477,8 +10293,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
                 "temperature cache synchronization and apply serialization remain broker-owned");
             assert!(invoke("apply-settings", &encoded, context(&store)).is_none(),
                 "normal Tauri routing keeps temperature writes in the broker");
-            assert!(invoke("apply-settings", &encoded, mock).is_none(),
-                "mock apply behavior remains broker-owned");
+            let mock_reply = invoke("apply-settings", &encoded, mock).expect("mock owns apply");
+            assert!(mock_reply.is_ok(), "{mock_reply:?}");
         }
         let broker_profile = encode_json(&json!([0, {"tempLimitC": 100}, {
             "profileApply": true, "expectedTarget": expected,
@@ -7684,7 +10500,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let empty = json!({"t":"array","v":[]});
         for channel in ["stream-status", "stream-scenes", "stream-connect", "stream-disconnect", "stream-start", "stream-stop", "stream-duck", "stream-duck-restore"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7692,11 +10508,10 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     fn apply_settings_is_native_and_fails_closed_before_any_deferral() {
         let (root, store) = fixture();
         let empty = json!({"t":"array","v":[]});
-        // Mock sessions keep the compatibility broker route: that is the only
-        // ownership this channel still shares with an unported command.
+        // The native mock owns apply in mock mode; a payload without a device
+        // id is refused there exactly like the JS mock's assertValidDeviceId.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("apply-settings", &empty, mock).is_none(),
-            "mock runs stay broker-owned");
+        assert!(invoke("apply-settings", &empty, mock).expect("mock owns apply").is_err());
         // In a real run an absent renderer target proof no longer fails
         // closed; it delegates to the broker, which performs its own target
         // handling. Only a *present but malformed* proof refuses.
@@ -7711,7 +10526,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = json!({"t":"array","v":[]});
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         assert!(!root.join("driver-observations.json").exists(), "mock mode must not write the sidecar");
         for channel in ["driver-monitor-status", "driver-monitor-check"] {
@@ -7752,7 +10567,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-update-check", "intel-driver-library", "intel-driver-release",
             "intel-driver-download-status", "intel-driver-download-page-open"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -7787,7 +10602,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-download-start", "intel-driver-download-cancel",
             "intel-driver-download-delete", "intel-driver-install"] {
-            assert!(invoke(channel, &empty, mock).is_none(), "{channel}");
+            assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
             invoke(channel, &encode_json(&payload).unwrap(), context(&store)).unwrap().unwrap_err()
@@ -7811,9 +10626,9 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         // Mock runs remain Electron-owned. Supplying the new expected-key
         // argument must not enable native display reads in mock mode.
-        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).is_none());
-        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).is_none());
-        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).is_none());
+        assert!(invoke("display:get", &encode_json(&json!([0])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:get", &encode_json(&json!([0, "pci:gpu-a"])).unwrap(), mock).expect("mock owns display reads").is_ok());
+        assert!(invoke("display:apply", &encode_json(&json!([0, {}])).unwrap(), mock).expect("mock mode claims the channel").is_err());
         // The guard is irrelevant while the arm is absent, but it must not
         // admit an unelevated host either.
         assert!(!graphics_native_available(false, false));
@@ -10978,26 +13793,29 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let get = encode_json(&json!([0])).unwrap();
         let apply = encode_json(&json!([0, {"flipMode": "vsync-on"}])).unwrap();
-        assert!(invoke("graphics:get", &get, mock).is_none());
-        assert!(invoke("graphics:apply", &apply, mock).is_none());
+        assert!(invoke("graphics:get", &get, mock).expect("mock owns graphics reads").is_ok());
+        assert!(invoke("graphics:apply", &apply, mock).expect("mock mode claims the channel").is_err());
         // The Arc Sleep Base FPS Cap read rides the same guard and gate.
-        assert!(invoke("arc-sleep-base-cap-get", &get, mock).is_none());
+        assert!(invoke("arc-sleep-base-cap-get", &get, mock).expect("mock mode claims the channel").is_err());
         // Delegation must not create or touch any durable state.
         assert!(!root.join("settings.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn arc_sleep_state_get_is_absent_without_a_native_controller() {
+    fn arc_sleep_mock_idle_and_nonmock_without_controller() {
         let (root, store) = fixture();
         let empty = encode_json(&json!([])).unwrap();
-        // Mock runs keep Electron ownership.
+        // The isolated native mock explicitly reports a disabled policy.
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
-        assert!(invoke("arc-sleep-state-get", &empty, mock).is_none());
-        // Lib tests never install the process-wide controller, so the native arm
-        // must stay absent rather than answering a fabricated snapshot: Electron
-        // starts its controller in exactly this situation (mock, unelevated, or a
-        // failed install) and owns the channel.
+        let reply = invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&reply).unwrap().into_json().unwrap()["status"], "disabled");
+        let status = invoke("stability-run-status", &empty, mock).expect("mock mode claims the channel").unwrap();
+        assert_eq!(crate::backend::wire::decode(&status).unwrap().into_json().unwrap(), Value::Null);
+        let invalid = encode_json(&json!([42])).unwrap();
+        assert!(invoke("stability-run-status", &invalid, mock).expect("mock mode claims the channel").is_err());
+        // Lib tests never install the process-wide controller, so the non-mock
+        // native arm must stay absent rather than fabricating a live snapshot.
         assert!(invoke("arc-sleep-state-get", &empty, context(&store)).is_none());
         // The documented fallback shape still exists for the defensive path.
         assert_eq!(

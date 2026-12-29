@@ -1,6 +1,7 @@
 //! Native Tauri tray. Window/quit, profile quick actions, recording and overlay
 //! toggles route through the native host when it owns them, with the
 //! compatibility service retained for delegated and mock operations.
+use arc_power_tauri::backend::settings::DEFAULT_THEME;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -279,6 +280,10 @@ fn load_store_value(store: &arc_power_tauri::backend::native_store::NativeStore,
     wire::decode(&reply).ok()?.into_json().ok()
 }
 
+/// Tray content theme. A present string is the raw stored id; missing or
+/// non-string values use the stock theme. This path does not validate.
+pub(crate) fn tray_theme(settings: &Value) -> &str { settings.get("theme").and_then(Value::as_str).unwrap_or(DEFAULT_THEME) }
+
 /// The exact content the custom tray menu renders. Kept beside build_menu so
 /// the native fallback and the custom menu read the same store snapshot.
 pub fn tray_menu_content(store: &arc_power_tauri::backend::native_store::NativeStore) -> Value {
@@ -286,7 +291,7 @@ pub fn tray_menu_content(store: &arc_power_tauri::backend::native_store::NativeS
     let profiles = load_store_value(store, "load-profiles").unwrap_or_else(|| json!([]));
     let quick = quick_profiles(&profiles, &settings);
     json!({
-        "theme": settings.get("theme").and_then(Value::as_str).unwrap_or("dark"),
+        "theme": tray_theme(&settings),
         "profiles": quick.iter().map(|profile| json!({
             "id": profile.id,
             "label": profile.label,
@@ -544,5 +549,19 @@ mod tests {
         assert_eq!(status_from_recording_state(&json!({"activeModes":{"video":true},"instantReplaySave":{"status":"saving"}})), "saving");
         assert_eq!(status_from_recording_state(&json!({"activeModes":{"video":true},"instantReplaySave":{"status":"error"}})), "error");
         assert_eq!(status_label("recording"), "Recording");
+    }
+
+    #[test]
+    fn tray_theme_keeps_a_stored_string_and_falls_back_to_classic() {
+        assert_eq!(tray_theme(&json!({})), "classic");
+        assert_eq!(tray_theme(&json!(null)), "classic");
+        assert_eq!(tray_theme(&json!({"theme": null})), "classic");
+        assert_eq!(tray_theme(&json!({"theme": 42})), "classic");
+        assert_eq!(tray_theme(&json!({"theme": true})), "classic");
+        assert_eq!(tray_theme(&json!({"theme": {"id": "dark"}})), "classic");
+        for theme in ["classic", "dark", "midnight", "light", "red", "yellow"] {
+            assert_eq!(tray_theme(&json!({"theme": theme})), theme, "{theme}");
+        }
+        assert_eq!(tray_theme(&json!({"theme": "Dark"})), "Dark");
     }
 }

@@ -72,7 +72,7 @@ export const REG_NOT_FOUND = 1;
  */
 
 // Shared with the native Rust catalog reader and included by Electron packaging.
-export const REGISTRY_CATALOG = JSON.parse(readFileSync(fileURLToPath(new URL('./registry-catalog.json', import.meta.url)), 'utf8'));
+export const REGISTRY_CATALOG = JSON.parse(readFileSync(fileURLToPath(new URL('../shared/registry-catalog.json', import.meta.url)), 'utf8'));
 
 // ---------------------------------------------------------------------------
 // Pure parsers (unit-testable, no process calls)

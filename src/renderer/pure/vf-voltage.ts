@@ -60,7 +60,13 @@ export function vfStockVoltageAtMv(stock: readonly VfCurvePoint[], freqMhz: numb
   return value === null ? null : Math.round(value * 1000);
 }
 
-/** Derived dV = v_stock(f_ref) - v_curve(f_ref), in whole mV (negative = less). */
+/**
+ * Derived dV = v_stock(f_ref) - v_curve(f_ref), in whole mV. POSITIVE means the
+ * curve sits BELOW stock at the reference clock (an undervolt reduction) - the
+ * sign the Undervolt walk compares against its positive mV targets - and a
+ * negative value means the curve sits above stock. User-facing Undervolt copy
+ * negates it (see compareUvResult and tuningFinishedUndervolt).
+ */
 export function vfDerivedVoltageDeltaMv(
   stock: readonly VfCurvePoint[],
   curve: readonly VfCurvePoint[],

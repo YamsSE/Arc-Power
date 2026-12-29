@@ -4,7 +4,7 @@ export const TAURI_ROLE_CHANNELS = Object.freeze({
   overlay: ['list-devices', 'device-get', 'device-preferred-get', 'sysinfo:get', 'display:get', 'fps-poll', 'overlay-telemetry-start', 'overlay-resize'],
   'advanced-overlay': [
     'advanced-overlay:close', 'list-devices', 'device-get', 'device-preferred-get', 'device-selection-request',
-    'get-capabilities', 'get-current-settings', 'telemetry-latest', 'advanced-mode-accepted-get',
+    'get-capabilities', 'get-current-settings', 'health', 'telemetry-latest', 'advanced-mode-accepted-get',
     'advanced-mode-accepted-set', 'oc-mode-set', 'apply-settings', 'voltage-offset:read', 'waiver-accept',
     'graphics:get', 'graphics:apply', 'recording-settings-get', 'recording-settings-save', 'recording-status',
     'recording-capture-targets', 'profiles-list', 'profiles-settings-save', 'recording-start',

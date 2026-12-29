@@ -1,0 +1,49 @@
+{
+  "supported": {
+    "frameGen": true,
+    "flipModes": true,
+    "frameLimit": true,
+    "lowLatency": true,
+    "sharpening": false,
+    "prebuiltShaderDownload": true
+  },
+  "supportedOptions": {
+    "frameGen": [
+      "app-choice",
+      "2x",
+      "3x",
+      "4x"
+    ],
+    "flipModes": [
+      "application-default",
+      "vsync-on",
+      "vsync-off",
+      "smooth-sync",
+      "smart-vsync"
+    ],
+    "lowLatency": [
+      "off",
+      "on"
+    ]
+  },
+  "frameLimitRange": {
+    "min": 30,
+    "max": 300,
+    "step": 1,
+    "default": 60
+  },
+  "sharpeningRange": null,
+  "sharpeningReason": "The mock driver does not expose sharpening.",
+  "sharpeningPerAppSupport": false,
+  "sharpeningLiveChange": false,
+  "values": {
+    "frameGenOverride": "app-choice",
+    "flipMode": "application-default",
+    "frameLimit": {
+      "enabled": false,
+      "value": 60
+    },
+    "lowLatency": "off",
+    "sharpening": null
+  }
+}

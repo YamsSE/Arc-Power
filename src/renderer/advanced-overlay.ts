@@ -41,9 +41,12 @@ import { api } from './ipc.ts';
 import { toast } from './components/toast.ts';
 import { buildDropdown, closeDropdownMenus, type DropdownElement } from './components/dropdown.ts';
 import { ensureWaiver } from './components/waiver-dialog.ts';
+import { buildDeviceSelect } from './components/device-select.ts';
+import { paintOcChip } from './components/paint-oc-chip.ts';
+import { pageHero } from './components/page-hero.ts';
 import { Store } from './router.ts';
 import type { PageContext } from './router.ts';
-import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingResolution, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
+import type { Capabilities, DeviceInfo, DeviceState, GraphicsSettings, GraphicsState, OcMode, RecordingCaptureTarget, RecordingCaptureTargets, RecordingEngineState, RecordingSettings, RecordingSettingsPatch, StreamScene, StreamStatus, TelemetrySample, VoltageOffsetRead } from './types.ts';
 import {
   snapToRange,
   normalizedPosition,
@@ -65,13 +68,12 @@ import {
   normalizeDeviceKey,
   resolveBootDevice,
   resolveSelectionDevice,
-  showDeviceSelector,
-  deviceSelectorOptions,
   telemetryMatchesSelection,
 } from './pure/device.ts';
 import { chipState } from './pure/chip.ts';
 import { gpuApplyTargetOptions } from './pure/gpu-apply-target.ts';
 import { renderFanEditor, updateFanReadout } from './pages/fan-editor.ts';
+import { createSegmentedControl, type SegmentedControl } from './components/segmented-control.ts';
 import {
   CARD_TITLES,
   DROPDOWN_LABELS,
@@ -91,10 +93,10 @@ import {
   buildGraphicsSettings,
   isGraphicsControlDirtyVsApplied,
 } from './pure/graphics.ts';
-import { isValidTheme } from './pure/theme.ts';
+import { DEFAULT_THEME, isValidTheme } from './pure/theme.ts';
 import { formatGpuMemoryGb, gpuMemoryLabel } from './pure/gpu-memory.ts';
 import { normalizeOverlayStats } from './pure/overlay.ts';
-import { recordingBitrateRange, recordingEncoderIdIsGlobal, recordingEncoderNameForId, recordingEncoderSelectionLabel, recordingGlobalEncoderOptions, recordingGpuEncoderOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
+import { RECORDING_MOCK_UNAVAILABLE_DETAIL, RECORDING_MOCK_UNAVAILABLE_TITLE, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, isMockHost, mergeRecordingSettings, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderSelectOptions, recordingFpsOptions, recordingPhysicalSelectionForId } from './pure/recording.ts';
 import { isAlchemistGpuName } from './pure/hardware-icons.ts';
 import { showAdvancedModeConfirm } from './components/confirm-dialog.ts';
 
@@ -174,6 +176,7 @@ let recordingQuickActionBusy = false;
 let recordingQuickApplying = false;
 let recordingQuickDirty = false;
 let recordingQuickError: string | null = null;
+let mockRecordingNoticeLogged = false;
 let streamQuickStatus: StreamStatus = { state: 'disconnected', connected: false };
 let streamQuickScenes: StreamScene[] = [];
 let streamQuickSceneId: string | null = null;
@@ -185,28 +188,14 @@ function recordingQuickActionAvailable(): boolean {
     || (recordingQuickStatus.probeComplete !== true && recordingQuickStatus.error === CAPTURE_ENGINE_IDLE_MESSAGE);
 }
 
-function cloneRecordingQuickSettings(value: RecordingSettings): RecordingSettings {
-  return {
-    ...value,
-    audio: {
-      ...value.audio,
-      microphone: { ...value.audio.microphone },
-      system: { ...value.audio.system },
-      customProcesses: [...value.audio.customProcesses],
-    },
-    hotkeys: { ...value.hotkeys },
-    captureTarget: { ...value.captureTarget },
-  };
-}
-
 function syncRecordingSettings(next: RecordingSettings): void {
   recordingQuickSettingsRevision += 1;
   // Keep the normalized push as the clean base even when Recording is not the
   // visible tab. This prevents the one-time quick-settings load from bringing
   // back values that were changed in the main Recording page meanwhile.
-  recordingQuickSettings = cloneRecordingQuickSettings(next);
+  recordingQuickSettings = cloneRecordingSettings(next);
   if (!recordingQuickDirty && !recordingQuickApplying) {
-    recordingQuickDraft = cloneRecordingQuickSettings(next);
+    recordingQuickDraft = cloneRecordingSettings(next);
   }
   migrateLegacyRecordingQuickEncoderSelection();
   if (activeTab === 'recording') renderRecording();
@@ -214,22 +203,7 @@ function syncRecordingSettings(next: RecordingSettings): void {
 
 function recordingQuickPatch(patch: RecordingSettingsPatch): void {
   if (!recordingQuickDraft) return;
-  const audioPatch = patch.audio;
-  recordingQuickDraft = {
-    ...recordingQuickDraft,
-    ...patch,
-    audio: {
-      ...recordingQuickDraft.audio,
-      ...(audioPatch ?? {}),
-      microphone: { ...recordingQuickDraft.audio.microphone, ...(audioPatch?.microphone ?? {}) },
-      system: { ...recordingQuickDraft.audio.system, ...(audioPatch?.system ?? {}) },
-      customProcesses: audioPatch?.customProcesses
-        ? [...audioPatch.customProcesses]
-        : [...recordingQuickDraft.audio.customProcesses],
-    },
-    hotkeys: { ...recordingQuickDraft.hotkeys, ...(patch.hotkeys ?? {}) },
-    captureTarget: { ...recordingQuickDraft.captureTarget, ...(patch.captureTarget ?? {}) },
-  } as RecordingSettings;
+  recordingQuickDraft = mergeRecordingSettings(recordingQuickDraft, patch);
   recordingQuickDirty = JSON.stringify(recordingQuickDraft) !== JSON.stringify(recordingQuickSettings);
 }
 
@@ -252,7 +226,7 @@ function stopTelemetryRetry(): void {
 }
 
 function applyAdvancedTheme(theme: string): void {
-  const normalized = isValidTheme(theme) ? theme : 'dark';
+  const normalized = isValidTheme(theme) ? theme : DEFAULT_THEME;
   document.documentElement.dataset.theme = normalized;
   try {
     const url = new URL(window.location.href);
@@ -577,6 +551,10 @@ async function resolveAdvancedOverlaySelection(): Promise<{ devices: DeviceInfo[
 
 async function boot(): Promise<void> {
   const bootGeneration = panelGeneration;
+  // This panel has no health push; read the existing health channel once so
+  // the recording tab can tell a mock host (no capture runtime) from a real
+  // one. No new IPC surface is added.
+  store.set({ health: await api.health().catch(() => null) });
   const selection = await resolveAdvancedOverlaySelection();
   const pushed = pendingSelection;
   pendingSelection = null;
@@ -699,6 +677,7 @@ function invalidateAdvancedOverlayVoltageRefresh(): void {
 // module scope so switching to another tab and back cannot start a second
 // write against the same physical GPU.
 let ocModeChangeBusy = false;
+let latestAdvOcModeControl: SegmentedControl<OcMode> | null = null;
 
 async function renderTuning(): Promise<void> {
   invalidateAdvancedOverlayVoltageRefresh();
@@ -709,7 +688,7 @@ async function renderTuning(): Promise<void> {
   const caps = s.caps;
   const state = s.state;
   const view = el('div', { class: 'adv-view tuning-view' });
-  const deviceSelect = buildAdvancedDeviceSelect((id) => {
+  const deviceSelect = buildDeviceSelect(store, (id) => {
     const selected = store.get().devices.find((device) => device.id === id);
     if (selected?.deviceKey) {
       void api.deviceSelectionRequest(selected.deviceKey);
@@ -717,14 +696,15 @@ async function renderTuning(): Promise<void> {
       toast('warn', 'GPU selection unavailable', 'This GPU has no stable identity and cannot be selected safely.');
     }
   });
-  const tuningHeading = el('div', { class: 'adv-view-heading arc-page-hero' }, [
-    el('div', { class: 'arc-page-hero-copy' }, [
-      el('span', { class: 'arc-section-kicker', text: 'SYSTEM CONTROL' }),
-      el('h1', { class: 'page-title', text: 'Tuning Controls' }),
-      el('p', { class: 'page-subtitle', text: 'Only controls and ranges supported by this GPU are shown.' }),
-    ]),
-    ...(deviceSelect ? [deviceSelect] : []),
-  ]);
+  const tuningHeading = pageHero({
+    heroTag: 'div',
+    heroClass: 'adv-view-heading arc-page-hero',
+    kicker: 'SYSTEM CONTROL',
+    title: 'Tuning Controls',
+    subtitle: 'Only controls and ranges supported by this GPU are shown.',
+    subtitleTitle: null,
+    trailing: deviceSelect,
+  });
 
   if (s.deviceId === null) {
     view.append(tuningHeading, el('p', { class: 'page-subtitle', text: 'No GPU available.' }));
@@ -781,21 +761,15 @@ async function renderTuning(): Promise<void> {
   // the capability ranges, so the fresh caps/state pair is loaded before the
   // panel rebuilds its sliders.
   const showOcModeToggle = isAlchemistGpuName(caps.deviceName, caps);
-  let modeButtons: HTMLButtonElement[] = [];
   const syncModeButtons = (): void => {
     const mode = store.get().ocMode;
     // A mode transaction can finish after renderTab() replaced the original
-    // button nodes. Prefer the currently mounted controls so cancellation,
-    // stale-device returns, and readback failures never leave a rebuilt row
-    // disabled forever.
-    const mountedButtons = Array.from(contentEl.querySelectorAll<HTMLButtonElement>('.adv-oc-mode-btn'));
-    const buttons = mountedButtons.length > 0 ? mountedButtons : modeButtons;
-    for (const button of buttons) {
-      const selected = button.dataset.ocMode === mode;
-      button.classList.toggle('active', selected);
-      button.disabled = ocModeChangeBusy;
-      button.setAttribute('aria-pressed', String(selected));
-    }
+    // controls. Sync the LATEST mounted render's control (module-level
+    // latestAdvOcModeControl, whichever render created it last) so
+    // cancellation, stale-device returns, and readback failures never leave
+    // a rebuilt row disabled forever - or stuck on the clicked mode.
+    latestAdvOcModeControl?.setValue(mode);
+    latestAdvOcModeControl?.setDisabled(ocModeChangeBusy);
   };
   const setMode = async (mode: OcMode): Promise<void> => {
     const live = store.get();
@@ -883,21 +857,25 @@ async function renderTuning(): Promise<void> {
       syncModeButtons();
     }
   };
-  const modeRow = showOcModeToggle ? el('div', { class: 'adv-oc-mode-row' }, [
+  const ocModeControl = showOcModeToggle ? createSegmentedControl<OcMode>({
+    value: store.get().ocMode,
+    ariaLabel: 'OC mode',
+    rootClass: 'adv-oc-mode-toggle',
+    buttonClass: 'adv-oc-mode-btn',
+    datasetName: 'ocMode',
+    noLabelSpan: true,
+    noButtonAriaLabel: true,
+    noButtonTitle: true,
+    options: [
+      { value: 'stock', label: 'Stock' },
+      { value: 'advanced', label: 'Advanced' },
+    ],
+    onChange: (mode) => { void setMode(mode); },
+  }) : null;
+  if (ocModeControl) latestAdvOcModeControl = ocModeControl;
+  const modeRow = ocModeControl ? el('div', { class: 'adv-oc-mode-row' }, [
     el('span', { class: 'adv-oc-mode-label', text: 'OC mode' }),
-    el('div', { class: 'adv-oc-mode-toggle', role: 'group', 'aria-label': 'OC mode' }, [
-      ...(['stock', 'advanced'] as OcMode[]).map((mode) => {
-        const button = el('button', {
-          class: 'adv-oc-mode-btn',
-          dataset: { ocMode: mode },
-          text: mode === 'stock' ? 'Stock' : 'Advanced',
-          type: 'button',
-          onClick: () => { void setMode(mode); },
-        }) as HTMLButtonElement;
-        modeButtons.push(button);
-        return button;
-      }),
-    ]),
+    ocModeControl.element,
   ]) : null;
   syncModeButtons();
 
@@ -994,15 +972,7 @@ async function renderTuning(): Promise<void> {
       const driver = hiddenNegativeControls.has(k) && k === 'gpuVoltOffsetV'
         && typeof rawDriver === 'number' && rawDriver < 0 && !(k in applied) ? 0 : rawDriver;
       const st = chipState(k, values, applied, driver, true);
-      chip.hidden = st !== 'applied';
-      if (st === 'applied') {
-        chip.textContent = 'Applied';
-        chip.className = 'chip oc-chip-status chip-ok';
-      } else {
-        chip.textContent = '';
-        chip.className = 'chip oc-chip-status';
-      }
-      chipApply.hidden = st !== 'dirty';
+      paintOcChip(chip, chipApply, st);
     };
     const card = el('section', { class: 'card oc-card', dataset: { control: key } }, [
       el('div', { class: 'oc-card-head' }, [
@@ -1189,15 +1159,7 @@ async function renderTuning(): Promise<void> {
       const driver = hiddenNegativeControls.has(key) && key === 'gpuVoltOffsetV'
         && typeof rawDriver === 'number' && rawDriver < 0 && !(key in applied) ? 0 : rawDriver;
       const st = chipState(key, values, applied, driver, true);
-      chip.hidden = st !== 'applied';
-      if (st === 'applied') {
-        chip.textContent = 'Applied';
-        chip.className = 'chip oc-chip-status chip-ok';
-      } else {
-        chip.textContent = '';
-        chip.className = 'chip oc-chip-status';
-      }
-      btn.hidden = st !== 'dirty';
+      paintOcChip(chip, btn, st);
     }
     updateFloating();
   };
@@ -1302,17 +1264,6 @@ function renderFan(): void {
 // recorder process, file path, or hotkey is managed by this renderer.
 // ---------------------------------------------------------------------------
 
-const RECORDING_QUICK_RESOLUTIONS: Array<[RecordingResolution, string]> = [
-  ['default', 'Auto (source)'],
-  ['480p', '480p'],
-  ['720p', '720p'],
-  ['900p', '900p'],
-  ['1080p', '1080p'],
-  ['1440p', '1440p'],
-  ['4k', '4K'],
-];
-const RECORDING_QUICK_FPS = [30, 60, 120];
-
 function closeOpenAdvancedMenu(restoreFocus = false): void {
   closeDropdownMenus(restoreFocus);
 }
@@ -1335,29 +1286,20 @@ function recordingQuickSelect<T extends string>(value: T, options: Array<[T, str
   });
 }
 
-function buildAdvancedDeviceSelect(onSwitch: (id: number) => void): HTMLElement | null {
-  const s = store.get();
-  if (!showDeviceSelector(s.devices)) return null;
-  const options = deviceSelectorOptions(s.devices, s.deviceId);
-  const keyCounts = new Map<string, number>();
-  for (const device of s.devices) {
-    if (typeof device.deviceKey === 'string' && device.deviceKey.length > 0) {
-      keyCounts.set(device.deviceKey, (keyCounts.get(device.deviceKey) ?? 0) + 1);
-    }
-  }
-  return buildDropdown(String(s.deviceId ?? ''), options.map((option) => {
-    const device = s.devices.find((candidate) => candidate.id === option.id);
-    const stable = typeof device?.deviceKey === 'string'
-      && device.deviceKey.length > 0
-      && keyCounts.get(device.deviceKey) === 1;
-    return { value: String(option.id), label: option.label, disabled: !stable };
-  }), {
-    className: 'device-select',
-    ariaLabel: 'Select GPU',
-    onChange: (value) => {
-      const id = Number(value);
-      if (Number.isInteger(id)) onSwitch(id);
-    },
+function recordingQuickGroupedSelect<T extends string>(
+  value: T,
+  groups: Array<[string, Array<[T, string]>]>,
+  onChange: (value: T) => void,
+  ariaLabel: string,
+): DropdownElement {
+  return buildDropdown(value, groups.flatMap(([group, options]) => options.map(([id, label]) => ({
+    value: id,
+    label,
+    group,
+  }))), {
+    className: 'adv-recording-select',
+    ariaLabel,
+    onChange: (next) => onChange(next as T),
   });
 }
 
@@ -1383,79 +1325,6 @@ function recordingQuickStatusState(): string {
   return 'Recording runtime unavailable';
 }
 
-function recordingQuickTargetKey(target: RecordingCaptureTarget): string {
-  return target.type === 'window' ? `window:${target.windowHandle}` : `display:${target.displayId}`;
-}
-
-function recordingQuickTargetOptions(selected: RecordingCaptureTarget): Array<[string, string]> {
-  const displays: Array<[string, string]> = recordingQuickTargets.displays
-    .slice()
-    .sort((a, b) => Number(b.primary) - Number(a.primary) || a.label.localeCompare(b.label))
-    .map((display) => [
-      `display:${display.id}`,
-      `${display.primary ? 'Primary display' : display.label}${display.hdr ? ' · HDR' : ''}`,
-    ]);
-  if (!displays.length) displays.push(['display:primary', 'Primary display']);
-  const windows: Array<[string, string]> = recordingQuickTargets.windows
-    .slice()
-    .sort((a, b) => a.title.localeCompare(b.title) || a.processName.localeCompare(b.processName))
-    .map((window) => [`window:${window.handle}`, `${window.title || 'Untitled window'} · ${window.processName || 'Window'}`]);
-  const selectedKey = recordingQuickTargetKey(selected);
-  const selectedOptions = selected.type === 'window' ? windows : displays;
-  if (!selectedOptions.some(([key]) => key === selectedKey)) {
-    selectedOptions.push([selectedKey, selected.type === 'window'
-      ? `${selected.windowTitle || 'Selected window'} (saved)`
-      : `${selected.displayId} (saved)`]);
-  }
-  const groups: Array<[string, Array<[string, string]>]> = [['Displays', displays]];
-  if (windows.length) groups.push(['Programs', windows]);
-  // A grouped <select> is assembled by the caller; the string prefix keeps
-  // the compact helper typed while preserving the main page's target labels.
-  return groups.flatMap(([group, options]) => options.map(([id, label]) => [`${group}:${id}`, label] as [string, string]));
-}
-
-function recordingQuickTargetValue(target: RecordingCaptureTarget): string {
-  return `${target.type === 'window' ? 'Programs' : 'Displays'}:${recordingQuickTargetKey(target)}`;
-}
-
-function recordingQuickTargetFromValue(value: string): RecordingCaptureTarget | null {
-  const raw = value.replace(/^(Displays|Programs):/, '');
-  if (raw.startsWith('display:')) {
-    const displayId = raw.slice('display:'.length);
-    return displayId ? { type: 'display', displayId, windowHandle: 0, processName: '', windowTitle: '' } : null;
-  }
-  if (raw.startsWith('window:')) {
-    const windowHandle = Number(raw.slice('window:'.length));
-    const target = recordingQuickTargets.windows.find((item) => item.handle === windowHandle);
-    return windowHandle && target
-      ? { type: 'window', displayId: 'primary', windowHandle, processName: target.processName, windowTitle: target.title }
-      : null;
-  }
-  return null;
-}
-
-function recordingQuickEncoderOptions(selected: string): Array<[string, string]> {
-  const options: Array<[string, string]> = [['automatic', 'Automatic']];
-  const devices = store.get().devices;
-  const concrete = recordingGpuEncoderOptions(devices, recordingQuickStatus.encoders);
-  const effectiveSelected = recordingPhysicalSelectionForId(selected, devices, recordingQuickStatus.encoders) ?? selected;
-  const addOption = (option: [string, string]): void => {
-    if (!options.some(([id]) => id === option[0])) options.push(option);
-  };
-  concrete.forEach(addOption);
-  if (!concrete.length) {
-    for (const option of recordingGlobalEncoderOptions(recordingQuickStatus.encoders)) {
-      addOption(option);
-    }
-  }
-  if (effectiveSelected && !options.some(([id]) => id === effectiveSelected) && !recordingEncoderIdIsGlobal(effectiveSelected)) {
-    const label = recordingEncoderSelectionLabel(effectiveSelected, devices, recordingQuickStatus.encoders)
-      ?? recordingEncoderNameForId(effectiveSelected, recordingQuickStatus.encoders);
-    if (label) addOption([effectiveSelected, label]);
-  }
-  return options;
-}
-
 function migrateLegacyRecordingQuickEncoderSelection(): void {
   if (activeTab !== 'recording' || !recordingQuickSettings || recordingQuickDirty || recordingQuickApplying) return;
   const currentId = recordingQuickSettings.encoderId;
@@ -1466,20 +1335,20 @@ function migrateLegacyRecordingQuickEncoderSelection(): void {
   const migrationRevision = ++recordingQuickSettingsRevision;
   recordingQuickEncoderMigrationId = normalized;
   recordingQuickSettings = { ...recordingQuickSettings, encoderId: normalized };
-  recordingQuickDraft = cloneRecordingQuickSettings(recordingQuickSettings);
+  recordingQuickDraft = cloneRecordingSettings(recordingQuickSettings);
   recordingQuickDirty = false;
   renderRecording();
   void api.recordingSettingsSave({ encoderId: normalized }).then((result) => {
     if (migrationRevision === recordingQuickSettingsRevision
       && !recordingQuickDirty && !recordingQuickApplying && recordingQuickSettings?.encoderId === normalized) {
       recordingQuickSettings = result.settings;
-      recordingQuickDraft = cloneRecordingQuickSettings(result.settings);
+      recordingQuickDraft = cloneRecordingSettings(result.settings);
     }
   }).catch((err) => {
     if (migrationRevision === recordingQuickSettingsRevision
       && !recordingQuickDirty && !recordingQuickApplying && recordingQuickSettings?.encoderId === normalized) {
       recordingQuickSettings = { ...recordingQuickSettings, encoderId: originalId };
-      recordingQuickDraft = cloneRecordingQuickSettings(recordingQuickSettings);
+      recordingQuickDraft = cloneRecordingSettings(recordingQuickSettings);
     }
     toast('error', 'Recording settings', `The dedicated encoder selection could not be saved: ${err instanceof Error ? err.message : String(err)}`);
   }).finally(() => {
@@ -1515,7 +1384,7 @@ async function loadRecordingQuick(): Promise<void> {
     if (!recordingQuickSettings) {
       recordingQuickSettingsRevision += 1;
       recordingQuickSettings = loadedSettings;
-      recordingQuickDraft = cloneRecordingQuickSettings(loadedSettings);
+      recordingQuickDraft = cloneRecordingSettings(loadedSettings);
     }
     if (recordingQuickStateRevision === loadStateRevision) {
       recordingQuickStatus = normalizeRecordingQuickStatus(loadedStatus);
@@ -1546,6 +1415,9 @@ function recordingQuickPatchFrom(value: RecordingSettings): RecordingSettingsPat
     resolution: value.resolution,
     encoderId: value.encoderId,
     bitrateKbps: value.bitrateKbps,
+    keyframeIntervalSec: value.keyframeIntervalSec ?? null,
+    targetUsage: value.targetUsage ?? null,
+    bFrames: value.bFrames ?? null,
     captureTarget: { ...value.captureTarget },
     captureColorMode: value.captureColorMode,
     showCursor: value.showCursor,
@@ -1569,7 +1441,7 @@ async function applyRecordingQuickSettings(): Promise<void> {
     patch.encoderId = recordingPhysicalSelectionForId(patch.encoderId ?? 'automatic', store.get().devices, recordingQuickStatus.encoders) ?? patch.encoderId;
     const result = await api.recordingSettingsSave(patch);
     recordingQuickSettings = result.settings;
-    recordingQuickDraft = cloneRecordingQuickSettings(result.settings);
+    recordingQuickDraft = cloneRecordingSettings(result.settings);
     recordingQuickStatus = { ...recordingQuickStatus, hotkeys: result.hotkeys };
     recordingQuickDirty = false;
     toast('success', 'Recording settings', 'Your recording profile was applied.');
@@ -1668,19 +1540,17 @@ function renderRecordingQuickSettings(): HTMLElement {
   const working = recordingQuickDraft ?? recordingQuickSettings;
   if (!working) return el('p', { class: 'adv-recording-loading', text: recordingQuickError ?? 'Loading recording settings…' });
   const bitrateRange = recordingBitrateRange(working.resolution);
-  const fpsOptions: Array<[string, string]> = RECORDING_QUICK_FPS.map((fps) => [String(fps), `${fps} FPS`]);
-  if (!RECORDING_QUICK_FPS.includes(working.fps)) fpsOptions.push([String(working.fps), `${working.fps} FPS (custom)`]);
-  const fps = recordingQuickSelect(String(working.fps), fpsOptions, (value) => {
-    recordingQuickPatch({ fps: Math.min(360, Math.max(1, Math.round(Number(value)))) });
+  const fps = recordingQuickSelect(String(working.fps), recordingFpsOptions(working.fps), (value) => {
+    recordingQuickPatch({ fps: clampRecordingFps(Number(value)) });
     renderRecording();
   }, 'Frame rate');
-  const resolution = recordingQuickSelect(working.resolution, RECORDING_QUICK_RESOLUTIONS, (value) => {
+  const resolution = recordingQuickSelect(working.resolution, RECORDING_RESOLUTION_OPTIONS, (value) => {
     recordingQuickPatch({ resolution: value });
     renderRecording();
   }, 'Resolution');
   const selectedEncoder = recordingPhysicalSelectionForId(working.encoderId, store.get().devices, recordingQuickStatus.encoders)
     ?? working.encoderId;
-  const encoder = recordingQuickSelect(selectedEncoder, recordingQuickEncoderOptions(selectedEncoder), (value) => {
+  const encoder = recordingQuickSelect(selectedEncoder, recordingEncoderSelectOptions(selectedEncoder, store.get().devices, recordingQuickStatus.encoders), (value) => {
     recordingQuickPatch({ encoderId: value });
     renderRecording();
   }, 'Encoder');
@@ -1716,14 +1586,16 @@ function renderRecordingQuickSettings(): HTMLElement {
       }
     },
   });
-  const targetOptions = recordingQuickTargetOptions(working.captureTarget);
-  const target = recordingQuickSelect(recordingQuickTargetValue(working.captureTarget), targetOptions, (value) => {
-    const next = recordingQuickTargetFromValue(value);
-    if (next) {
-      recordingQuickPatch({ captureTarget: next });
-      renderRecording();
-    }
-  }, 'Target');
+  const target = recordingQuickGroupedSelect(
+    recordingCaptureTargetControlKey(working.captureTarget, recordingQuickTargets),
+    recordingCaptureTargetOptionGroups(working.captureTarget, recordingQuickTargets),
+    (value) => {
+      const next = recordingCaptureTargetFromKey(value, recordingQuickTargets);
+      if (next) {
+        recordingQuickPatch({ captureTarget: next });
+        renderRecording();
+      }
+    }, 'Target');
   const color = recordingQuickSelect(working.captureColorMode, [['auto', 'Auto'], ['sdr', 'SDR'], ['hdr', 'HDR']], (value) => {
     recordingQuickPatch({ captureColorMode: value });
     renderRecording();
@@ -1836,6 +1708,26 @@ function renderRecording(): void {
   clear(contentEl);
   const view = el('div', { class: 'adv-view recording-view' });
   view.append(el('div', { class: 'adv-view-heading' }, [el('p', { class: 'adv-view-title', text: 'Recording' })]));
+  if (isMockHost(store.get().health)) {
+    // Explicit mock state: no spinner and no capture settings load, because
+    // the runtime, hub actions and media playback cannot exist on this host.
+    if (!mockRecordingNoticeLogged) {
+      mockRecordingNoticeLogged = true;
+      console.log('[advanced-overlay] unavailable in mock mode - recording capture controls and media playback are disabled');
+    }
+    view.append(el('section', { class: 'adv-recording-panel', role: 'status' }, [
+      el('div', { class: 'adv-recording-panel-heading' }, [
+        el('div', {}, [
+          el('span', { class: 'adv-recording-eyebrow', text: 'Capture controls' }),
+          el('h2', { class: 'adv-recording-panel-title', text: RECORDING_MOCK_UNAVAILABLE_TITLE }),
+        ]),
+        el('span', { class: 'adv-recording-status-dot', 'aria-hidden': 'true' }),
+      ]),
+      el('p', { class: 'adv-recording-panel-note', text: RECORDING_MOCK_UNAVAILABLE_DETAIL }),
+    ]));
+    contentEl.append(view);
+    return;
+  }
   if (recordingQuickLoading || !recordingQuickInitialized) {
     view.append(el('p', { class: 'page-subtitle', text: recordingQuickError ?? 'Loading recording settings…' }));
     contentEl.append(view);
@@ -1976,15 +1868,7 @@ function renderGraphicsCards(view: HTMLElement): void {
     const btn = card.querySelector<HTMLButtonElement>('.oc-chip-apply');
     if (!chip || !btn) return;
     const st = chipState(key, graphicsDraft as Record<string, unknown>, graphicsApplied as Record<string, unknown>, state.values[key as keyof GraphicsState['values']], graphicsSupportedOf(state, key));
-    chip.hidden = st !== 'applied';
-    if (st === 'applied') {
-      chip.textContent = 'Applied';
-      chip.className = 'chip oc-chip-status chip-ok';
-    } else {
-      chip.textContent = '';
-      chip.className = 'chip oc-chip-status';
-    }
-    btn.hidden = st !== 'dirty';
+    paintOcChip(chip, btn, st);
   };
 
   const buildDropdownCard = (key: string): HTMLElement => {

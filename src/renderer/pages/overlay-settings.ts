@@ -132,6 +132,11 @@ function displayOverlayHotkey(value: string): string {
 
 async function mount(ctx: PageContext, container: HTMLElement, generation: number): Promise<void> {
   const root = container.querySelector('#overlay-settings-root') as HTMLElement;
+  // Stale-mount guard: clearOverlayHeroStatus() bumps the generation when
+  // the user leaves mid-load. An abandoned mount must bail before painting
+  // or creating the editor (which subscribes to the store) into the
+  // detached root - otherwise it orphans an editor + subscription.
+  const isStaleMount = (): boolean => generation !== overlayHeroStatusGeneration || !root.isConnected;
 
   let overlayState: OverlayState | null = null;
   let rtssStartupState: RtssStartupState | null = null;
@@ -169,6 +174,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       advPosition: isValidAdvancedOverlayPosition(s.advancedOverlayPosition) ? s.advancedOverlayPosition : 'right',
     };
   } catch (err) {
+    if (isStaleMount()) return;
     clear(root);
     root.append(el('p', { class: 'text-error', text: `Could not load settings: ${err instanceof Error ? err.message : String(err)}` }));
     return;
@@ -206,6 +212,8 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
   try {
     rtssStartupState = await api.rtssStartupGet();
   } catch { /* the card degrades to a disabled/unavailable state */ }
+
+  if (isStaleMount()) return;
 
   const deviceOptions = [...new Map(overlayDevices
     .filter((device) => typeof device.deviceKey === 'string' && device.deviceKey.trim().length > 0)

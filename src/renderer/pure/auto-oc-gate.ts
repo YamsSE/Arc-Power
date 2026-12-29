@@ -15,7 +15,7 @@ export type AutoTuningModel = 'B570' | 'B580';
 
 /** Shown instead of the entry on any other GPU family (never a silent hide). */
 export const AUTO_TUNING_UNSUPPORTED_NOTE =
-  'Auto Tuning is available on Intel Arc B570 and B580 graphics only.';
+  'Auto Tuning needs an Intel Arc B570 or B580.';
 
 /** The PCI device ids verified in this repo for the supported models. The
  *  B580 fixture (mock/featuresets/b580.json) and the backend's zero-extended

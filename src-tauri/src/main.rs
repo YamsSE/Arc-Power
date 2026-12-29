@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The broker wire codec is still exercised by its own tests and by the
+// retained fail-closed compatibility surface; native-only runs never open a
+// broker pipe.
+#[allow(dead_code)]
 mod protocol;
 mod transport;
 mod lifecycle;
 mod runtime;
 mod native_tuning_safety;
+mod native_checkpoint;
 mod native_uninstall_policy_cli;
 mod overlay_monitors;
 mod registry_apply_helper;
@@ -17,14 +22,13 @@ mod tray_menu;
 mod recording_status_pill;
 mod update_hub;
 mod startup_update;
-use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufReader, Write},
+    io::Write,
     path::PathBuf,
-    process::{Child, Stdio},
+    process::Child,
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -37,6 +41,7 @@ static BOOT_APPLY_REPORT: OnceLock<
     arc_power_tauri::backend::host_apply::BootApplyReportStore,
 > = OnceLock::new();
 use arc_power_tauri::backend::boot_diagnostics::WorkerEvent as BootDiagnosticEvent;
+use arc_power_tauri::backend::settings::DEFAULT_THEME;
 static BOOT_DIAGNOSTIC: Mutex<Option<mpsc::SyncSender<BootDiagnosticEvent>>> = Mutex::new(None);
 
 fn start_boot_diagnostic(
@@ -110,19 +115,20 @@ fn boot_apply_report_store(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BootApplyOutcomeRoute {
     NativeReport,
-    Compatibility,
     NoReport,
 }
 
 fn boot_apply_outcome_route(
     native_boot_apply_owner: bool,
     mock_mode: bool,
-    compatibility_writer_present: bool,
 ) -> BootApplyOutcomeRoute {
-    if native_boot_apply_owner && !mock_mode {
+    if mock_mode {
+        // Mock has no native boot apply and no compatibility service, so the
+        // renderer gets an explicit "no outcome" (null), never a broker round
+        // trip.
+        BootApplyOutcomeRoute::NoReport
+    } else if native_boot_apply_owner {
         BootApplyOutcomeRoute::NativeReport
-    } else if compatibility_writer_present {
-        BootApplyOutcomeRoute::Compatibility
     } else {
         BootApplyOutcomeRoute::NoReport
     }
@@ -269,12 +275,16 @@ fn install_panic_hook() {
         previous(info);
     }));
 }
+/// The optional compatibility-service pipe writer. Native-only builds never
+/// construct one, but every consumer fails closed on its absence instead of
+/// unwrapping.
+#[allow(dead_code)]
 struct Writer { stdin: transport::PipeStream, next_id: u64 }
 
 /// Every broker IPC lock is recovered, never unwrapped, matching the crate-wide
 /// `PoisonError::into_inner` convention. A panic while a broker lock is held
 /// would otherwise poison it for the life of the process, and `fail()` runs on
-/// the pipe-reader thread: a panic there kills the reader and takes response
+/// the worker threads that deliver responses: a panic there takes response
 /// delivery for every in-flight request with it. Each of these locks only
 /// guards a flag (`writer`), an owned pipe handle (`child`) or one entry at a
 /// time in a request map (`pending`), so using the poisoned value is safe:
@@ -314,6 +324,9 @@ struct Broker {
     /// WebView fault, interactive reset and a run revert). It is the same
     /// handle the Stability runtime's `TuningSafetyIo` seam holds.
     recovery: native_tuning_safety::NativeRecovery,
+    /// Operations admitted to a native GPU write or Stability window. A
+    /// takeover closes admission and drains them before restoring anything.
+    tuning_admissions: arc_power_tauri::backend::tuning_takeover::WriteAdmissions,
     recording: Arc<arc_power_tauri::backend::recording_hub::RecordingHub>,
     recording_status_pill: Option<Arc<recording_status_pill::RecordingStatusPill>>,
     fan_resume: Arc<arc_power_tauri::backend::fan_resume::FanResumeHub>,
@@ -333,7 +346,6 @@ struct Broker {
     startup_splash_lifecycle: std::sync::atomic::AtomicU8,
     startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool,
     startup_main_ready: std::sync::atomic::AtomicBool,
-    last_store_request: std::sync::atomic::AtomicU64,
     build_kind: arc_power_tauri::backend::native_system::BuildKind,
     mock_mode: bool,
     /// True when this elevated, non-mock Tauri host owns startup profile apply.
@@ -714,17 +726,36 @@ fn native_fps_poll_owned(role: &str, channel: &str, mock_mode: bool) -> bool {
     channel == "fps-poll" && !mock_mode && matches!(role, "main" | "overlay")
 }
 
-/// Run the native main-window close bridge action. Mock runs and other window
-/// roles keep the compatibility service's existing close handling.
+/// Native channels whose synchronous work (dialogs, file I/O, device inventory,
+/// driver/registry helpers, screen capture selection) must not run on the async
+/// runtime thread in non-mock runs. Mock runs keep the explicit service fallback.
+fn native_invoke_uses_blocking_pool(channel: &str, mock_mode: bool) -> bool {
+    !mock_mode
+        && (matches!(
+            channel,
+            "intel-driver-download-start"
+                | "intel-driver-install"
+                | "registry-catalog"
+                | "registry-apply"
+                | "recording-choose-folder"
+                | "monitor-log-choose-folder"
+                | "game-catalog-add"
+                | "profiles-export-file"
+                | "profiles-import-file"
+        ) || arc_power_tauri::backend::postprocess_sharpening::is_channel(channel))
+}
+
+/// Run the native main-window close bridge action for the main role. Mock
+/// runs are native too: with no tray the product close policy exits the
+/// process. Other window roles keep the compatibility service's close handling.
 fn native_window_close_request(
     channel: &str,
     role: &str,
-    mock_mode: bool,
     args: &Value,
     handle_close: impl FnOnce() -> bool,
     on_failure: impl FnOnce(),
 ) -> Result<Option<Value>, String> {
-    if mock_mode || role != "main" || channel != "window-close" { return Ok(None); }
+    if role != "main" || channel != "window-close" { return Ok(None); }
     let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
         arc_power_tauri::backend::wire::decode(args)? else {
             return Err("Expected argument array".into());
@@ -919,11 +950,11 @@ fn startup_main_should_be_visible(settings: Result<Value, String>) -> bool {
     !settings.ok().and_then(|value| value.get("startMinimized").and_then(Value::as_bool)).unwrap_or(false)
 }
 
-fn native_startup_reveal_expected(
-    mock_mode: bool,
-    build_kind: arc_power_tauri::backend::native_system::BuildKind,
-) -> bool {
-    !mock_mode && !matches!(build_kind, arc_power_tauri::backend::native_system::BuildKind::Dev)
+/// The native host reveals its own main window after startup in every
+/// non-mock build, including Dev: the compatibility service used to perform
+/// that window operation and no longer runs.
+fn native_startup_reveal_expected(mock_mode: bool) -> bool {
+    !mock_mode
 }
 
 fn native_startup_handoff_ready(
@@ -1055,12 +1086,9 @@ mod startup_reveal_tests {
     }
 
     #[test]
-    fn native_reveal_is_enabled_only_for_non_mock_packaged_hosts() {
-        use arc_power_tauri::backend::native_system::BuildKind;
-        assert!(native_startup_reveal_expected(false, BuildKind::Installed));
-        assert!(native_startup_reveal_expected(false, BuildKind::Portable));
-        assert!(!native_startup_reveal_expected(false, BuildKind::Dev));
-        assert!(!native_startup_reveal_expected(true, BuildKind::Installed));
+    fn native_reveal_is_enabled_for_every_non_mock_host_including_dev() {
+        assert!(native_startup_reveal_expected(false));
+        assert!(!native_startup_reveal_expected(true));
     }
 
     #[test]
@@ -1502,8 +1530,7 @@ impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSe
 }
 
 impl Broker {
-    fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {        // Development-only compatibility runtime is supplied by the launcher,
-        // never by renderer parameters. Distribution packaging remains gated.
+    fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {
         let data_root = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable for native storage")?).join("ArcPower");
         let mock_mode = lifecycle::mock_selected(&std::env::args().skip(1).collect::<Vec<_>>(), std::env::var("RID_BACKEND").as_deref().ok());
         let mode = if mock_mode && std::env::var("RID_MOCK_STOCK_MODE").as_deref() != Ok("1") { "advanced" } else { "stock" };
@@ -1552,63 +1579,13 @@ impl Broker {
         let contract: Value = serde_json::from_str(CONTRACT).map_err(|e| e.to_string())?;
         let ready = readiness::Readiness::new();
         let (host_events, event_receiver) = mpsc::sync_channel(256);
-        // Packaged, elevated runs need no compatibility service: every renderer
-        // and private channel is native. Dev/mock runs still use the broker so
-        // the differential fixtures keep exercising the shared contracts.
-        let headless = !mock_mode && !matches!(build_kind, arc_power_tauri::backend::native_system::BuildKind::Dev);
-        if headless {
-            let mut channels = contract_set(&contract, "invokeChannels");
-            channels.extend(contract_set(&contract, "eventChannels"));
-            ready.publish(readiness::Phase::Services, channels);
-        }
-        let service = if headless {
-            None
-        } else {
-        let runtime = runtime::discover()?;
-        let server = transport::PipeServer::create()?;
-        let mut command = runtime::command(&runtime);
-        command.arg("--tauri-broker")
-            .env("ARC_POWER_TAURI_SESSION", &session)
-            .env("ARC_POWER_TAURI_PIPE", server.path())
-            .env("ARC_POWER_TAURI_HOST_PID", std::process::id().to_string())
-            .env("ARC_POWER_TAURI_HOST_EXECUTABLE", std::env::current_exe().map_err(|e| e.to_string())?)
-            // The native host owns ocOnBoot applies; tell the compatibility
-            // service to skip its window-path boot apply so nothing runs twice.
-            .env("ARC_POWER_NATIVE_BOOT_APPLY",
-                if !mock_mode && arc_power_tauri::backend::arc_sleep_system::host_elevated() { "1" } else { "0" })
-            // The native host owns recording toast notifications in the same
-            // elevated non-mock runs; Electron must not create a second one.
-            .env("ARC_POWER_NATIVE_RECORDING_TOAST",
-                if !mock_mode && arc_power_tauri::backend::arc_sleep_system::host_elevated() { "1" } else { "0" })
-            .env_remove("ELECTRON_RUN_AS_NODE")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        let launch_args: Vec<String> = std::env::args().skip(1).collect();
-        lifecycle::validate_launch_args(&launch_args)?;
-        command.args(launch_args);
-        #[cfg(windows)] {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let mut child = command.spawn().map_err(|e| format!("Cannot start compatibility broker: {e}"))?;
-        let stdout = child.stdout.take().ok_or("Broker stdout unavailable")?;
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            while let Ok(Some(line)) = protocol::read_bounded_line(&mut reader) {
-                eprint!("{}", String::from_utf8_lossy(&line[..line.len().min(16384)]));
-            }
-        });
-        let pipe = match server.accept(child.id(), Duration::from_secs(120)) {
-            Ok(pipe) => pipe,
-            Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
-        };
-        let stdin = pipe.try_clone().map_err(|e| e.to_string())?;
-        let pid = child.id();
-        Some((child, stdin, pipe, pid))
-        };
-        let (child, stdin, pipe, broker_pid) = match service {
-            Some((child, stdin, pipe, pid)) => (Some(child), Some(stdin), Some(pipe), Some(pid)),
-            None => (None, None, None, None),
-        };
+        // Brokerless in every build: packaged runs were already native-only,
+        // and Dev/mock no longer spawn the compatibility service either. A
+        // channel with no native arm fails closed in `Broker::request`
+        // instead of waiting on a broker that never starts.
+        let mut channels = contract_set(&contract, "invokeChannels");
+        channels.extend(contract_set(&contract, "eventChannels"));
+        ready.publish(readiness::Phase::Services, channels);
         let mut session_identity: Option<arc_power_tauri::backend::postprocess_sharpening::IdentityGuard> = None;
         if !mock_mode {
             let emit_app = app.clone();
@@ -1619,11 +1596,13 @@ impl Broker {
             });
             let reload: arc_power_tauri::backend::postprocess_sharpening::ReloadHook =
                 Arc::new(host_shell::request_reload);
+            // Native-only: the host is the only process, so there is no
+            // compatibility broker to exclude from the foreground identity.
             let identity = arc_power_tauri::backend::postprocess_sharpening::IdentityGuard {
                 host_pid: std::process::id(),
-                broker_pid: broker_pid.map(|pid| pid as u32),
+                broker_pid: None,
                 host_exe: std::env::current_exe().ok().map(|path| path.to_string_lossy().into_owned()),
-                broker_exe: runtime::discover().ok().map(|runtime| runtime.executable.to_string_lossy().into_owned()),
+                broker_exe: None,
             };
             session_identity = Some(identity.clone());
             arc_power_tauri::backend::postprocess_sharpening::set_runtime_hooks(emit, identity, reload)
@@ -1691,7 +1670,7 @@ impl Broker {
             use arc_power_tauri::backend::stability_whea::{PowerShellWheaReader, WheaMonitor};
             use arc_power_tauri::backend::stability_workload::D3d11Workload;
             let reports = NativeReportSink::new(native_store.root().to_path_buf())
-                .map_err(|error| format!("Native Stability Lab storage unavailable: {error}"))?;
+                .map_err(|error| format!("Native Stability test storage unavailable: {error}"))?;
             let emit_app = app.clone();
             let sample_telemetry = telemetry.clone();
             let sample_rtss = rtss_osd.clone();
@@ -1782,8 +1761,8 @@ impl Broker {
                 loader, hotkey, display, Box::new(NativeAdvancedOverlayWindows { app: panel_app }))))
         };
         let broker = Arc::new(Self {
-            session, writer: Mutex::new(stdin.map(|stdin| Writer { stdin, next_id: 1 })),
-            child: Mutex::new(child),
+            session, writer: Mutex::new(None),
+            child: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             ready,
             permitted: contract_set(&contract, "invokeChannels"), events: contract_set(&contract, "eventChannels"),
@@ -1798,7 +1777,7 @@ impl Broker {
             failed: std::sync::atomic::AtomicBool::new(false),
             failure_close_requested: std::sync::atomic::AtomicBool::new(false),
             maintenance_pending: std::sync::atomic::AtomicBool::new(false),
-            maintenance_boot_ready: std::sync::atomic::AtomicBool::new(headless),
+            maintenance_boot_ready: std::sync::atomic::AtomicBool::new(true),
             maintenance_native_boot_ready: std::sync::atomic::AtomicBool::new(false),
             startup_reconcile_ready: std::sync::atomic::AtomicBool::new(mock_mode),
             weak_self: std::sync::OnceLock::new(),
@@ -1828,7 +1807,7 @@ impl Broker {
             startup_splash_lifecycle: std::sync::atomic::AtomicU8::new(SPLASH_PENDING),
             startup_splash_timeout_elapsed: std::sync::atomic::AtomicBool::new(false),
             startup_main_ready: std::sync::atomic::AtomicBool::new(false),
-            last_store_request: std::sync::atomic::AtomicU64::new(0),
+            tuning_admissions: arc_power_tauri::backend::stability_runtime::process_tuning_admissions().clone(),
             build_kind, mock_mode, native_boot_apply_owner, unclean_previous_session,
         });
         let _ = broker.weak_self.set(Arc::downgrade(&broker));
@@ -1923,22 +1902,51 @@ impl Broker {
                     boot_broker.native_store.auto_oc_journal());
                 let recovery_kind = boot_recovery_kind(&inspected);
                 let recovery_target = boot_recovery_target(&inspected);
-                let recovery = recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session);
-                eprintln!("[auto-oc] journal recovery at boot: {recovery}");
-                // The recovery worker owns the session: a timeout keeps the gate
-                // until it actually finishes, and the still-pending journal keeps
-                // the boot apply blocked below. Only a durable decision (journal
-                // cleared, or kept and logged for the next start) gets here.
-                let journal_pending = boot_broker.native_store.auto_oc_journal().pending();
-                if journal_pending {
-                    eprintln!("[auto-oc] pending sweep journal; skipping the boot profile apply");
-                    set_boot_apply_failure(
-                        arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
-                        "An Auto-OC sweep journal is pending; the saved profile was not applied.",
-                    );
-                } else {
-                    host_boot_apply(&boot_broker, &boot_app);
-                }
+                // Decide on the COMBINED journal + retest + takeover evidence
+                // under the boot admission BEFORE either recovery writes or
+                // clears anything. A retest record that conflicts with a
+                // pending journal is preserved and nothing is touched.
+                let recovery = match native_checkpoint::reconcile_boot_retest(&boot_broker, boot_session.is_some()) {
+                    Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
+                        eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
+                        set_boot_apply_failure(
+                            arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                            "Recovered-settings retest recovery is required; no recovery or profile apply ran.",
+                        );
+                        // Keep the boot gate: tuning stays blocked until the
+                        // conflicting records are reconciled.
+                        std::mem::forget(boot_session);
+                        "blocked: retest recovery required".to_owned()
+                    }
+                    Err(error) => {
+                        eprintln!("[retest] boot reconciliation failed: {error}");
+                        set_boot_apply_failure(
+                            arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                            "Recovered-settings retest recovery could not be verified; no recovery or profile apply ran.",
+                        );
+                        std::mem::forget(boot_session);
+                        "blocked: retest recovery unverified".to_owned()
+                    }
+                    Ok(_) => {
+                        // The recovery worker owns the session: a timeout keeps
+                        // the gate until it finishes, and a still-pending journal
+                        // keeps the boot apply blocked below. Only a durable
+                        // decision gets here.
+                        let recovery = recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session);
+                        eprintln!("[auto-oc] journal recovery at boot: {recovery}");
+                        let journal_pending = boot_broker.native_store.auto_oc_journal().pending();
+                        if journal_pending {
+                            eprintln!("[auto-oc] pending sweep journal; skipping the boot profile apply");
+                            set_boot_apply_failure(
+                                arc_power_tauri::backend::host_apply::BootApplyStatus::PreflightBlocked,
+                                "An Auto-OC sweep journal is pending; the saved profile was not applied.",
+                            );
+                        } else {
+                            host_boot_apply(&boot_broker, &boot_app);
+                        }
+                        recovery
+                    }
+                };
                 // Attach the recovery evidence to whatever terminal report the
                 // boot path published. With no pending record this is `none`:
                 // nothing was written and the saved tuning was left as-is.
@@ -1955,10 +1963,25 @@ impl Broker {
                 boot_broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         } else {
-            // No native boot recovery runs in this host, so the admission window
-            // closes here instead of refusing starts for work that never happens.
-            drop(boot_session);
-            broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            // This branch runs no native boot profile apply, but it must not
+            // skip an unresolved retest record: reconcile under the held boot
+            // gate and keep the gate when the record is blocked or unverified.
+            let boot_broker = broker.clone();
+            std::thread::spawn(move || {
+                let held = boot_session.is_some();
+                match native_checkpoint::reconcile_boot_retest(&boot_broker, held) {
+                    Ok(native_checkpoint::BootRetestOutcome::Blocked(block)) => {
+                        eprintln!("[retest] boot reconciliation is blocked: {}", block.as_str());
+                        std::mem::forget(boot_session);
+                    }
+                    Err(error) => {
+                        eprintln!("[retest] boot reconciliation failed: {error}");
+                        std::mem::forget(boot_session);
+                    }
+                    _ => drop(boot_session),
+                }
+                boot_broker.maintenance_native_boot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
         }
         if broker.recording_status_pill.is_some() {
             // The compatibility broker waits for this ownership signal before
@@ -2173,45 +2196,6 @@ impl Broker {
                 if let Some(service) = broker.advanced_overlay.as_ref() { service.poll(); }
             });
         }
-        if let Some(pipe) = pipe {
-        let reading = broker.clone();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(pipe);
-            let failure = loop {
-                match protocol::read_bounded_line(&mut reader) {
-                    Ok(Some(line)) => match protocol::parse_frame(&line, &reading.session) {
-                        Ok(Some(frame)) => if let Err(error) = reading.receive(&app, frame) { break error; },
-                        Ok(None) => { eprint!("{}", String::from_utf8_lossy(&line[..line.len().min(16384)])); },
-                        Err(error) => break error,
-                    },
-                    Ok(None) => break "Compatibility broker exited".into(),
-                    Err(error) => break format!("Compatibility broker transport failed: {error}"),
-                }
-            };
-            reading.fail(&failure);
-            if !reading.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                let status = loop {
-                    let status = recovered_lock(&reading.child).as_mut()
-                        .and_then(|child| child.try_wait().ok().flatten());
-                    if status.is_some() || Instant::now() >= deadline { break status; }
-                    std::thread::sleep(Duration::from_millis(25));
-                };
-                if status.is_some_and(|status| status.success()) {
-                    reading.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
-                    exit_log_write("broker-exited-clean", 0);
-                    app.exit(0);
-                } else if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = app.emit_to("main", "arc-power:broker-failed", &failure);
-                } else {
-                    reading.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
-                    exit_log_write("broker-failed", 1);
-                    app.exit(1);
-                }
-            }
-        });
-        }
         Ok(broker)
     }
 
@@ -2314,224 +2298,6 @@ impl Broker {
             broker.allow_exit.store(true, std::sync::atomic::Ordering::SeqCst);
             app.exit(0);
         });
-    }
-
-    fn receive(self: &Arc<Self>, app: &tauri::AppHandle, frame: Value) -> Result<(), String> {
-        match frame["kind"].as_str() {
-            Some("native-store-request") => {
-                if frame.as_object().is_none_or(|object| object.keys().any(|key| !["v","session","kind","id","method","args"].contains(&key.as_str()))) {
-                    return Err("Invalid native storage frame".into());
-                }
-                let id = frame["id"].as_u64().filter(|id| *id > 0 && *id <= 9_007_199_254_740_991).ok_or("Invalid native storage request ID")?;
-                let previous = self.last_store_request.load(std::sync::atomic::Ordering::SeqCst);
-                if id <= previous { return Err("Replayed native storage request".into()); }
-                self.last_store_request.store(id, std::sync::atomic::Ordering::SeqCst);
-                let method = frame["method"].as_str().ok_or("Invalid native storage method")?;
-                if matches!(method, "apply-transaction-begin" | "apply-transaction-activate"
-                    | "apply-transaction-finish" | "apply-transaction-cancel") {
-                    if self.mock_mode {
-                        self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                            "error":{"message":"Native apply transactions are unavailable in mock mode"}}))?;
-                        return Ok(());
-                    }
-                    let transactions = self.apply_transactions.clone();
-                    let args = frame["args"].clone();
-                    if method == "apply-transaction-begin" {
-                        // Insert the ticket while still on the ordered pipe
-                        // reader. Only the wait moves to a worker, preserving
-                        // frame order without blocking later cancel/activate.
-                        let prepared = match transactions.prepare_native_store_begin(&args) {
-                            Ok(prepared) => prepared,
-                            Err(message) => {
-                                self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                    "error":{"message":message}}))?;
-                                return Ok(());
-                            }
-                        };
-                        let request_id = prepared.request_id().to_owned();
-                        let worker_transactions = transactions.clone();
-                        let worker_broker = Arc::clone(self);
-                        let worker = std::thread::Builder::new()
-                            .name("arc-native-apply-transaction".into())
-                            .spawn(move || {
-                                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    worker_transactions.wait_prepared_begin(prepared).and_then(|reservation| {
-                                        arc_power_tauri::backend::wire::encode_json(&json!({
-                                            "token": reservation.token,
-                                            "sequence": reservation.sequence,
-                                        }))
-                                    })
-                                })).unwrap_or_else(|_| Err("Native apply transaction failed before completion".into()));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                            });
-                        if let Err(error) = worker {
-                            // spawn() drops its closure on failure; release the
-                            // synchronously inserted ticket and tombstone its
-                            // request ID before acknowledging the failure.
-                            let _ = transactions.cancel(&request_id);
-                            self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                "error":{"message":format!("Could not start native apply transaction worker: {error}")}}))?;
-                        }
-                        return Ok(());
-                    }
-
-                    // These operations take only the coordinator mutex briefly.
-                    // In particular, cancel is handled synchronously so it can
-                    // remove a prepared ticket before its wait worker runs.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        transactions.handle_native_store_request(method, &args)
-                    })).unwrap_or_else(|_| Err("Native apply transaction failed before completion".into()));
-                    let response = match outcome {
-                        Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                        Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                    };
-                    self.send(response)?;
-                    return Ok(());
-                }
-                if matches!(method, "temperature-refusal-cache-read"
-                    | "temperature-refusal-cache-record" | "temperature-refusal-cache-poison") {
-                    let outcome = if self.mock_mode {
-                        Err("Native temperature refusal cache is unavailable in mock mode".to_owned())
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            arc_power_tauri::backend::services::handle_temperature_refusal_cache_request(
-                                method, &frame["args"],
-                            )
-                        })).unwrap_or_else(|_| Err("Native temperature refusal cache failed before completion".into()))
-                    };
-                    let response = match outcome {
-                        Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                        Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                    };
-                    self.send(response)?;
-                    return Ok(());
-                }
-                if !self.mock_mode {
-                    let channel = match method {
-                        "update-check" => Some("update:check"),
-                        "update-download" => Some("update:download"),
-                        "update-install" => Some("update:install"),
-                        _ => None,
-                    };
-                    if let Some(channel) = channel {
-                        if channel == "update:check"
-                            && update_hub::check_intent(&frame["args"]).ok() == Some("startup")
-                        {
-                            if let Some(outcome) = self.startup_update.cached_startup_result() {
-                                let outcome = outcome.and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                self.send(response)?;
-                                return Ok(());
-                            }
-                        }
-                        let worker_broker = Arc::clone(self);
-                        let worker_app = app.clone();
-                        let worker_args = frame["args"].clone();
-                        let build_kind = self.build_kind;
-                        let worker = std::thread::Builder::new()
-                            .name("arc-native-updater".into())
-                            .spawn(move || {
-                                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    update_hub::handle(&worker_app, "main", channel, &worker_args, build_kind)
-                                })).unwrap_or_else(|_| Err("Native update operation failed before completion".into()));
-                                let response = match outcome {
-                                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                                };
-                                if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                            });
-                        if let Err(error) = worker {
-                            self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                                "error":{"message":format!("Could not start native update worker: {error}")}}))?;
-                        }
-                        return Ok(());
-                    }
-                }
-                // An unavailable platform dependency must fail this request;
-                // it must not terminate the private reader or invent a result.
-                let store = Arc::clone(&self.native_store);
-                let args = frame["args"].clone();
-                if method == "patch-settings" {
-                    // Compatibility boot reconciliation/reset writes are
-                    // atomic field patches, but still join the settings save
-                    // queue. Run off the pipe reader so a patch queued behind
-                    // a delegated broker save cannot block that save's own
-                    // native-store callbacks.
-                    let worker_broker = Arc::clone(self);
-                    let worker = std::thread::Builder::new()
-                        .name("arc-settings-patch".into())
-                        .spawn(move || {
-                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                arc_power_tauri::backend::settings_patch::with_save_queue(|| {
-                                    store.invoke("patch-settings", &args)
-                                })
-                            })).unwrap_or_else(|_| Err("Native settings patch failed before completion".into()));
-                            let response = match outcome {
-                                Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                                Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                            };
-                            if let Err(error) = worker_broker.send(response) { worker_broker.fail(&error); }
-                        });
-                    if let Err(error) = worker {
-                        self.send(json!({"kind":"native-store-response","id":id,"ok":false,
-                            "error":{"message":format!("Could not start settings patch worker: {error}")}}))?;
-                    }
-                    return Ok(());
-                }
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.invoke(method, &args)))
-                    .unwrap_or_else(|_| Err("Native storage operation failed before completion; reload its state before retrying".into()));
-                let response = match outcome {
-                    Ok(value) => json!({"kind":"native-store-response","id":id,"ok":true,"value":value}),
-                    Err(message) => json!({"kind":"native-store-response","id":id,"ok":false,"error":{"message":message}}),
-                };
-                self.send(response)?;
-            }
-            Some("ready") => {
-                let channels = frame["channels"].as_array().ok_or("Missing broker channel manifest")?.iter()
-                    .map(|value| value.as_str().map(str::to_owned).ok_or("Invalid broker channel"))
-                    .collect::<Result<HashSet<_>, _>>()?;
-                let phase_name = match frame.get("phase") { Some(value) => Some(value.as_str().ok_or("Invalid broker readiness phase")?), None => None };
-                let phase = readiness::Phase::parse(phase_name)?;
-                self.ready.publish(phase, channels);
-            }
-            Some("response") => {
-                let id = frame["id"].as_u64().ok_or("Invalid broker response id")?;
-                if let Some(sender) = recovered_lock(&self.pending).remove(&id) {
-                    let result = if frame["ok"] == true { Ok(frame["value"].clone()) }
-                        else { Err(frame["error"]["message"].as_str().or_else(|| frame["error"].as_str()).map(str::to_owned).unwrap_or_else(|| frame["error"].to_string())) };
-                    let _ = sender.send(result);
-                }
-            }
-            Some("event") => {
-                let channel = frame["channel"].as_str().ok_or("Invalid broker event")?;
-                let target = frame["target"].as_str().ok_or("Missing broker event target")?;
-                let payload = json!({"channel":channel,"args":frame["args"]});
-                let allowed = roles::role(target).is_some_and(|role| if role == "main" { self.events.contains(channel) }
-                    else { self.role_events.get(role).is_some_and(|events| events.contains(channel)) });
-                if allowed && app.get_webview_window(target).is_some() {
-                    app.emit_to(target, "arc-power:broker-event", payload.clone()).map_err(|e| e.to_string())?;
-                }
-                if target == "main" {
-                    let labels: Vec<String> = app.webview_windows().into_keys().collect();
-                    for label in advanced_overlay_event_targets(channel, self.mock_mode, &self.role_events, labels.iter()) {
-                        // One failed panel must not terminate the broker reader;
-                        // the main delivery above keeps its existing contract.
-                        let _ = app.emit_to(label.as_str(), "arc-power:broker-event", payload.clone());
-                    }
-                }
-            }
-            Some("host-op") => { apply_host_operation(app, &frame)?; }
-            Some("fatal") => return Err(frame["error"].as_str().unwrap_or("Broker fatal error").into()),
-            _ => return Err("Unknown broker frame kind".into()),
-        }
-        Ok(())
     }
 
     fn shutdown(&self) {
@@ -3110,8 +2876,10 @@ fn finish_unknown_temperature_lease(broker: &Broker, lease_id: &str, reason: &st
 }
 
 fn ordinary_apply_fallback(broker: &Broker, target: &str, args: &Value) -> Reply {
-    broker.wait_channel_ready("apply-settings")?;
-    broker.request(json!({"kind":"invoke","target":target,"channel":"apply-settings","args":args}))
+    arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
+        broker.wait_channel_ready("apply-settings")?;
+        broker.request(json!({"kind":"invoke","target":target,"channel":"apply-settings","args":args}))
+    })
 }
 
 fn compatibility_service_available(broker: &Broker) -> bool {
@@ -3419,6 +3187,7 @@ fn leased_renderer_reply(
     panic_reason: &'static str,
     shape_finish: fn(&Value) -> Result<Value, (&'static str, String)>,
 ) -> Reply {
+    arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
     match run_leased_native_apply(broker, begin) {
         LeaseRun::Failed(error) => Err(error),
         LeaseRun::Declined => ordinary_apply_fallback(broker, target, args),
@@ -3433,6 +3202,7 @@ fn leased_renderer_reply(
             shape_finish,
         ),
     }
+    })
 }
 
 fn execute_native_temperature_apply(
@@ -3547,7 +3317,24 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
         let started = SerialWorker::spawn("arc-native-apply", |job: NativeApplyJob| {
             let broker = &job.broker;
             let transaction = broker.apply_transactions.acquire_internal(&job.channel, None)?;
+            // Runner admission: after a takeover closed admission no new write
+            // may start, and this guard makes an already-running write visible
+            // to the takeover's bounded drain.
+            let admission = broker.tuning_admissions.admit().map_err(|refusal| format!(
+                "{}: GPU tuning is blocked by a takeover", refusal.as_str()))?;
             let store = broker.native_store.clone();
+            // Complete write mediation: the intent is durable BEFORE the setter
+            // and the ledger is advanced even if the setter crashes the host.
+            // A checkpointed run that cannot mediate the write refuses it, and
+            // the runner lease the payload presents is checked against the
+            // live lease book (a revoked generation never reaches the setter).
+            let leases = broker.stability.as_ref()
+                .map(|stability| stability.leases())
+                .unwrap_or_default();
+            let mediation = native_checkpoint::MediationTicket::begin(
+                broker.native_store.tuning_checkpoint(), &leases, &job.channel, &job.args,
+                wall_clock_ms() as u64,
+            ).map_err(|error| format!("the GPU write could not be mediated: {error}"))?;
             // The lease route contains a panic in the setter the same way. A
             // panic may have run a setter, so it is terminal: never delegate
             // after one.
@@ -3558,7 +3345,7 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
                     })
             }));
             drop(transaction);
-            Ok(match native {
+            let outcome = match native {
                 Ok(Some(Ok(reply))) => NativeApplyOutcome::Replied(reply),
                 Ok(Some(Err(error))) => {
                     if is_device_lost_error(&error) {
@@ -3568,7 +3355,19 @@ fn native_apply_worker() -> Option<&'static arc_power_tauri::backend::serial_app
                 }
                 Ok(None) => NativeApplyOutcome::Declined,
                 Err(_) => NativeApplyOutcome::Failed("Native apply panicked before completion".into()),
-            })
+            };
+            if let Some(ticket) = mediation {
+                use arc_power_tauri::backend::tuning_checkpoint::WriteOutcome;
+                let (write_outcome, observed) = match &outcome {
+                    NativeApplyOutcome::Replied(reply) =>
+                        (WriteOutcome::Completed, native_checkpoint::observed_from_reply(reply)),
+                    NativeApplyOutcome::Declined => (WriteOutcome::Abandoned, None),
+                    NativeApplyOutcome::Failed(_) => (WriteOutcome::Failed, None),
+                };
+                ticket.complete(write_outcome, observed.as_ref(), wall_clock_ms() as u64);
+            }
+            admission.complete();
+            Ok(outcome)
         });
         match started {
             Ok(worker) => Some(worker),
@@ -3603,9 +3402,24 @@ fn native_apply_shutdown(deadline: Duration) -> bool {
 /// the guard. Used when the worker thread calls back in (a nested submit would
 /// wait on itself) or when the worker could not be started.
 fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) -> NativeApplyRun {
+    match arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
+        Ok(run_native_apply_inline_admitted(broker, channel, args))
+    }) {
+        Ok(result) => result,
+        Err(error) => NativeApplyRun::Failed(error),
+    }
+}
+
+fn run_native_apply_inline_admitted(broker: &Arc<Broker>, channel: &str, args: &Value) -> NativeApplyRun {
     let transaction = match broker.apply_transactions.acquire_internal(channel, None) {
         Ok(transaction) => transaction,
         Err(error) => return NativeApplyRun::Failed(error),
+    };
+    let leases = broker.stability.as_ref().map(|stability| stability.leases()).unwrap_or_default();
+    let mediation = match native_checkpoint::MediationTicket::begin(
+        broker.native_store.tuning_checkpoint(), &leases, channel, args, wall_clock_ms() as u64) {
+        Ok(ticket) => ticket,
+        Err(error) => return NativeApplyRun::Failed(format!("the GPU write could not be mediated: {error}")),
     };
     let store = broker.native_store.clone();
     let native = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3615,7 +3429,7 @@ fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) ->
             })
     }));
     drop(transaction);
-    match native {
+    let outcome = match native {
         Ok(Some(Ok(reply))) => NativeApplyRun::Replied(reply),
         Ok(Some(Err(error))) => {
             if is_device_lost_error(&error) {
@@ -3625,7 +3439,17 @@ fn run_native_apply_inline(broker: &Arc<Broker>, channel: &str, args: &Value) ->
         }
         Ok(None) => NativeApplyRun::Declined,
         Err(_) => NativeApplyRun::Failed("Native apply panicked before completion".into()),
+    };
+    if let Some(ticket) = mediation {
+        use arc_power_tauri::backend::tuning_checkpoint::WriteOutcome;
+        let (write_outcome, observed) = match &outcome {
+            NativeApplyRun::Replied(reply) => (WriteOutcome::Completed, native_checkpoint::observed_from_reply(reply)),
+            NativeApplyRun::Declined => (WriteOutcome::Abandoned, None),
+            NativeApplyRun::Failed(_) => (WriteOutcome::Failed, None),
+        };
+        ticket.complete(write_outcome, observed.as_ref(), wall_clock_ms() as u64);
     }
+    outcome
 }
 
 /// Run one native `apply-settings` on the single apply thread. This is the only
@@ -3933,6 +3757,7 @@ fn run_host_profile_plan(
     dispatch_host_profile_plan(
         plan,
         |request| {
+            arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, || {
             let requested_temperature = request.requested_temperature
                 .filter(|value| value.is_finite())
                 .ok_or("Native profile apply requires a finite temperature")?;
@@ -3962,6 +3787,7 @@ fn run_host_profile_plan(
                     }
                 }
             }
+            })
         },
         |args| match run_native_apply_fifo(broker, "apply-settings", args) {
             NativeApplyRun::Replied(encoded) => decode_host_apply_reply(encoded),
@@ -4774,12 +4600,26 @@ fn host_boot_apply(broker: &Arc<Broker>, app: &tauri::AppHandle) -> bool {
     result
 }
 
-fn handle_native_tray_rebuild<T>(
+fn handle_native_tray_rebuild(
     channel: &str,
-    _mock_mode: bool,
-    rebuild: impl FnOnce() -> Result<T, String>,
-) -> Option<Result<T, String>> {
-    (channel == "tray-rebuild").then(rebuild)
+    mock_mode: bool,
+    rebuild: impl FnOnce() -> Result<Value, String>,
+) -> Option<Result<Value, String>> {
+    if channel != "tray-rebuild" { return None; }
+    if mock_mode {
+        // No tray is created in mock runs, so a rebuild is an explicit no-op
+        // success instead of touching tray state that does not exist.
+        return Some(Ok(json!({"ok":true})));
+    }
+    Some(rebuild())
+}
+
+/// In a native-only build an apply shape no native seam claimed has no
+/// compatibility handler to take it. Name the refusal instead of leaking the
+/// broker transport error; a build with a broker keeps the existing route.
+fn unclaimed_apply_refusal(channel: &str, role: &str, has_compatibility_writer: bool) -> Option<&'static str> {
+    (role == "main" && channel == "apply-settings" && !has_compatibility_writer)
+        .then_some("This control is not supported by this build; no GPU settings were written.")
 }
 
 #[tauri::command]
@@ -4848,12 +4688,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }).await.map_err(|error| error.to_string())?;
     }
     if role == "main" && channel == "boot-apply-outcome" {
-        let compatibility_writer_present = recovered_lock(&broker.writer).is_some();
-        match boot_apply_outcome_route(
-            broker.native_boot_apply_owner,
-            broker.mock_mode,
-            compatibility_writer_present,
-        ) {
+        match boot_apply_outcome_route(broker.native_boot_apply_owner, broker.mock_mode) {
             BootApplyOutcomeRoute::NativeReport => {
                 // The report store is put into `starting` before the detached
                 // boot worker is launched. Wait off the async runtime thread so
@@ -4869,7 +4704,6 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 .map_err(|error| error.to_string())?;
                 return arc_power_tauri::backend::wire::encode_json(&report);
             }
-            BootApplyOutcomeRoute::Compatibility => {}
             BootApplyOutcomeRoute::NoReport => {
                 return arc_power_tauri::backend::wire::encode_json(&Value::Null);
             }
@@ -4926,6 +4760,74 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         // rows, including the Graphics-API badge, for the main window and the
         // software HUD. No broker probe is needed.
         return arc_power_tauri::backend::wire::encode_json(&broker.rtss_osd.foreground_metrics());
+    }
+    if role == "main" && channel == "tuning-recovery-transaction" {
+        // Native-owned INCLUDING refusal: this channel never falls through to
+        // the compatibility broker, in mock mode or on any malformed request.
+        use arc_power_tauri::backend::recovery_transaction as transaction;
+        let args_json = arc_power_tauri::backend::wire::decode(&args)?.into_json()?;
+        let items = args_json
+            .as_array()
+            .filter(|items| items.len() == 2)
+            .ok_or("tuning-recovery-transaction expects a device id and a request")?;
+        let device_id = items[0]
+            .as_u64()
+            .ok_or("tuning-recovery-transaction: invalid device id")?;
+        let parsed = transaction::RecoveryRequest::parse(&items[1]);
+        if broker.mock_mode {
+            // Refuse before any inventory read or GPU access.
+            let reply = match parsed {
+                Ok(_) => transaction::RecoveryReply::refused(
+                    Some(transaction::RecoveryCode::Mock),
+                    "The recovery transaction is not available in mock mode.",
+                ),
+                Err(error) => transaction::RecoveryReply::refused(None, error),
+            };
+            return arc_power_tauri::backend::wire::encode_json(&reply.to_json());
+        }
+        let request = parsed.map_err(|error| format!("tuning-recovery-transaction: {error}"))?;
+        let broker = broker.clone();
+        let app = window.app_handle().clone();
+        let active_invocation = active_invocation;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let session = match admit_recovery(
+                &broker,
+                arc_power_tauri::backend::stability_runtime::RecoveryOwner::InteractiveReset,
+            ) {
+                Ok(session) => session,
+                Err(error) => {
+                    return arc_power_tauri::backend::wire::encode_json(
+                        &transaction::RecoveryReply::refused(
+                            Some(transaction::RecoveryCode::Busy),
+                            format!("tuning-recovery-transaction: {error}"),
+                        )
+                        .to_json(),
+                    );
+                }
+            };
+            let worker_broker = broker.clone();
+            let worker_app = app.clone();
+            let reply = transaction::run_bounded(
+                Duration::from_millis(transaction::RECOVERY_TRANSACTION_DEADLINE_MS),
+                move || {
+                    // The invocation guard lives with the worker, not the
+                    // caller: a timed-out recovery still owns it until its
+                    // decision is durable, so maintenance cannot restart the
+                    // host under a live GPU write.
+                    let _active_invocation = active_invocation;
+                    execute_recovery_transaction(
+                        &worker_broker,
+                        &worker_app,
+                        device_id,
+                        &request,
+                        session,
+                    )
+                },
+            );
+            arc_power_tauri::backend::wire::encode_json(&reply.to_json())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
     }
     if role == "main" && !broker.mock_mode && channel == "reset-to-defaults" {
         let args_json = arc_power_tauri::backend::wire::decode(&args)?.into_json()?;
@@ -4994,12 +4896,12 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             update_hub::handle(&app, &target, &channel, &args, build_kind)
         }).await.map_err(|error| error.to_string())?;
     }
-    if let Some(reply) = native_window_close_request(&channel, role, broker.mock_mode, &args,
+    if let Some(reply) = native_window_close_request(&channel, role, &args,
         || { handle_native_main_close(&window.app_handle(), &window, &broker); true },
         || broker.close_failed(window.app_handle().clone()))? {
         return Ok(reply);
     }
-    if !broker.mock_mode && channel == "window-minimize" {
+    if channel == "window-minimize" {
         let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
             arc_power_tauri::backend::wire::decode(&args)? else {
                 return Err("Expected argument array".into());
@@ -5009,7 +4911,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         broker.host_event_to(&target, "minimize", json!({}));
         return Ok(json!({"t":"undefined"}));
     }
-    if !broker.mock_mode && channel == "window-maximize-toggle" {
+    if channel == "window-maximize-toggle" {
         let arc_power_tauri::backend::wire::WireValue::Array(payloads) =
             arc_power_tauri::backend::wire::decode(&args)? else {
                 return Err("Expected argument array".into());
@@ -5044,12 +4946,16 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }
     }
     if arc_power_tauri::backend::stability_runtime::StabilityRuntime::should_handle(&channel, broker.mock_mode) {
-        let Some(service) = broker.stability.clone() else { return Err("Stability Lab is unavailable".into()); };
+        let Some(service) = broker.stability.clone() else { return Err("Stability test is unavailable".into()); };
+        let admissions = broker.tuning_admissions.clone();
         let channel = channel.clone();
         let args = args.clone();
         let active_invocation = active_invocation.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _active_invocation = active_invocation;
+            let _admission = if channel == "stability-run-cancel" {
+                Some(admissions.admit().map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?)
+            } else { None };
             service.handle(&channel, &args)
                 .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value))
         }).await.map_err(|error| error.to_string())?;
@@ -5087,7 +4993,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 .unwrap_or_else(|| Err("Device selection service is unavailable".into()))
         }).await.map_err(|error| error.to_string())?;
     }
-    if !broker.mock_mode && matches!(channel.as_str(), "overlay:get-state" | "overlay:toggle" | "overlay-resize") {
+    if matches!(channel.as_str(), "overlay:get-state" | "overlay:toggle" | "overlay-resize") {
         let result = if arc_power_tauri::backend::rtss_osd::RtssOsdHub::handles_overlay(&broker.native_store) {
             match channel.as_str() {
             "overlay:get-state" => broker.rtss_osd.state(),
@@ -5132,8 +5038,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         };
         return arc_power_tauri::backend::wire::encode_json(&result);
     }
-    if !broker.mock_mode && (matches!(channel.as_str(), "intel-driver-download-start" | "intel-driver-install" | "registry-catalog" | "registry-apply" | "recording-choose-folder" | "monitor-log-choose-folder" | "game-catalog-add")
-        || arc_power_tauri::backend::postprocess_sharpening::is_channel(&channel)) {
+    if native_invoke_uses_blocking_pool(&channel, broker.mock_mode) {
         // Long-running native work runs on the blocking pool: driver
         // transfers/installs can hold a worker for the 30-minute budget, and
         // registry helper calls and screen post-processing selection waits
@@ -5187,8 +5092,7 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     // Native preflight declined before a setter. Release the
                     // logical turn before the compatibility operation acquires
                     // it through the same native FIFO adapter.
-                    broker.wait_channel_ready(&channel)?;
-                    broker.request(json!({"kind":"invoke","target":target,"channel":channel,"args":args}))
+                    ordinary_apply_fallback(&broker, &target, &args)
                 }
                 NativeApplyRun::Failed(error) => Err(error),
             }
@@ -5209,6 +5113,27 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                 })
         }).await.map_err(|error| error.to_string())?;
         if let Some(result) = native { return result; }
+    }
+    if channel == "pcie:check-link" {
+        // Explicit one-shot read-only PCIe state check. The blocking pool
+        // waits off the async runtime thread; the driver call itself runs on
+        // a fresh dedicated OS thread inside pci_state_query. It is never
+        // wired through tuning admission, a write guard or an apply worker.
+        let store = broker.native_store.clone();
+        let build_kind = broker.build_kind;
+        let mock_mode = broker.mock_mode;
+        let task_channel = channel.clone();
+        let task_args = args.clone();
+        let native = tauri::async_runtime::spawn_blocking(move || {
+            arc_power_tauri::backend::services::invoke(&task_channel, &task_args,
+                arc_power_tauri::backend::services::ServiceContext {
+                    build_kind, mock_mode, store: &store,
+                })
+        }).await.map_err(|error| error.to_string())?;
+        return match native {
+            Some(result) => result,
+            None => Err("pcie:check-link is unavailable".into()),
+        };
     }
     if !broker.mock_mode && channel == "sysinfo:get" {
         // The first CIM collection can take seconds (and now has a hard 10 s
@@ -5236,6 +5161,10 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         let active_invocation = active_invocation.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _active_invocation = active_invocation;
+            // A journal update admitted before takeover must finish before
+            // recovery inspects whether the record is settled.
+            let _admission = broker.tuning_admissions.admit()
+                .map_err(|_| "stale-run:takeover-in-progress runId=unknown".to_owned())?;
             let record = match arc_power_tauri::backend::wire::decode(&args)? {
                 arc_power_tauri::backend::wire::WireValue::Array(items) if items.len() == 1 =>
                     items[0].clone().into_json()?,
@@ -5243,9 +5172,33 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
                     return Err("auto-oc-journal-write expects one journal record".into()),
                 _ => return Err("Expected argument array".into()),
             };
+            // The journal is the runner's run state and its recovery
+            // evidence: a revoked generation may not move it. A run that was
+            // never leased keeps the legacy behavior.
+            if let Some(stability) = broker.stability.as_ref() {
+                if let Some(run_id) = record.get("runId").and_then(Value::as_str) {
+                    stability.leases().validate_active(run_id, None)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            // Capture the complete baseline BEFORE the first sweep write; a
+            // read failure refuses the sweep (it would need native recovery).
+            native_checkpoint::capture_pre_sweep_for_sweep(&broker, &record)?;
             let written = broker.recovery.write_sweep_journal(&record)?;
             arc_power_tauri::backend::wire::encode_json(&written)
         }).await.map_err(|error| error.to_string())?;
+    }
+    if !broker.mock_mode && channel == "auto-oc-journal-clear" {
+        // Clearing is a runner action on recovery evidence: a revoked or
+        // takeover-owned generation may not erase it, and an unresolved
+        // takeover owns it until it settles.
+        return native_checkpoint::clear_sweep_journal_for_runner(&broker, &args)
+            .and_then(|value| arc_power_tauri::backend::wire::encode_json(&value));
+    }
+    // Both retest commands are owned by the native fail-closed Phase 1 seam;
+    // they never fall through to a compatibility or hardware implementation.
+    if matches!(channel.as_str(), "recovered-retest-status" | "recovered-retest-start") {
+        return native_checkpoint::recovered_retest_host(&broker, &channel, &args);
     }
     if let Some(result) = arc_power_tauri::backend::services::invoke(&channel, &args,
         arc_power_tauri::backend::services::ServiceContext { build_kind: broker.build_kind, mock_mode: broker.mock_mode, store: &broker.native_store }) {
@@ -5326,6 +5279,16 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
         }
         return result;
     }
+    if broker.mock_mode {
+        // Wave 2 (TD1): the native mock is the only backend a mock run may
+        // use. A channel it does not serve fails closed here instead of
+        // waiting on a compatibility broker that mock no longer spawns.
+        return Err(format!("{channel} is not available in mock mode"));
+    }
+    if let Some(refusal) = unclaimed_apply_refusal(&channel, role,
+        recovered_lock(&broker.writer).is_some()) {
+        return Err(refusal.into());
+    }
     let active_invocation = active_invocation.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _active_invocation = active_invocation;
@@ -5356,6 +5319,8 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
             // settings file. Hold the shared queue across that round trip;
             // nested native-store callbacks deliberately do not acquire it.
             arc_power_tauri::backend::settings_patch::with_save_queue(invoke)
+        } else if channel == "apply-settings" {
+            arc_power_tauri::backend::stability_runtime::with_tuning_writer(&broker.tuning_admissions, invoke)
         } else {
             invoke()
         }
@@ -5375,8 +5340,9 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
         }
         let native_recording_pill = role == Some("recording-status-pill")
             && broker.recording_status_pill.is_some();
-        if role == Some("splash") && broker.mock_mode { broker.wait_channel_ready("splash:update-choice")?; }
-        else if wait_for_device_manifest_before_renderer_ready(role, native_recording_pill) {
+        // Mock runs have no startup splash and no update prompt (TD6), so a
+        // splash role never waits on `splash:update-choice` here.
+        if wait_for_device_manifest_before_renderer_ready(role, native_recording_pill) {
             broker.wait_channel_ready("list-devices")?;
         }
         if native_recording_pill {
@@ -5384,6 +5350,12 @@ async fn renderer_ready(window: tauri::WebviewWindow, state: tauri::State<'_, Ar
         }
         if roles::role(&target) == Some("recording-toast") {
             flush_pending_recording_toast(&app);
+        }
+        if role == Some("main") {
+            // The rebuilt renderer is listening now (renderer_ready runs after
+            // its subscriptions register): hand off any pending restart
+            // notice instead of relying on the delayed backstop alone.
+            flush_pending_restart_notice(&app, &target);
         }
         if roles::role(&target) == Some("overlay") {
             publish_native_overlay_settings(&app, &broker, &target);
@@ -5489,7 +5461,7 @@ pub(crate) fn create_auxiliary_window(app: &tauri::AppHandle, target: &str, role
     if role == "main" || roles::role(target) != Some(role) { return Err("Invalid auxiliary role label".into()); }
     if app.get_webview_window(target).is_some() { return Err("Auxiliary target already exists".into()); }
     let document = roles::document(role).ok_or("Unknown auxiliary role")?;
-    let (red, green, blue) = roles::theme_background(theme.unwrap_or("dark")).ok_or("Invalid auxiliary theme")?;
+    let (red, green, blue) = roles::theme_background(theme.unwrap_or(DEFAULT_THEME)).ok_or("Invalid auxiliary theme")?;
     let mut url = url::Url::parse(&format!("tauri://localhost/{document}")).map_err(|e| e.to_string())?;
     if let Some(theme) = theme {
         url.query_pairs_mut().append_pair("theme", theme);
@@ -5910,7 +5882,24 @@ impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJour
             return Ok(());
         }
         let settings = arc_power_tauri::backend::auto_oc_journal::journal_restore_settings(journal);
-        self.hardware().patch_reset(&target, &settings).map(|_| ())
+        // The temperature limit is isolated first (the apply channel declines
+        // a mixed temp patch before any write), then the remaining recorded
+        // settings as one patch. Each patch is verified against its own
+        // apply's read-back here; the recovery driver re-reads the live tuple
+        // after this returns and only then clears the journal, so a partial
+        // failure keeps the journal for an idempotent retry.
+        arc_power_tauri::backend::auto_oc_journal::apply_journal_restore(&settings, &|patch| {
+            self.hardware().patch_reset(&target, patch)
+        }, &|patch| {
+            // The temperature leg never rides the direct patch lane: it is
+            // declined there for every shape. patch_temperature runs the
+            // real broker-leased temperature apply under this target's
+            // canonical identity (and skips the write when an identity-
+            // bound read already proves the recorded value).
+            self.hardware().patch_temperature(&target, patch)
+        }, &|| {
+            self.hardware().read_state(&target)
+        })
     }
 
     fn clear(&self, journal: &arc_power_tauri::backend::auto_oc::Journal) -> Result<(), String> {
@@ -5932,6 +5921,106 @@ impl arc_power_tauri::backend::auto_oc_journal::JournalRecoveryIo for NativeJour
             &self.hardware(), &target)?;
         Ok(Some(verdict == arc_power_tauri::backend::tuning_recovery::StockVerdict::Stock))
     }
+}
+
+/// The production journal seam for the Auto Tuning recovery transaction.
+/// `inspect` is the store's one read; `clear_if_matches` is its exact-record
+/// conditional removal, so a record replaced between the two is kept.
+struct HostJournalIo<'a> {
+    store: &'a arc_power_tauri::backend::auto_oc_journal::AutoOcJournalStore,
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RecoveryJournalIo for HostJournalIo<'_> {
+    fn inspect(&self) -> arc_power_tauri::backend::auto_oc_journal::PendingJournal {
+        arc_power_tauri::backend::auto_oc_journal::inspect_pending(self.store)
+    }
+
+    fn clear_if_matches(
+        &self,
+        expected: &arc_power_tauri::backend::auto_oc::Journal,
+    ) -> Result<bool, String> {
+        match self.store.clear_if_matches(expected) {
+            Ok(()) => Ok(true),
+            // The record is no longer the one inspected (replaced by a sweep
+            // or a manual lease): it is kept, never consumed by a stale
+            // decision.
+            Err(error) if error.contains("changed") || error.contains("pending") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The production settings seam. Every read/write runs while the gate owns
+/// `SAVE_QUEUE`; the save uses the under-queue variant (the mutex is not
+/// reentrant). The tray/cache publication runs after the gates are released.
+struct HostSettingsIo<'a> {
+    broker: &'a Arc<Broker>,
+    app: &'a tauri::AppHandle,
+}
+
+impl arc_power_tauri::backend::recovery_transaction::RecoverySettingsIo
+    for HostSettingsIo<'_>
+{
+    fn load(&self) -> Result<arc_power_tauri::backend::recovery_transaction::SettingsDocuments, String> {
+        let settings = self.broker.native_store.settings_store().load_settings()?;
+        let profiles = native_store_json(&self.broker.native_store, "load-profiles")?;
+        let profiles = profiles
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "the profiles document is not an array".to_owned())?;
+        Ok(arc_power_tauri::backend::recovery_transaction::SettingsDocuments {
+            settings,
+            profiles,
+        })
+    }
+
+    fn save_deactivation(
+        &self,
+        patch: &Value,
+    ) -> Result<Value, arc_power_tauri::backend::recovery_transaction::SettingsSaveFailure> {
+        arc_power_tauri::backend::settings_patch::save_under_save_queue(
+            &self.broker.native_store,
+            patch,
+            self.broker.build_kind,
+        )
+        .map_err(|error| arc_power_tauri::backend::recovery_transaction::SettingsSaveFailure {
+            message: error.message,
+            committed: error.committed,
+        })
+    }
+
+    fn publish_commit(&self, _settings: &Value) {
+        push_settings_cache(self.broker);
+        let _ = tray::rebuild(self.app, &self.broker.native_store);
+    }
+}
+
+/// Run one admitted Auto Tuning recovery transaction on its worker thread.
+/// The session is dropped only after the decision is durable: a caller that
+/// timed out no longer holds it, but the worker does.
+fn execute_recovery_transaction(
+    broker: &Arc<Broker>,
+    app: &tauri::AppHandle,
+    device_id: u64,
+    request: &arc_power_tauri::backend::recovery_transaction::RecoveryRequest,
+    session: native_tuning_safety::RecoverySession,
+) -> arc_power_tauri::backend::recovery_transaction::RecoveryReply {
+    use arc_power_tauri::backend::recovery_transaction as transaction;
+    let hardware = native_tuning_safety::BrokerHardware::new(broker);
+    let journal = HostJournalIo { store: broker.native_store.auto_oc_journal() };
+    let settings = HostSettingsIo { broker, app };
+    let gates = native_tuning_safety::HostWriteGates { broker };
+    let context = transaction::RecoveryContext {
+        device_id,
+        mock: broker.mock_mode,
+        hardware: &hardware,
+        journal: &journal,
+        settings: &settings,
+        gates: &gates,
+    };
+    let reply = transaction::run_recovery_transaction(request, &context);
+    drop(session);
+    reply
 }
 
 /// Admit one recovery through the single owner, logging a refusal. A refusal
@@ -6157,6 +6246,29 @@ fn recover_auto_oc_journal(
         PendingJournal::Exact(journal) => journal,
     };
     if !arc_power_tauri::backend::auto_oc::journal_pending(&journal) { return "no-journal".into(); }
+    // A native takeover owns the recovery evidence of its run until it settles.
+    // Consuming the journal here would race its restore and could clear what it
+    // still needs; an unresolved record deliberately blocks the next start too.
+    match broker.native_store.tuning_checkpoint().takeover() {
+        Ok(Some(takeover)) if takeover.blocks_tuning() => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=journal-recovery reason={reason} outcome=takeover-pending takeoverId={} phase={}",
+                wall_clock_ms(), std::process::id(), takeover.takeover_id, takeover.phase.as_str(),
+            ));
+            return format!("skipped: native takeover {} is unresolved ({})",
+                takeover.takeover_id, takeover.phase.as_str());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            // An unreadable checkpoint grants no authority and is never
+            // repaired by recovery; the journal is kept.
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=journal-recovery reason={reason} outcome=checkpoint-unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            return "skipped: the tuning checkpoint is unreadable".into();
+        }
+    }
     // A manual lease belongs to the Stability revert finalizer. The decision
     // comes from the inspected record, before any write guard or GPU IO, so a
     // non-boot recovery cannot clear or re-restore a live revert.
@@ -6288,21 +6400,340 @@ fn emit_restart_notice(app: &tauri::AppHandle, target: &str, note: Value) {
     ));
 }
 
+/// The pending restart notice, held until the rebuilt renderer signals it
+/// is listening via renderer_ready. The delayed emit remains as a backstop
+/// for a renderer that never signals; taking the pending value is what makes
+/// the send exactly-once across both paths (the recording-toast pattern).
+#[cfg(windows)]
+static PENDING_RESTART_NOTICE: Mutex<Option<(String, Value)>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn stash_pending_restart_notice(target: &str, note: &Value) {
+    if let Ok(mut pending) = PENDING_RESTART_NOTICE.lock() {
+        *pending = Some((target.to_owned(), note.clone()));
+    }
+}
+
+#[cfg(windows)]
+fn take_pending_restart_notice(target: &str) -> Option<Value> {
+    let mut pending = PENDING_RESTART_NOTICE.lock().ok()?;
+    let (pending_target, note) = pending.as_ref()?;
+    if pending_target == target {
+        pending.take().map(|(_, note)| note)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn flush_pending_restart_notice(app: &tauri::AppHandle, target: &str) -> bool {
+    match take_pending_restart_notice(target) {
+        Some(note) => {
+            emit_restart_notice(app, target, note);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(windows)]
 fn deliver_restart_notice(app: &tauri::AppHandle, target: &str, note: Value, reloaded: bool) {
+    stash_pending_restart_notice(target, &note);
     match restart_notice_delivery(reloaded) {
-        RestartNoticeDelivery::Immediate => emit_restart_notice(app, target, note),
+        RestartNoticeDelivery::Immediate => { flush_pending_restart_notice(app, target); }
         RestartNoticeDelivery::AfterReload => {
             let app = app.clone();
             let target = target.to_owned();
             std::thread::spawn(move || {
-                // One delayed delivery: the rebuilt renderer registers its
-                // listeners while loading, and an immediate send would race
-                // that registration. There is no second delivery.
+                // Backstop only: renderer_ready normally flushes the pending
+                // notice the moment the rebuilt renderer is listening. This
+                // delayed flush covers a renderer that never signals, and
+                // taking the pending value makes a second send impossible.
                 std::thread::sleep(Duration::from_millis(1200));
-                emit_restart_notice(&app, &target, note);
+                flush_pending_restart_notice(&app, &target);
             });
         }
+    }
+}
+
+/// The one WebView-fault recovery admission. Both the immediate settle path
+/// and the liveness-takeover path act for the same owner, so the owner is
+/// named exactly once in production source.
+#[cfg(windows)]
+fn admit_webview_fault_recovery(broker: &Arc<Broker>)
+    -> Result<native_tuning_safety::RecoverySession, String> {
+    admit_recovery(broker,
+        arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery)
+}
+
+/// Wait out a liveness challenge and, when it was not acknowledged, start the
+/// native takeover. Runs off the WebView2 callback thread: the challenge is
+/// bounded (2 s) and must never block the process-failure handler.
+#[cfg(windows)]
+fn schedule_liveness_expiry(
+    broker: Arc<Broker>,
+    app: tauri::AppHandle,
+    target: String,
+    kind: String,
+    process: String,
+    challenge: arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) {
+    std::thread::spawn(move || {
+        let Some(stability) = broker.stability.clone() else { return; };
+        let liveness = stability.liveness();
+        let settlement = liveness.wait_for_settlement(Duration::from_millis(challenge.deadline_ms));
+        if settlement.is_none() {
+            // The deadline passed with the challenge still pending. An ack
+            // that won the race settled it first and is never overridden.
+            liveness.expire(&challenge.challenge_id, wall_clock_ms() as u64);
+        }
+        if liveness.settlement().is_some_and(|settlement| settlement.acknowledged()) {
+            append_diagnostic("webview2.log", &format!(
+                "{} pid={} event=liveness-acknowledged runId={} generation={}",
+                wall_clock_ms(), std::process::id(), challenge.run_id, challenge.generation,
+            ));
+            return;
+        }
+        begin_render_fault_takeover(&broker, &app, &target, &kind, &process, &challenge);
+    });
+}
+
+/// Revoke the runner generation, finish the unresponsive run and settle the GPU
+/// through the one recovery admission. A takeover records its intent durably
+/// before it takes any gate and never clears evidence it could not verify.
+#[cfg(windows)]
+fn begin_render_fault_takeover(
+    broker: &Arc<Broker>,
+    app: &tauri::AppHandle,
+    target: &str,
+    kind: &str,
+    process: &str,
+    challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) {
+    let Some(stability) = broker.stability.clone() else { return; };
+    let at_ms = wall_clock_ms() as u64;
+    // The checkpoint authority for this run, when a sweep recorded one. An
+    // unreadable document grants no authority and is never repaired.
+    let store = broker.native_store.tuning_checkpoint();
+    let checkpoint_run = match store.read() {
+        Ok(Some(document)) => document.pre_sweep.as_ref()
+            .map(|record| (record.binding.run_id.clone(), record.identity.clone())),
+        Ok(None) => None,
+        Err(error) => {
+            append_diagnostic("auto-oc.log", &format!(
+                "{} pid={} event=takeover checkpoint=unreadable error={error}",
+                wall_clock_ms(), std::process::id(),
+            ));
+            None
+        }
+    };
+    // 1. Revoke first: every later runner action - apply, window start/cancel,
+    //    run-state update, evidence clear - is stale from this point. Both the
+    //    Stability window's lease and the durable checkpoint run's lease are
+    //    revoked, so no id form can reauthorize the runner.
+    let leases = stability.leases();
+    let report_revoke = |run_id: &str, result: Result<arc_power_tauri::backend::tuning_takeover::Revocation,
+        arc_power_tauri::backend::tuning_takeover::StaleRunError>| -> bool {
+        match result {
+            Ok(revocation) => {
+                append_diagnostic("auto-oc.log", &format!(
+                    "{} pid={} event=takeover-revoke runId={} previousGeneration={} revokedGeneration={}",
+                    wall_clock_ms(), std::process::id(), revocation.run_id,
+                    revocation.previous_generation, revocation.revoked_generation,
+                ));
+                true
+            }
+            Err(error) => {
+                append_diagnostic("auto-oc.log", &format!(
+                    "{} pid={} event=takeover-revoke outcome=refused runId={run_id} error={error}",
+                    wall_clock_ms(), std::process::id(),
+                ));
+                false
+            }
+        }
+    };
+    let durable = checkpoint_run.as_ref().map(|(run_id, _)| run_id.as_str());
+    let (primary, secondary) = leases.revoke_pair(&challenge.run_id, durable, "liveness-timeout", at_ms);
+    if !report_revoke(&challenge.run_id, primary) { return; }
+    if let (Some(run_id), Some(result)) = (durable, secondary) {
+        report_revoke(run_id, result);
+    }
+    // 2. Finish the run: the recovery admission refuses while one is active.
+    //    A runner that acknowledged in the race keeps its run.
+    if !stability.finish_unresponsive_run(&challenge.run_id) {
+        append_diagnostic("auto-oc.log", &format!(
+            "{} pid={} event=takeover outcome=runner-acknowledged runId={}",
+            wall_clock_ms(), std::process::id(), challenge.run_id,
+        ));
+        return;
+    }
+    // 3. The checkpoint takeover records its intent and drains admitted
+    //    writes BEFORE the single recovery admission is taken; the journal
+    //    path has no checkpoint intent and admits directly.
+    let (summary, settled) = match checkpoint_run {
+        Some((run_id, identity)) =>
+            run_checkpoint_takeover(broker, &stability, &run_id, &identity, challenge),
+        None => {
+            // The single recovery admission owns the GPU from here. A refusal
+            // means another owner is still finishing: nothing is written and
+            // the revocation keeps later runner work rejected.
+            let session = match admit_webview_fault_recovery(broker) {
+                Ok(session) => session,
+                Err(error) => {
+                    append_diagnostic("auto-oc.log", &format!(
+                        "{} pid={} event=takeover outcome=admission-refused runId={} error={error}",
+                        wall_clock_ms(), std::process::id(), challenge.run_id,
+                    ));
+                    return;
+                }
+            };
+            let session = Some(session);
+            let authority = journal_authority(&session);
+            let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
+            (format!("journal-recovery={recovery}"), true)
+        }
+    };
+    append_diagnostic("auto-oc.log", &format!(
+        "{} pid={} event=takeover outcome={} runId={} {summary}",
+        wall_clock_ms(), std::process::id(),
+        if settled { "settled" } else { "blocked" }, challenge.run_id,
+    ));
+    // The runner is gone either way; rebuild the view. A blocked takeover keeps
+    // its durable record and the recovery gate, so the rebuilt renderer can
+    // observe the status but can never inherit the lease or start tuning.
+    let note = json!({
+        "reason": "The tuning runner stopped answering; the host took over GPU tuning.",
+        "kind": kind, "process": process, "takeover": summary,
+        "settled": settled,
+    });
+    let reloaded = match app.get_webview_window(target) {
+        Some(window) => window.reload().is_ok(),
+        None => false,
+    };
+    deliver_restart_notice(app, target, note, reloaded);
+}
+
+/// The checkpoint half of a takeover: restore the last eligible host tuple (or
+/// the complete pre-sweep baseline) under the recovery-gate lock order, prove
+/// every axis by an independent read, and clear the durable record only after
+/// that proof is recorded. The durable intent and the write drain land BEFORE
+/// the recovery admission, so no gate is ever held ahead of the record.
+/// Returns (diagnostic summary, settled).
+#[cfg(windows)]
+fn run_checkpoint_takeover(
+    broker: &Arc<Broker>,
+    stability: &Arc<arc_power_tauri::backend::stability_runtime::StabilityRuntime>,
+    run_id: &str,
+    identity: &arc_power_tauri::backend::tuning_checkpoint::CheckpointIdentity,
+    challenge: &arc_power_tauri::backend::tuning_takeover::LivenessChallenge,
+) -> (String, bool) {
+    use arc_power_tauri::backend::{
+        tdr_policy::TdrState,
+        tuning_takeover::{
+            restore_and_verify, TakeoverReason,
+        },
+    };
+    let store = broker.native_store.tuning_checkpoint();
+    let target = match arc_power_tauri::backend::tuning_recovery::RecoveryTarget::resolve(&identity.device_key) {
+        Ok(target) => target,
+        Err(error) => return (format!("checkpoint-target-unavailable={error}"), false),
+    };
+    let takeover_id = format!("takeover-{}-{}", challenge.run_id, wall_clock_ms());
+    let request = native_checkpoint::TakeoverRequest {
+        takeover_id: &takeover_id,
+        run_id,
+        lease_run_id: &challenge.run_id,
+        generation: challenge.generation,
+        reason: TakeoverReason::LivenessTimeout,
+        at_ms: wall_clock_ms() as u64,
+        identity: identity.clone(),
+        // Policy is re-assessed under the recovery gates before selection.
+        policy_allows: false,
+        // The association must be inspected after the drain under the write
+        // gates, not captured before already-admitted journal updates finish.
+        journal: None,
+    };
+    // 4. The durable intent lands BEFORE the single recovery admission, so no
+    //    gate is ever held ahead of the record. A record that cannot be
+    //    written returns here with nothing taken.
+    match native_checkpoint::record_takeover_intent(store, &stability.leases(), &request) {
+        Ok(native_checkpoint::TakeoverIntent::Recorded(_)) => {}
+        Ok(native_checkpoint::TakeoverIntent::Blocked { record, reason }) => {
+            return (format!("checkpoint=blocked phase={} reason={reason}", record.phase.as_str()), false);
+        }
+        Err(error) => return (format!("checkpoint=failed error={error}"), false),
+    }
+    // 5. Only now is the recovery gate taken; a refusal leaves the durable
+    //    record blocking instead of pretending the takeover never started.
+    let session = match admit_webview_fault_recovery(broker) {
+        Ok(session) => session,
+        Err(error) => {
+            return (format!("checkpoint=blocked reason=admission-refused:{error}"), false);
+        }
+    };
+    // 6. Under the gate: close write admission, drain (bounded), restore.
+    let record = match native_checkpoint::drain_takeover(store, &broker.tuning_admissions, &request) {
+        Ok(native_checkpoint::TakeoverBegin::Ready(record)) => record,
+        Ok(native_checkpoint::TakeoverBegin::Blocked { record, reason }) => {
+            return (format!("checkpoint=blocked phase={} reason={reason}", record.phase.as_str()), false);
+        }
+        Ok(native_checkpoint::TakeoverBegin::DrainTimeout(record)) => {
+            return (format!("checkpoint=drain-timeout phase={} outstanding={}",
+                record.phase.as_str(),
+                record.drain.as_ref().map(|drain| drain.outstanding_at_deadline).unwrap_or(0)), false);
+        }
+        Err(error) => return (format!("checkpoint=failed error={error}"), false),
+    };
+    // Hold the established write gates across the journal inspection,
+    // authority decision and restore. A timed-out manual lease worker retains
+    // its write fence, so it cannot change the journal behind this decision.
+    let result = native_checkpoint::with_takeover_gates(broker, |held| {
+        // Fatal, unknown or reboot-pending policy forbids checkpoint recovery.
+        let policy = arc_power_tauri::backend::tdr_policy::TdrPolicy::system(broker.native_store.root());
+        policy.invalidate();
+        let verdict = policy.cached();
+        let request = native_checkpoint::TakeoverRequest {
+            policy_allows: verdict.state == TdrState::Safe && !verdict.reboot_pending,
+            ..request
+        };
+        Ok(native_checkpoint::settle_takeover_with_journal(store,
+            broker.native_store.auto_oc_journal(), &stability.leases(),
+            &broker.tuning_admissions, &request, record, || {
+                let caps = arc_power_tauri::backend::services::recovery_capabilities_for_target(
+                    &target.physical_target(), &broker.native_store)?;
+                arc_power_tauri::backend::tuning_checkpoint::CheckpointIdentity::from_capabilities(
+                    target.device_key(), &caps)
+            }, |tuple| {
+                let mut io = native_checkpoint::GatedTupleIo { broker, target: target.clone(), held };
+                restore_and_verify(&mut io, tuple)
+            }))
+    });
+    // The decision is durable (or honestly blocked) before the admission is
+    // released.
+    drop(session);
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return (format!("checkpoint=blocked reason={error}"), false),
+    };
+    match result {
+        Ok(native_checkpoint::TakeoverStep::Settled(record)) => (
+            format!("checkpoint=restored authority={} axes={}",
+                record.recovery.as_ref().map(|recovery| recovery.authority.as_str()).unwrap_or("none"),
+                record.recovery.as_ref().map(|recovery| recovery.target_axes.len()).unwrap_or(0)),
+            true,
+        ),
+        Ok(native_checkpoint::TakeoverStep::Blocked { record, reason }) => (
+            format!("checkpoint=blocked phase={} reason={reason}",
+                record.phase.as_str()),
+            false,
+        ),
+        Ok(native_checkpoint::TakeoverStep::DrainTimeout(record)) => (
+            format!("checkpoint=drain-timeout phase={} outstanding={}",
+                record.phase.as_str(),
+                record.drain.as_ref().map(|drain| drain.outstanding_at_deadline).unwrap_or(0)),
+            false,
+        ),
+        Err(error) => (format!("checkpoint=failed error={error}"), false),
     }
 }
 
@@ -6330,14 +6761,23 @@ fn restore_after_webview_process_failure(
     // and retest for 60 s. Reloading here would destroy the runner mid-sweep and
     // skip its restore/keep decision. With no run active this stays a host
     // notice plus the normal settle/reload path.
-    let run_evidence = matches!(kind, "gpu-process-exited" | "render-process-unresponsive")
-        && broker.stability.as_ref()
-            .is_some_and(|stability| stability.note_render_fault(kind));
+    let disposition = matches!(kind, "gpu-process-exited" | "render-process-unresponsive")
+        .then(|| broker.stability.as_ref().map(|stability| stability.note_render_fault(kind)))
+        .flatten();
+    let run_evidence = disposition.as_ref().is_some_and(
+        arc_power_tauri::backend::stability_runtime::RenderFaultDisposition::is_run_evidence);
     if run_evidence {
         append_diagnostic("webview2.log", &format!(
             "{} pid={} event=process-failed-run-evidence kind={} process={} target={}",
             wall_clock_ms(), std::process::id(), kind, process, target,
         ));
+        // A challenge was issued: the runner has the deadline to prove it is
+        // still alive. A timeout, a destroyed renderer or an invalid ack takes
+        // the takeover path; a valid ack leaves the run to its classifier.
+        if let Some(arc_power_tauri::backend::stability_runtime::RenderFaultDisposition::Challenged(challenge)) = disposition {
+            schedule_liveness_expiry(broker.clone(), app.clone(), target.to_owned(),
+                kind.to_owned(), process.to_owned(), challenge);
+        }
         return;
     }
     if let Some(stability) = broker.stability.as_ref() {
@@ -6348,8 +6788,22 @@ fn restore_after_webview_process_failure(
     // exactly the situation this path exists for. A refused admission means a
     // run or another recovery owns the GPU; the view still reloads and the
     // journal is kept for the next boot.
-    let session = admit_recovery(broker,
-        arc_power_tauri::backend::stability_runtime::RecoveryOwner::WebViewFaultRecovery).ok();
+    // Snapshot the interrupted run BEFORE reconciliation may clear its
+    // journal: the rebuilt renderer needs the run identity and tab even
+    // when the restore below succeeds and removes the record.
+    let interrupted = {
+        use arc_power_tauri::backend::auto_oc_journal::{
+            inspect_pending, interrupted_run, PendingJournal,
+        };
+        match inspect_pending(&broker.native_store.auto_oc_journal()) {
+            PendingJournal::Exact(journal)
+                if arc_power_tauri::backend::auto_oc::journal_pending(&journal) => {
+                    interrupted_run(&journal)
+                }
+            _ => None,
+        }
+    };
+    let session = admit_webview_fault_recovery(broker).ok();
     let authority = journal_authority(&session);
     let recovery = recover_auto_oc_journal_bounded(broker, authority, session);
     append_diagnostic("webview2.log", &format!(
@@ -6361,6 +6815,10 @@ fn restore_after_webview_process_failure(
         "kind": kind,
         "process": process,
         "recovery": recovery,
+        // The pre-recovery journal snapshot serializes as-is (camelCase):
+        // its optional verified summary lets the rebuilt renderer offer an
+        // explicit retest, and an old renderer simply ignores the field.
+        "interruptedRun": interrupted.as_ref().map(|run| serde_json::to_value(run).unwrap_or(Value::Null)),
     });
     // Reload rather than destroy: the window, its bounds and role survive.
     // Whether the notice is delayed or immediate, it is sent exactly once.
@@ -6379,6 +6837,7 @@ fn restore_after_webview_process_failure(
     };
     deliver_restart_notice(app, target, note, reloaded);
 }
+
 
 #[cfg(windows)]
 fn install_process_failure_handler(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -6497,6 +6956,18 @@ fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 #[cfg(not(windows))]
 fn acquire_single_instance() -> Option<()> { None }
 
+/// Wave 2 (TD7/R5): mock runs have no recording engine and no fixture media.
+/// Every media request gets this deterministic, bounded 404 instead of a wait
+/// on a broker channel a brokerless mock can never publish.
+fn mock_media_unavailable_response() -> Result<tauri::http::Response<Vec<u8>>, String> {
+    tauri::http::Response::builder()
+        .status(404)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(b"Media playback is unavailable in mock mode".to_vec())
+        .map_err(|error| error.to_string())
+}
+
 fn main() {
     // The standard setup's uninstaller asks this binary for the profile-cleanup
     // decision. Answer argv after the panic hook (so a failure in this mode still
@@ -6530,6 +7001,18 @@ fn main() {
     } else {
         install_panic_hook();
     }
+    // Debug-only read-only A380 identity diagnostic: one categorical JSON
+    // report on stdout and exit before single-instance, profile/boot apply or
+    // any Tauri/WebView2 startup. It never acquires apply locks and never
+    // calls a waiver or setter.
+    #[cfg(debug_assertions)]
+    if std::env::args_os().skip(1).any(|argument| argument.to_string_lossy() == "--a380-identity-diagnostic") {
+        let report = arc_power_tauri::backend::services::a380_identity_diagnostic();
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{report}");
+        let _ = stdout.flush();
+        std::process::exit(0);
+    }
     let launch_args: Vec<String> = std::env::args().skip(1).collect();
     // Boot attribution: the first line in host.log proves the diagnostics path
     // works and dates the process, which a release build has no stderr for.
@@ -6561,12 +7044,6 @@ fn main() {
         Err(error) => { eprintln!("{error}"); std::process::exit(1); },
         _ => {}
     }
-    if lifecycle::is_boot_apply(&launch_args) {
-        match runtime::run_boot_apply() {
-            Ok(code) => std::process::exit(code),
-            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
-        }
-    }
     // Only one Arc Power instance may own the tray, overlays, hotkeys and
     // recording engine. Mock runs (smoke/UI tests) are exempt so parallel
     // harnesses still work; a second real launch exits quietly.
@@ -6574,7 +7051,7 @@ fn main() {
     // newer registered Arc Power before it can claim the single-instance
     // mutex below or start the broker/backend. The internal worker modes
     // above (portable update, registry helper, installer handoff, relaunch
-    // waiter, boot-apply) dispatch and exit before this point, and the
+    // waiter) dispatch and exit before this point, and the
     // guard itself skips portable, mock, and already-redirected launches.
     // A spawn failure fails closed: starting the stale UI would silently
     // hide the newer registered build.
@@ -6611,34 +7088,16 @@ fn main() {
             let mock = broker.mock_mode;
             std::thread::spawn(move || {
                 let response = (|| -> Result<tauri::http::Response<Vec<u8>>, String> {
+                    if mock { return mock_media_unavailable_response(); }
                     let url = protocol::media_source_url(&request.uri().to_string())?;
                     let method = request.method().as_str();
                     if !matches!(method, "GET" | "HEAD") { return Err("Unsupported media method".into()); }
                     let range = request.headers().get("range").and_then(|value| value.to_str().ok());
-                    if mock {
-                        let mut headers = json!({});
-                        if let Some(range) = range { headers["range"] = json!(range); }
-                        broker.wait_channel_ready("recording-clip-url")?;
-                        let value = broker.request(json!({"kind":"media","target":"main","request":{"url":url,"method":method,"headers":headers}}))?;
-                        let status = value["status"].as_u64().filter(|status| matches!(status, 200 | 206 | 404 | 405 | 413 | 416 | 500)).ok_or("Invalid media status")? as u16;
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(value["bodyBase64"].as_str().unwrap_or("")).map_err(|error| error.to_string())?;
-                        if bytes.len() > protocol::MAX_MEDIA_BODY { return Err("Media response exceeds bounded range limit".into()); }
-                        let mut response = tauri::http::Response::builder().status(status);
-                        if let Some(headers) = value["headers"].as_object() {
-                            for name in ["content-type", "content-length", "content-range", "accept-ranges", "cache-control"] {
-                                if let Some(value) = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value.as_str()) {
-                                    response = response.header(name, value);
-                                }
-                            }
-                        }
-                        response.body(bytes).map_err(|error| error.to_string())
-                    } else {
-                        let media = arc_power_tauri::backend::recording_playback::serve(
-                            &broker.native_store, &url, method, range, protocol::MAX_MEDIA_BODY)?;
-                        let mut response = tauri::http::Response::builder().status(media.status);
-                        for (name, value) in media.headers { response = response.header(name, value); }
-                        response.body(media.body).map_err(|error| error.to_string())
-                    }
+                    let media = arc_power_tauri::backend::recording_playback::serve(
+                        &broker.native_store, &url, method, range, protocol::MAX_MEDIA_BODY)?;
+                    let mut response = tauri::http::Response::builder().status(media.status);
+                    for (name, value) in media.headers { response = response.header(name, value); }
+                    response.body(media.body).map_err(|error| error.to_string())
                 })().unwrap_or_else(|error| tauri::http::Response::builder().status(404).body(error.into_bytes()).unwrap());
                 responder.respond(response);
             });
@@ -6651,7 +7110,7 @@ fn main() {
             let navigation_app = app.handle().clone();
             let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("renderer/index.html".into()))
                 .title("Arc Power").inner_size(1280.0, 820.0).min_inner_size(980.0, 640.0)
-                .decorations(false).visible(false).background_color(tauri::webview::Color(13, 17, 23, 255))
+                .decorations(false).visible(false).background_color(tauri::webview::Color(7, 10, 28, 255))
                 .on_navigation(move |url| {
                     let allowed = protocol::trusted_main_url(url);
                     if allowed {
@@ -6682,7 +7141,7 @@ fn main() {
             }
             let broker = Broker::start(app.handle().clone()).map_err(std::io::Error::other)?;
             let startup_splash_expected = should_start_native_startup_update(&broker, &setup_launch_args);
-            let startup_main_reveal_expected = native_startup_reveal_expected(broker.mock_mode, broker.build_kind);
+            let startup_main_reveal_expected = native_startup_reveal_expected(broker.mock_mode);
             broker.startup_main_reveal_expected.store(startup_main_reveal_expected, std::sync::atomic::Ordering::SeqCst);
             broker.startup_splash_expected.store(startup_splash_expected, std::sync::atomic::Ordering::SeqCst);
             if startup_splash_expected {
@@ -6709,6 +7168,10 @@ fn main() {
             // readiness events that arrived during setup.
             broker.startup_configuration_ready.store(true, std::sync::atomic::Ordering::SeqCst);
             reconcile_failed_main_startup(app.handle(), &broker);
+            // Mock never reaches the renderer-ready handoff, so reveal its main
+            // window here: the compatibility service used to issue that window
+            // operation and no longer runs.
+            if broker.mock_mode { reveal_native_main_after_startup(app.handle(), &broker); }
             dismiss_startup_splash_when_renderers_ready(app.handle(), &broker);
             #[cfg(windows)]
             install_process_failure_handler(&window)?;
@@ -6728,7 +7191,13 @@ fn main() {
                         }
                     } else {
                         api.prevent_close();
-                        if target == "main" && state.failed.load(std::sync::atomic::Ordering::SeqCst) {
+                        if target == "main" && state.mock_mode {
+                            // Mock runs have no tray, so the product close policy
+                            // is a plain exit - never a hide or a broker "close".
+                            if let Some(main_window) = window.app_handle().get_webview_window("main") {
+                                handle_native_main_close(window.app_handle(), &main_window, state.inner());
+                            }
+                        } else if target == "main" && state.failed.load(std::sync::atomic::Ordering::SeqCst) {
                             state.inner().close_failed(window.app_handle().clone());
                         } else if roles::role(target) == Some("tray-menu") {
                             // The menu is a reusable hidden surface, never a
@@ -6818,6 +7287,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_blocking_pool_covers_profile_transfer_file_channels_and_existing_channels() {
+        for channel in [
+            "intel-driver-download-start",
+            "intel-driver-install",
+            "registry-catalog",
+            "registry-apply",
+            "recording-choose-folder",
+            "monitor-log-choose-folder",
+            "game-catalog-add",
+            "profiles-export-file",
+            "profiles-import-file",
+            "postprocess-sharpening:select-window",
+            "arc-super-resolution:set",
+        ] {
+            assert!(
+                native_invoke_uses_blocking_pool(channel, false),
+                "{channel} must use the blocking pool in non-mock mode"
+            );
+            assert!(
+                !native_invoke_uses_blocking_pool(channel, true),
+                "{channel} must not take the non-mock blocking branch in mock mode"
+            );
+        }
+        for channel in ["profiles-export", "profiles-import", "unknown"] {
+            assert!(
+                !native_invoke_uses_blocking_pool(channel, false),
+                "{channel} must keep its existing dispatch"
+            );
+        }
+    }
 
     #[test]
     fn shared_webview_browser_arguments_cannot_diverge() {
@@ -7005,28 +7506,22 @@ mod tests {
         assert!(phases.is_empty(), "the tray path records no boot phases: {phases:?}");
     }
     #[test]
-    fn boot_report_route_uses_native_owner_even_when_compatibility_writer_exists() {
-        // Elevated non-mock dev can have both an Electron writer and a native
-        // boot worker. Writer presence must not select the legacy query path.
+    fn boot_report_route_prefers_the_native_owner_and_never_queries_a_broker() {
+        // Elevated non-mock runs with a native boot worker read the native
+        // report store.
         assert_eq!(
-            boot_apply_outcome_route(true, false, true),
+            boot_apply_outcome_route(true, false),
             BootApplyOutcomeRoute::NativeReport
         );
-        // A writer-present host without native boot ownership must preserve
-        // Electron's legacy response.
         assert_eq!(
-            boot_apply_outcome_route(false, false, true),
-            BootApplyOutcomeRoute::Compatibility
-        );
-        assert_eq!(
-            boot_apply_outcome_route(true, true, true),
-            BootApplyOutcomeRoute::Compatibility,
-            "mock runs keep the Electron compatibility result"
-        );
-        assert_eq!(
-            boot_apply_outcome_route(false, false, false),
+            boot_apply_outcome_route(true, true),
             BootApplyOutcomeRoute::NoReport,
-            "without a native owner or compatibility writer there is no outcome source"
+            "mock runs never query a compatibility broker"
+        );
+        assert_eq!(
+            boot_apply_outcome_route(false, false),
+            BootApplyOutcomeRoute::NoReport,
+            "without a native owner there is no outcome source"
         );
     }
 
@@ -7360,14 +7855,24 @@ mod tests {
     }
 
     #[test]
-    fn mock_tray_rebuild_requests_route_to_the_native_tray() {
+    fn mock_tray_rebuild_is_a_no_op_success_and_real_runs_rebuild() {
         let mut rebuilt = false;
         let result = handle_native_tray_rebuild("tray-rebuild", true, || {
             rebuilt = true;
             Ok(json!({"ok":true}))
         });
         assert_eq!(result, Some(Ok(json!({"ok":true}))));
-        assert!(rebuilt);
+        assert!(!rebuilt, "mock runs have no tray to rebuild");
+
+        let mut real_rebuild = false;
+        assert_eq!(
+            handle_native_tray_rebuild("tray-rebuild", false, || {
+                real_rebuild = true;
+                Ok(json!({"ok":true}))
+            }),
+            Some(Ok(json!({"ok":true})))
+        );
+        assert!(real_rebuild);
 
         let mut unrelated_rebuild = false;
         assert_eq!(
@@ -7420,6 +7925,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unclaimed_apply_in_a_native_only_build_names_the_refusal() {
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "main", false),
+            Some("This control is not supported by this build; no GPU settings were written."));
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "main", true), None,
+            "a compatibility writer takes the declined shape");
+        assert_eq!(unclaimed_apply_refusal("get-capabilities", "main", false), None);
+        assert_eq!(unclaimed_apply_refusal("apply-settings", "overlay", false), None);
+    }
+
+    #[test]
     fn native_fps_poll_ownership_matches_the_generated_contract() {
         let contract: Value = serde_json::from_str(CONTRACT).unwrap();
         let roles = contract["roleChannels"].as_object().unwrap();
@@ -7431,24 +7946,33 @@ mod tests {
     }
 
     #[test]
-    fn native_window_close_preserves_broker_policy_and_mock_routing() {
+    fn mock_media_requests_get_a_bounded_explicit_404() {
+        let response = mock_media_unavailable_response().unwrap();
+        assert_eq!(response.status(), 404);
+        assert!(response.body().len() <= protocol::MAX_MEDIA_BODY,
+            "the mock 404 body must stay inside the bounded media limit");
+        assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.body(), b"Media playback is unavailable in mock mode");
+    }
+
+    #[test]
+    fn native_window_close_is_main_owned_and_non_main_roles_stay_delegated() {
         use arc_power_tauri::backend::wire;
         use std::cell::Cell;
         let no_args = wire::encode_json(&json!([])).unwrap();
         let extra_arg = wire::encode_json(&json!([true])).unwrap();
         let closes = Cell::new(0);
         let failures = Cell::new(0);
-        let reply = native_window_close_request("window-close", "main", false, &no_args,
+        let reply = native_window_close_request("window-close", "main", &no_args,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap();
         assert_eq!(reply, Some(json!({"t":"undefined"})));
         assert_eq!(closes.get(), 1);
 
-        assert_eq!(native_window_close_request("window-close", "main", true, &no_args,
+        assert_eq!(native_window_close_request("window-close", "overlay", &no_args,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap(), None);
-        assert_eq!(native_window_close_request("window-close", "overlay", false, &no_args,
-            || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).unwrap(), None);
-        assert_eq!(closes.get(), 1, "mock and non-main requests must stay brokered");
-        assert!(native_window_close_request("window-close", "main", false, &extra_arg,
+        assert_eq!(closes.get(), 1, "non-main requests must stay delegated");
+        assert!(native_window_close_request("window-close", "main", &extra_arg,
             || { closes.set(closes.get() + 1); true }, || failures.set(failures.get() + 1)).is_err());
         assert_eq!(closes.get(), 1, "invalid payload must not emit a close event");
         assert_eq!(failures.get(), 0, "invalid args and delegated requests must not request shutdown");
@@ -7460,7 +7984,7 @@ mod tests {
         use std::cell::Cell;
         let no_args = wire::encode_json(&json!([])).unwrap();
         let shutdowns = Cell::new(0);
-        let error = native_window_close_request("window-close", "main", false, &no_args,
+        let error = native_window_close_request("window-close", "main", &no_args,
             || false, || shutdowns.set(shutdowns.get() + 1)).unwrap_err();
         assert!(error.contains("close event could not be queued"));
         assert_eq!(shutdowns.get(), 1, "a dropped close event must enter the close-failed cleanup path");
@@ -7507,7 +8031,8 @@ mod tests {
     #[test]
     fn stability_runtime_channels_are_native_but_only_outside_mock_mode() {
         use arc_power_tauri::backend::stability_runtime::StabilityRuntime;
-        for channel in ["stability-run-start", "stability-run-status", "stability-run-cancel"] {
+        for channel in ["stability-run-start", "stability-run-status", "stability-run-cancel",
+            "stability-run-liveness-ack"] {
             assert!(StabilityRuntime::handles(channel));
             assert!(StabilityRuntime::should_handle(channel, false));
             assert!(!StabilityRuntime::should_handle(channel, true), "{channel} must delegate in mock mode");
@@ -8503,6 +9028,41 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_takeover_records_its_intent_before_its_recovery_gate() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("fn run_checkpoint_takeover").expect("checkpoint takeover");
+        let body = &source[start..];
+        let begin = body.find("native_checkpoint::record_takeover_intent").expect("durable intent");
+        let admit = body.find("admit_webview_fault_recovery(broker)").expect("recovery admission");
+        assert!(begin < admit,
+            "the takeover intent must be durable before the recovery gate is taken");
+        let drain = body.find("native_checkpoint::drain_takeover").expect("takeover drain");
+        let gates = body.find("native_checkpoint::with_takeover_gates").expect("write gates");
+        let settle = body.find("native_checkpoint::settle_takeover_with_journal").expect("takeover settlement");
+        assert!(admit < drain && drain < gates && gates < settle,
+            "journal association is read only after the drain and inside the write gates");
+        let write_start = source.find("if !broker.mock_mode && channel == \"auto-oc-journal-write\"")
+            .expect("journal write dispatch");
+        let write_end = source[write_start..].find("if !broker.mock_mode && channel == \"auto-oc-journal-clear\"")
+            .expect("journal clear dispatch") + write_start;
+        let write = &source[write_start..write_end];
+        assert!(write.find("tuning_admissions.admit()").unwrap() < write.find("write_sweep_journal(&record)").unwrap(),
+            "admitted journal writes must be tracked by the takeover drain");
+    }
+
+    #[test]
+    fn takeover_capability_recheck_never_uses_the_fan_probe() {
+        const SERVICES: &str = include_str!("backend/services.rs");
+        let start = SERVICES.find("pub fn recovery_capabilities_for_target").unwrap();
+        let end = SERVICES[start..].find("pub fn recovery_evidence_for_target").unwrap() + start;
+        let body = &SERVICES[start..end];
+        assert!(body.contains("capabilities_for_identity_without_fan_probe"));
+        assert!(!body.contains("capabilities_for_identity_with_probe("));
+        assert!(!body.contains("native_capabilities_with_probe_or_read_only("));
+    }
+
+    #[test]
     fn every_recovery_call_site_goes_through_one_admission() {
         const MAIN: &str = include_str!("main.rs");
         let source = production_source(MAIN);
@@ -8522,7 +9082,8 @@ mod tests {
         assert_eq!(source.matches("RecoveryOwner::ShutdownRecovery").count(), 2,
             "close-failure and shutdown are both shutdown recoveries");
         assert_eq!(source.matches("RecoveryOwner::WebViewFaultRecovery").count(), 1);
-        assert_eq!(source.matches("RecoveryOwner::InteractiveReset").count(), 1);
+        // The interactive reset and the recovery transaction each admit once.
+        assert_eq!(source.matches("RecoveryOwner::InteractiveReset").count(), 2);
         // The interactive reset is admitted, and a refused admit reports busy
         // instead of writing.
         let reset = source.find("channel == \"reset-to-defaults\"").expect("reset dispatch");
@@ -8531,6 +9092,30 @@ mod tests {
         assert!(body.contains("Err(error) => Err(format!(\"reset-to-defaults: {error}\"))"),
             "a refused admission must surface as the busy/refusal error");
     }    #[test]
+    fn the_recovery_transaction_channel_is_native_owned_and_never_falls_through() {
+        const MAIN: &str = include_str!("main.rs");
+        const PRELOAD: &str = include_str!("../../src/preload.cjs");
+        let source = production_source(MAIN);
+        let start = source.find("channel == \"tuning-recovery-transaction\"")
+            .expect("recovery transaction dispatch");
+        let body = &source[start..];
+        let end = body.find("if role == \"main\" && !broker.mock_mode && channel == \"reset-to-defaults\"")
+            .expect("next native branch");
+        let body = &body[..end];
+        // Every path answers natively - including mock and a malformed request
+        // - so the channel can never reach the compatibility broker.
+        assert!(body.contains("return"));
+        assert!(body.contains("RecoveryCode::Mock"), "mock refuses natively");
+        assert!(body.contains("RecoveryRequest::parse"), "the payload is validated natively");
+        assert!(!body.contains("broker.send") && !body.contains("broker.request"),
+            "the channel never forwards to the broker");
+        assert!(!body.contains("ordinary_apply_fallback"));
+        assert!(PRELOAD.contains(
+            "recoveryTransaction: (deviceId, request) => ipcRenderer.invoke('tuning-recovery-transaction', deviceId, request)"),
+            "the preload bridge exposes the native channel");
+    }
+
+    #[test]
     fn recovery_inspects_once_and_returns_unreadable_before_any_write_guard() {
         const MAIN: &str = include_str!("main.rs");
         let source = production_source(MAIN);
@@ -8689,4 +9274,35 @@ mod tests {
         assert!(recovery < apply, "the pending journal is restored before the saved profile");
         assert!(body.contains("report.recovery = Some(boot_recovery_evidence("),
             "the terminal report carries the recovery evidence");
+    }
+
+    #[test]
+    fn boot_reconciles_the_retest_record_in_both_branches_before_any_profile_apply() {
+        const MAIN: &str = include_str!("main.rs");
+        let source = production_source(MAIN);
+        let start = source.find("let authority = journal_authority(&boot_session);")
+            .expect("boot worker");
+        // The owner branch must pass whether it actually holds the boot
+        // admission: a refused admission can never authorize an ungated write.
+        let retest = source[start..].find("reconcile_boot_retest(&boot_broker, boot_session.is_some())")
+            .map(|offset| start + offset).expect("owner reconcile");
+        let apply = source[start..].find("host_boot_apply(&boot_broker, &boot_app)")
+            .map(|offset| start + offset).expect("profile apply");
+        assert!(retest < apply, "the retest record is reconciled before the saved profile");
+        let journal_recovery = source[start..]
+            .find("recover_auto_oc_journal_bounded(&boot_broker, authority, boot_session)")
+            .map(|offset| start + offset).expect("journal recovery");
+        assert!(retest < journal_recovery,
+            "the combined evidence is decided before journal recovery writes or clears");
+        // The non-owner branch must reconcile under its held boot gate and keep
+        // that gate when the record is blocked or its restore is unverified.
+        let branch_start = source.find("// This branch runs no native boot profile apply")
+            .expect("non-owner branch");
+        let branch_end = source[branch_start..].find("maintenance_native_boot_ready")
+            .map(|offset| branch_start + offset).expect("non-owner ready");
+        let branch = &source[branch_start..branch_end];
+        assert!(branch.contains("reconcile_boot_retest(&boot_broker, held)"),
+            "the non-owner branch participates in the retest gate");
+        assert_eq!(branch.matches("std::mem::forget(boot_session)").count(), 2,
+            "a blocked or unverified record keeps the boot gate");
     }}

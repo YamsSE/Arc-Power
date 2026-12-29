@@ -20,7 +20,7 @@ const FETCH_TIMEOUT_MS = 8000;
 // node-fetch, python-requests, Go-http-client verified live on every
 // catalog root). Product token leads for attribution; keep the version in
 // step with package.json (pinned by test).
-export const INTEL_FETCH_USER_AGENT = 'ArcPower/1.4.1 node-fetch';
+export const INTEL_FETCH_USER_AGENT = 'ArcPower/1.4.2 node-fetch';
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_CHANGELOG_ITEMS = 20;

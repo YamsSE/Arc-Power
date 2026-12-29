@@ -1,0 +1,105 @@
+{
+  "_provenance": {
+    "captureScript": "src-tauri/tests/mock-golden/capture.mjs",
+    "nodeVersion": "v24.22.1",
+    "date": "2026-12-16",
+    "featureset": "b580",
+    "sourceHashes": {
+      "src/main/ipc-core.js": "sha256:3151254efb1cd1611a5faa4298cb4d1a2c8956fa91ede2a39791abcfe3bb18cb",
+      "src/main/backend/mock-backend.js": "sha256:1cd1c656d34d904ec5b18197a918641b0711084c888fb650fa2d21d7434598ec",
+      "src/main/backend/featuresets.js": "sha256:1aad06b1e8f62b6717ee0da9c87a38c917bd1b21d47d44da4c5f0f6a53fc0ef8",
+      "mock/featuresets/b580.json": "sha256:003d92f0ef7d55fdff908cb72b235a68e1b6617659b42fbaf683ce6380013286"
+    }
+  },
+  "channel": "get-capabilities",
+  "case": "get-capabilities.after-stock",
+  "request": {
+    "args": [
+      0
+    ]
+  },
+  "response": {
+    "oemName": "Intel (mock)",
+    "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+    "deviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+    "vfCurveRange": {
+      "voltageMinV": 0.4,
+      "voltageMaxV": 1.5,
+      "freqMinMhz": 400,
+      "freqMaxMhz": 4300,
+      "maxPoints": 32
+    },
+    "memType": "GDDR6",
+    "controls": {
+      "gpuFreqOffset": true,
+      "gpuVoltOffset": true,
+      "gpuLock": false,
+      "vramFreqOffset": true,
+      "vramVoltOffset": false,
+      "powerLimit": true,
+      "tempLimit": true,
+      "vfCurve": true
+    },
+    "overclockingSupported": true,
+    "ranges": {
+      "gpuFreqOffsetMhz": {
+        "units": "MHz",
+        "min": -500,
+        "max": 500,
+        "step": 1,
+        "default": 0
+      },
+      "gpuVoltOffsetV": {
+        "units": "%",
+        "min": -100,
+        "max": 100,
+        "step": 1,
+        "default": 0
+      },
+      "powerLimitW": {
+        "units": "%",
+        "min": 0,
+        "max": 150,
+        "step": 1,
+        "default": 100
+      },
+      "tempLimitC": {
+        "units": "%",
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "default": 100
+      },
+      "vramFreqOffsetGts": {
+        "units": "MHz",
+        "min": 2375,
+        "max": 3000,
+        "step": 1,
+        "default": 2375
+      }
+    },
+    "fan": {
+      "canControl": true,
+      "modes": [
+        "auto",
+        "curve"
+      ],
+      "maxRpm": 3000,
+      "maxCurvePoints": 10
+    },
+    "extendedControls": {
+      "powerLimitW": false,
+      "tempLimitC": false
+    },
+    "ocMode": "stock",
+    "pciDeviceId": "0x0000e20b",
+    "aibVendor": "Intel (Limited Edition)",
+    "aibModel": null,
+    "waiverAccepted": false,
+    "deviceKeys": [
+      "pci:0x00008086:0x0000e20b@3:0.0",
+      "pci:0x8086:0xe20b@0000:03:00.0",
+      "pci:0x8086:0xe20b@3:0.0"
+    ]
+  }
+}

@@ -25,29 +25,51 @@ import { currentPage } from '../router.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
+import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
+import { pageHero } from '../components/page-hero.ts';
 import { ensureWaiver } from '../components/waiver-dialog.ts';
+import { modalRootEl, showConfirmModal, trapTabKey } from '../components/modal-dialog.ts';
 import { applyFailureText, CONTROL_LABELS, resetFailureText, shouldRetryWaiverApply } from '../pure/errors.ts';
 import { POLICY_NOTE_TITLE } from '../../shared/apply-copy.js';
 import { resetStockVerdict } from '../../shared/reset-verdict.js';
 import { isNoopApply, validateSettingsPayload, profileApplyOutcome, tuningStateIsStock, vfDivergenceMessage } from '../pure/settings.ts';
 import { showAutoOcModal } from '../components/auto-oc-modal.ts';
+import { createSegmentedControl } from '../components/segmented-control.ts';
 import { autoTuningModelOf } from '../pure/auto-oc-gate.ts';
 import { hasScalarCoreOffsets, isExactStockVfCurve, repairLegacyScalarProfile } from '../pure/profile-core-surface.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import { isAlchemistGpuName, isBattlemageGpuName } from '../pure/hardware-icons.ts';
 import { controlDisplay, controlDisplayRange, controlValueToDisplay, formatValue, snapToRange } from '../pure/slider.ts';
-import { normalizeBattlemageProfileSettings } from '../pure/profile-compat.ts';
+import { applyProfileOnce, verifiedStockResetForProfile } from '../pure/profile-load.ts';
+export { profileSettingsForCapabilities } from '../pure/profile-load.ts';
 import { isValidNativeVfCurve } from '../pure/vf-curve.ts';
-import { gpuApplyTargetOptions } from '../pure/gpu-apply-target.ts';
 import { formatSessionSummary, latestSessionForPath, sessionCatalogLine } from '../pure/game-session.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { bootApplyState, startupBlocked } from '../pure/startup-preferences.ts';
+import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
+import { activeProfileMap, canonicalProfileById, deletedProfileWasActive as wasDeletedProfileActive, profileMatchesGpu, resolveActiveProfile, validActiveProfiles as resolveValidActiveProfiles } from '../pure/active-profile.ts';
+import { activeProfileSwitchState, deactivateProfileOnGpu, gameProfileUsesGpu, GPU_NOT_CONNECTED_MESSAGE, runActiveProfileToggle } from '../profile-deactivation.ts';
 import { loadProfilesDeviceState, profilesDeviceStateAvailable } from '../pure/profiles-device-state.ts';
 import { artworkInitials, artworkTone, fallbackArtworkKey, GAME_ARTWORK_FALLBACK_SRC, gameArtworkModel, isDataImage, isSafeArtworkKey, MAX_GAME_ARTWORK_DATA_LENGTH } from '../pure/game-artwork.ts';
-import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileEditorTabWrapTargetIndex, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
+import { profileDraftFanMode, profileEditControlSupported, profileEditFanModeOptions, profileEditGpuLockVisible, profileEditUnavailableReason, profileEditVisibleScalarKeys, profileEditorShouldCloseOnEscape, profileEditorTabbables, profileFanSettingsFromDraft, PROFILE_EDIT_SETTING_KEYS, validateProfileEditSettings } from '../pure/profile-editor.ts';
 import { effectiveFanModes } from '../pure/fan-modes.ts';
-import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint, tempToX, xToTemp } from '../pure/curve.ts';
+import {
+  PROFILE_TRANSFER_EXPORT_ARIA,
+  PROFILE_TRANSFER_EXPORT_TITLE,
+  PROFILE_TRANSFER_IMPORT_ARIA,
+  PROFILE_TRANSFER_IMPORT_TITLE,
+  profileTransferButtonState,
+  profileTransferExportOutcome,
+  profileTransferImportOutcome,
+  profileTransferMockToast,
+  profileTransferMode,
+  profileTransferRejection,
+  type ProfileTransferButtonView,
+  type ProfileTransferOutcome,
+} from '../pure/profile-transfer-ui.ts';
+import { addPointAtMidGap, curveDomain, fanCurvePresets, MIN_CURVE_POINTS, movePoint, removePoint } from '../pure/curve.ts';
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
+import { createFanPlotInteraction } from '../components/fan-plot-interaction.ts';
 import { createScalarNumberInput, createScalarSliderRangeInput, scalarDisplayUnit, scalarSliderRange } from '../components/scalar-slider.ts';
 import type { AppState } from '../router.ts';
 import type { Capabilities, DeviceInfo, DeviceState, FanMode, FlipMode, FrameGenOverride, GameCatalogAttention, GameCatalogEntry, GameGpuProfile, GameProfileCapabilities, GameProfileGraphics, GameSession, GameSettingsRecord, LowLatency, Profile, ProfilesEnvelope, RangeInfo, Settings, StartupGetState } from '../types.ts';
@@ -61,6 +83,12 @@ const SCALAR_KEYS = ['powerLimitW', 'gpuVoltOffsetV', 'gpuFreqOffsetMhz', 'tempL
 // loss still gets its own retry. Module-level (per-page state, same pattern
 // as the OC page).
 let waiverRetryCount = 0;
+
+// Conservative pinned rule: the renderer has no proof that a game profile's
+// restore path re-resolves the active profile when the game exits, so the
+// Active switch refuses deactivation while a game profile owns the GPU. Flip
+// only with restore-time re-resolution evidence.
+const GAME_PROFILE_RESTORE_RESOLVABLE = false;
 
 type GameCatalogSessionCache = {
   catalog: GameCatalogEntry[];
@@ -203,14 +231,25 @@ export function profileLoadTargetDetail(
   profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
 ): string {
   if (profileBindsViaAlias(state, profile)) {
-    return `This profile is bound to ${profileOwnerLabel(profile)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
+    return `This profile is bound to ${profileOwnerLabel(profile, state.devices)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
   }
-  return `This profile belongs to ${profileOwnerLabel(profile)}, which is not currently available.`;
+  return `This profile belongs to ${profileOwnerLabel(profile, state.devices)}, which is not currently available.`;
 }
 
-/** M156: every tuning profile card identifies its owning physical adapter. */
-export function profileOwnerLabel(profile: Pick<Profile, 'deviceKey' | 'deviceName'>): string {
-  const model = chipLabelGpu(profile.deviceName ?? '');
+/** M156: every tuning profile card identifies its owning physical adapter.
+ *  A profile saved before its adapter's name was persisted still resolves it
+ *  from the live inventory by device key, so the card never claims "Unknown"
+ *  while the owning GPU is right there. */
+export function profileOwnerLabel(
+  profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
+  devices: DeviceInfo[] = [],
+): string {
+  const key = typeof profile.deviceKey === 'string' && profile.deviceKey.trim() ? profile.deviceKey : null;
+  const owner = key
+    ? devices.find((device) => device.deviceKey === key
+      || device.deviceKeys?.includes(key) === true) ?? null
+    : null;
+  const model = chipLabelGpu(profile.deviceName || owner?.name || '');
   if (model) {
     // Inventory names may carry a test-fixture marker or the VRAM suffix
     // (for example, "A770 fixture 16GB GDDR6"). A profile badge identifies
@@ -223,18 +262,11 @@ export function profileOwnerLabel(profile: Pick<Profile, 'deviceKey' | 'deviceNa
   return profile.deviceKey ? 'GPU: Unknown' : 'GPU: Legacy';
 }
 
-/** A profile without a key is a legacy profile; keyed profiles are usable
- * only on that adapter. */
-export function profileMatchesGpu(profile: Profile, deviceKey: string | null): boolean {
-  const profileKey = profile.deviceKey ?? null;
-  return profileKey === null ? deviceKey === null || deviceKey.length > 0 : profileKey === deviceKey;
-}
-
-export function activeProfileIds(settings: ProfilesEnvelope['settings']): Record<string, string> {
-  const value = settings.activeProfileIds;
-  if (!value || typeof value !== 'object') return {};
-  return Object.fromEntries(Object.entries(value).filter(([key, id]) => Boolean(key) && typeof id === 'string' && id.length > 0));
-}
+/** Active-profile resolution lives in pure/active-profile.ts (the sole
+ * implementation, including profileMatchesGpu and the validated per-device
+ * map); the exports below are thin wrappers for existing importers.
+ * Page-specific row identity (canonicalRowMatchesProfile) and the stale-load
+ * check (profileLoadIsCurrent) stay local to this page. */
 
 /** Refuse stale or ambiguous rows before applying data associated with an ID. */
 export function profileLoadIsCurrent(profile: Profile, profiles: Profile[]): boolean {
@@ -317,17 +349,7 @@ export async function activateLoadedProfile(
 }
 
 export function deletedProfileWasActive(id: string, settings: ProfilesEnvelope['settings']): boolean {
-  return settings.activeProfileId === id || Object.values(activeProfileIds(settings)).includes(id);
-}
-
-/** Duplicate legacy IDs resolve to the last-saved row, matching the native
- * canonicalProfileById policy used by apply, tray and boot. */
-function canonicalProfileById(profiles: Profile[], id: string | null | undefined): Profile | null {
-  if (typeof id !== 'string' || id.length === 0 || id.length > 256 || /\s/u.test(id)) return null;
-  for (let index = profiles.length - 1; index >= 0; index -= 1) {
-    if (profiles[index]?.id === id) return profiles[index];
-  }
-  return null;
+  return wasDeletedProfileActive(id, settings);
 }
 
 /** Whether a canonical row is the caller's profile. A unique ID keeps the
@@ -341,45 +363,18 @@ function canonicalRowMatchesProfile(profile: Profile, canonical: Profile | null,
 }
 
 /** Resolve the canonical active row for the focused GPU, retaining scalar
- * legacy compatibility without showing GPU A's profile as active on GPU B. */
+ * legacy compatibility without showing GPU A's profile as active on GPU B.
+ * Delegates to pure/active-profile.ts (resolveActiveProfile). */
 export function activeProfileForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): Profile | null {
-  const mapped = deviceKey ? activeProfileIds(settings)[deviceKey] : undefined;
-  if (mapped) {
-    const profile = canonicalProfileById(profiles, mapped);
-    if (profile && profileMatchesGpu(profile, deviceKey)) return profile;
-  }
-  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
-  return legacy && profileMatchesGpu(legacy, deviceKey) ? legacy : null;
-}
-
-export function activeProfileIdForGpu(settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): string | null {
-  return activeProfileForGpu(settings, profiles, deviceKey)?.id ?? null;
+  return resolveActiveProfile(settings, profiles, deviceKey);
 }
 
 /** Canonical active rows, deduplicated per profile ID and physical target like
  * the native active-profile entries. Stale or cross-GPU IDs are ignored, and
- * a duplicate ID never marks more than one row active. */
+ * a duplicate ID never marks more than one row active. Delegates to
+ * pure/active-profile.ts. */
 export function validActiveProfiles(settings: ProfilesEnvelope['settings'], profiles: Profile[]): Profile[] {
-  const active: Profile[] = [];
-  const seenIds = new Set<string>();
-  const seenKeys = new Set<string>();
-  for (const [deviceKey, profileId] of Object.entries(activeProfileIds(settings))) {
-    const profile = canonicalProfileById(profiles, profileId);
-    if (!profile || seenIds.has(profile.id)) continue;
-    const profileKey = profile.deviceKey ?? null;
-    if (profileKey !== null && profileKey !== deviceKey) continue;
-    const effectiveKey = profileKey ?? deviceKey;
-    if (seenKeys.has(effectiveKey)) continue;
-    seenIds.add(profile.id);
-    seenKeys.add(effectiveKey);
-    active.push(profile);
-  }
-  const legacy = canonicalProfileById(profiles, settings.activeProfileId);
-  if (legacy && !seenIds.has(legacy.id)) {
-    const legacyKey = legacy.deviceKey ?? null;
-    if (legacyKey === null || !seenKeys.has(legacyKey)) active.push(legacy);
-  }
-  return active;
+  return resolveValidActiveProfiles(settings, profiles);
 }
 
 export function profileIsActiveForGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
@@ -387,7 +382,7 @@ export function profileIsActiveForGpu(profile: Profile, settings: ProfilesEnvelo
 }
 
 export function profileIsActiveOnOtherGpu(profile: Profile, settings: ProfilesEnvelope['settings'], profiles: Profile[], deviceKey: string | null): boolean {
-  const mappedElsewhere = Object.entries(activeProfileIds(settings)).some(([mappedKey, profileId]) => {
+  const mappedElsewhere = Object.entries(activeProfileMap(settings)).some(([mappedKey, profileId]) => {
     if (mappedKey === deviceKey) return false;
     const mapped = canonicalProfileById(profiles, profileId);
     return canonicalRowMatchesProfile(profile, mapped, profiles)
@@ -599,22 +594,6 @@ export function settingsSummary(settings: Settings, caps: Capabilities | null, p
 /** Keep a saved profile's fan payload compatible with the focused physical
  * adapter. Scalar tuning values remain loadable when only the fan surface is
  * unsupported or exposes a different set of modes. */
-export function profileSettingsForCapabilities(settings: Settings, caps: Capabilities | null, currentState: DeviceState | null = null): Settings {
-  const out = normalizeBattlemageProfileSettings(settings, caps, currentState);
-  const fanKeys = ['fanMode', 'fanCurve', 'fixedFanPct'] as const;
-  if (caps?.fan?.canControl !== true) {
-    for (const key of fanKeys) delete out[key];
-    return out;
-  }
-  const requestedMode = settings.fanMode ?? (settings.fanCurve ? 'curve' : null);
-  if (requestedMode && !caps.fan.modes.includes(requestedMode)) {
-    for (const key of fanKeys) delete out[key];
-    return out;
-  }
-  if (settings.fanCurve && !caps.fan.modes.includes('curve')) delete out.fanCurve;
-  if (settings.fixedFanPct !== undefined && !caps.fan.modes.includes('fixed')) delete out.fixedFanPct;
-  return out;
-}
 
 function artworkTile(artwork: string | undefined, label: string, className = ''): HTMLElement {
   const isDataArtwork = isDataImage(artwork, MAX_GAME_ARTWORK_DATA_LENGTH);
@@ -643,20 +622,10 @@ function gameBannerTile(banner: string | undefined, artwork: string | undefined,
 // Minimal prompt/confirm modals (same modal-root as the waiver dialog)
 // ---------------------------------------------------------------------------
 
-const ROOT_ID = 'modal-root';
-
-function modalRoot(): HTMLElement {
-  let root = document.getElementById(ROOT_ID);
-  if (!root) {
-    root = el('div', { id: ROOT_ID });
-    document.body.append(root);
-  }
-  return root;
-}
 
 function promptModal(title: string, initial: string): Promise<string | null> {
   return new Promise((resolve) => {
-    const root = modalRoot();
+    const root = modalRootEl();
     clear(root);
     const close = (value: string | null) => {
       clear(root);
@@ -692,23 +661,11 @@ function promptModal(title: string, initial: string): Promise<string | null> {
 export { promptModal };
 
 function confirmModal(title: string, text: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const root = modalRoot();
-    clear(root);
-    const close = (yes: boolean) => {
-      clear(root);
-      resolve(yes);
-    };
-    root.append(el('div', { class: 'modal-overlay' }, [
-      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-        el('h2', { class: 'modal-title', text: title }),
-        el('p', { class: 'modal-text', text }),
-        el('div', { class: 'modal-actions' }, [
-          el('button', { class: 'btn btn-ghost', text: 'Cancel', onClick: () => close(false) }),
-          el('button', { class: 'btn btn-danger', text: 'Delete', onClick: () => close(true) }),
-        ]),
-      ]),
-    ]));
+  return showConfirmModal({
+    title,
+    body: text,
+    confirmLabel: 'Delete',
+    confirmClass: 'btn btn-danger',
   });
 }
 
@@ -735,17 +692,18 @@ export const profilesPage: Page = {
     clear(container);
     const visit = ++profilesVisit;
     container.append(
-      el('header', { class: 'arc-page-hero profiles-page-hero' }, [
-        el('div', { class: 'arc-page-hero-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'PROFILE CONTROL' }),
-          el('h1', { class: 'page-title', text: 'Profiles' }),
-          el('p', { id: 'profiles-subtitle', class: 'page-subtitle', title: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.', text: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.' }),
-        ]),
-        el('div', { class: 'arc-page-hero-side' }, [
+      pageHero({
+        kicker: 'PROFILE CONTROL',
+        title: 'Profiles',
+        subtitle: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.',
+        subtitleId: 'profiles-subtitle',
+        heroClass: 'arc-page-hero profiles-page-hero',
+        sideClass: 'arc-page-hero-side',
+        side: [
           el('span', { class: 'arc-hero-label', text: 'PROFILE LIBRARY' }),
           el('span', { class: 'arc-hero-value', text: 'Tuning and game presets' }),
-        ]),
-      ]),
+        ],
+      }),
       el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles…' })]),
     );
     void mount(ctx, container, visit);
@@ -910,6 +868,11 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
   let selectedGameDeviceKey: string | null = profileGpuIdentity(s).key;
   let startupWarning: string | null = null;
   let bootToggleInFlight = false;
+  // One profile write at a time across the whole page; each row also owns a
+  // local busy flag so a toggle can never run twice concurrently. The runner
+  // releases this guard before its final repaint (a held guard would render
+  // every switch disabled after the refresh).
+  const profileWriteGuard: { inFlight: boolean } = { inFlight: false };
   let driverWarning: string | null = null;
   let showFilter = 'all';
   let sortMode = 'alphabetical';
@@ -942,41 +905,154 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (monitor.changes.length > 0) driverWarning = `${monitor.changes.length} physical GPU driver change${monitor.changes.length === 1 ? '' : 's'} detected.`;
   } catch { /* driver monitoring is best effort and must not gate profiles */ }
 
-  const exportProfiles = async (): Promise<void> => {
-    try {
-      const payload = await api.profilesExport();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'Arc-Power-Profile.json';
-      link.click();
-      URL.revokeObjectURL(url);
-      toast('success', 'Profiles exported', 'The export contains no credentials or machine paths.');
-    } catch (err) { toast('error', 'Profile export failed', err instanceof Error ? err.message : String(err)); }
-  };
+  let transferBusy: 'export' | 'import' | null = null;
+  let transferStatusText: string | null = null;
 
-  const importProfiles = (): void => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/json,.json';
-    input.onchange = () => {
-      const file = input.files?.[0];
-      if (!file) return;
-      void file.text().then(async (text) => {
-        const result = await api.profilesImport(JSON.parse(text));
-        envelope = result;
-        toast('success', 'Profiles imported', `${result.imported} profile${result.imported === 1 ? '' : 's'} merged.`);
-        renderList();
-      }).catch((err) => toast('error', 'Profile import failed', err instanceof Error ? err.message : String(err)));
+  const transferModeNow = (): 'native' | 'mock' => profileTransferMode({
+    backend: ctx.store.get().health?.backend ?? null,
+    hasExportFile: typeof api.profilesExportFile === 'function',
+    hasImportFile: typeof api.profilesImportFile === 'function',
+  });
+
+  const paintTransferButtons = (busy: 'export' | 'import' | null): void => {
+    const state = profileTransferButtonState(busy);
+    const apply = (selector: string, button: ProfileTransferButtonView): void => {
+      const node = root.querySelector(selector);
+      if (!(node instanceof HTMLButtonElement)) return;
+      node.textContent = button.label;
+      node.classList.toggle('is-busy', button.busy);
+      if (button.ariaDisabled) node.setAttribute('aria-disabled', 'true');
+      else node.removeAttribute('aria-disabled');
     };
-    input.click();
+    apply('.profile-export', state.exportButton);
+    apply('.profile-import', state.importButton);
   };
 
-  const modeToggle = (): HTMLElement => el('div', { class: 'profiles-mode-toggle', role: 'group', 'aria-label': 'Profiles view' }, [
-    el('button', { class: `profile-mode-btn${viewMode === 'oc' ? ' active' : ''}`, 'aria-pressed': String(viewMode === 'oc'), text: 'Tuning Profile', onclick: () => { viewMode = 'oc'; selectedGameExePath = null; updateProfileCopy(); renderList(); } }),
-    el('button', { class: `profile-mode-btn${viewMode === 'game' ? ' active' : ''}`, 'aria-pressed': String(viewMode === 'game'), text: 'Game Profile', onclick: () => void openGameView() }),
-  ]);
+  const focusTransferTrigger = (action: 'export' | 'import'): void => {
+    const node = root.querySelector(action === 'export' ? '.profile-export' : '.profile-import');
+    if (!(node instanceof HTMLElement)) return;
+    node.focus();
+  };
+
+  const announceTransfer = (outcome: ProfileTransferOutcome): void => {
+    const status = root.querySelector('.profile-transfer-status');
+    if (status instanceof HTMLElement) status.textContent = outcome.statusText ?? '';
+    if (outcome.kind === 'reject' && outcome.toast) {
+      toast('error', outcome.toast.title, outcome.toast.message);
+    } else if (outcome.toast) {
+      toast(outcome.toast.kind, outcome.toast.title, outcome.toast.message);
+    }
+    focusTransferTrigger(outcome.focus);
+  };
+
+  const beginTransfer = (action: 'export' | 'import'): void => {
+    transferBusy = action;
+    transferStatusText = null;
+    const status = root.querySelector('.profile-transfer-status');
+    if (status instanceof HTMLElement) status.textContent = '';
+    paintTransferButtons(action);
+  };
+
+  const transferErrorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
+
+  const exportProfiles = async (): Promise<void> => {
+    if (transferBusy) return;
+    if (transferModeNow() === 'mock') {
+      const notice = profileTransferMockToast('export');
+      toast(notice.kind, notice.title, notice.message);
+      return;
+    }
+    beginTransfer('export');
+    try {
+      const reply = await api.profilesExportFile();
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      const outcome = profileTransferExportOutcome(reply);
+      transferBusy = null;
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    } catch (err) {
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      transferBusy = null;
+      const outcome = profileTransferRejection('export', transferErrorMessage(err));
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    }
+  };
+
+  const importProfiles = async (): Promise<void> => {
+    if (transferBusy) return;
+    if (transferModeNow() === 'mock') {
+      const notice = profileTransferMockToast('import');
+      toast(notice.kind, notice.title, notice.message);
+      return;
+    }
+    beginTransfer('import');
+    try {
+      const reply = await api.profilesImportFile();
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      const outcome = profileTransferImportOutcome(reply);
+      transferBusy = null;
+      transferStatusText = outcome.statusText;
+      if (outcome.refresh && reply.canceled === false) {
+        envelope = { profiles: reply.profiles, settings: reply.settings };
+        renderList();
+      } else {
+        paintTransferButtons(null);
+      }
+      announceTransfer(outcome);
+    } catch (err) {
+      if (!alive()) {
+        transferBusy = null;
+        return;
+      }
+      transferBusy = null;
+      const outcome = profileTransferRejection('import', transferErrorMessage(err));
+      transferStatusText = outcome.statusText;
+      paintTransferButtons(null);
+      announceTransfer(outcome);
+    }
+  };
+
+  // R11: shared segmented helper, bespoke classes preserved. Same-value
+  // clicks keep firing (fireOnSameValue) because both hand-rolled handlers
+  // re-rendered on an already-active click (Tuning Profile clears the game
+  // selection + re-lists; Game Profile re-opens the catalog/detail).
+  const modeToggle = (): HTMLElement => createSegmentedControl<'oc' | 'game'>({
+    value: viewMode,
+    ariaLabel: 'Profiles view',
+    rootClass: 'profiles-mode-toggle',
+    buttonClass: 'profile-mode-btn',
+    datasetName: 'viewMode',
+    noLabelSpan: true,
+    noButtonAriaLabel: true,
+    noButtonTitle: true,
+    fireOnSameValue: true,
+    options: [
+      { value: 'oc', label: 'Tuning Profile' },
+      { value: 'game', label: 'Game Profile' },
+    ],
+    onChange: (mode) => {
+      if (mode === 'oc') {
+        viewMode = 'oc';
+        selectedGameExePath = null;
+        updateProfileCopy();
+        renderList();
+      } else {
+        openGameView();
+      }
+    },
+  }).element;
 
   const syncGameCatalogSession = (): void => {
     gameCatalog = gameCatalogSession.catalog;
@@ -1067,24 +1143,56 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('span', { class: 'game-catalog-copy' }, [el('strong', { text: game.displayName }), el('small', { text: sessionLine ? `${status} · ${sessionLine}` : status })]),
       ]);
     });
-    clear(root);
-    root.append(modeToggle());
-    const attentionNotice = gameAttentionNotice();
-    if (attentionNotice) root.append(attentionNotice);
-    root.append(el('section', { class: 'profile-browser game-catalog-browser' }, [
-      el('div', { class: 'profile-browser-head' }, [
-        el('div', { class: 'profile-browser-title' }, [el('h2', { class: 'card-title', text: 'Installed Games' }), el('p', { class: 'card-note', text: 'Installed games remain here even when they are not running.' })]),
+    let gamesCollapsed = readCardCollapsed('profilesInstalledGames');
+    const gamesBody = collapsibleSectionBody({
+      id: 'profiles-games-collapse-body',
+      className: `profile-browser-body collapsible-card-body${gamesCollapsed ? ' is-hidden' : ''}`,
+      hidden: gamesCollapsed,
+      children: [
         el('div', { class: 'profile-browser-actions' }, [
           el('button', { class: 'btn btn-primary btn-sm game-catalog-add', text: 'Manually Add Game', onclick: () => void addGameManually() }),
           el('button', { class: 'btn btn-ghost btn-sm game-catalog-scan', text: 'Scan for Games', onclick: () => void scanGameCatalog() }),
           el('button', { class: 'btn btn-ghost btn-sm game-catalog-refresh', text: 'Refresh', onclick: () => void scanGameCatalog() }),
         ]),
+        gameCatalogError && !gameCatalog.length
+          ? el('p', { class: 'text-error game-catalog-empty', text: gameCatalogError })
+          : gameCatalog.length
+            ? el('div', { class: 'game-catalog-grid' }, cards)
+            : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games…' : 'No installed games were found.' }),
+      ],
+    });
+    const gamesToggle = collapsibleSectionToggleButton({
+      name: 'Installed Games',
+      controlsId: 'profiles-games-collapse-body',
+      collapsed: gamesCollapsed,
+      toggleClass: 'profile-browser-toggle',
+      headingCopyClass: 'profile-browser-title',
+      chevronClass: 'profile-browser-chevron',
+      title: { text: 'Installed Games', className: 'card-title' },
+      trailing: { text: 'Installed games remain here even when they are not running.', className: 'card-note' },
+      onToggle: () => {
+        gamesCollapsed = !gamesCollapsed;
+        setCollapsibleSectionCollapsed(gamesBody, gamesToggle, 'Installed Games', gamesCollapsed, {
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
+          persist: () => writeCardCollapsed('profilesInstalledGames', gamesCollapsed),
+        });
+      },
+    });
+    const gamesCountLoaded = gameCatalogLoaded && !gameCatalogLoading && !gameCatalogSession.loading && !gameCatalogSession.scanLoading;
+    clear(root);
+    root.append(modeToggle());
+    const attentionNotice = gameAttentionNotice();
+    if (attentionNotice) root.append(attentionNotice);
+    root.append(el('section', { class: 'card profile-browser game-catalog-browser collapsible-card' }, [
+      el('div', { class: 'profile-browser-head collapsible-section-heading collapsible-card-heading' }, [
+        gamesToggle,
+        gamesCountLoaded
+          ? el('span', { class: 'arc-card-status profile-browser-count', text: `${gameCatalog.length} game${gameCatalog.length === 1 ? '' : 's'}` })
+          : null,
       ]),
-      gameCatalogError && !gameCatalog.length
-        ? el('p', { class: 'text-error game-catalog-empty', text: gameCatalogError })
-        : gameCatalog.length
-          ? el('div', { class: 'game-catalog-grid' }, cards)
-          : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games…' : 'No installed games were found.' }),
+      gamesBody,
     ]));
   };
 
@@ -1123,7 +1231,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       : '';
     const tuning = buildDropdown(selectedTuningProfileId, [
       { value: '', label: `Normal (${gameGpuLabel(targetDevice)} active profile)` },
-      ...availableProfiles.map((profile) => ({ value: profile.id, label: `${profile.name} · ${profileOwnerLabel(profile).replace(/^GPU:\s*/, '')}` })),
+      ...availableProfiles.map((profile) => ({ value: profile.id, label: `${profile.name} · ${profileOwnerLabel(profile, targetDevice ? [targetDevice] : []).replace(/^GPU:\s*/, '')}` })),
     ], { className: 'profile-setting-control game-setting-control', ariaLabel: 'Overclock preset' });
     const graphics: GameProfileGraphics = gpuSettings.graphics ?? {};
     const endurance = buildDropdown(graphics.enduranceGaming ?? 'off', [
@@ -1298,34 +1406,59 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const packagedStartup = ctx.store.get().buildKind === 'installed' || ctx.store.get().buildKind === 'portable';
     const startupTaskMissing = packagedStartup && bootState?.registration !== 'task';
 
-    const bootCard = el('section', { class: 'card boot-card arc-surface-card' }, [
-      el('div', { class: 'arc-card-heading arc-boot-heading' }, [
-        el('div', { class: 'arc-card-copy' }, [
-          el('span', { class: 'arc-section-kicker', text: 'PROFILE AUTOMATION' }),
-          el('h2', { class: 'card-title', text: 'Start at boot' }),
-          el('p', { class: 'arc-card-subtitle', text: 'Apply the active profile automatically when Arc Power starts. This is independent of Start with Windows, which only launches Arc Power.' }),
+    let bootCollapsed = readCardCollapsed('profilesStartAtBoot');
+    const bootBody = collapsibleSectionBody({
+      id: 'profiles-boot-collapse-body',
+      className: `boot-card-body collapsible-card-body${bootCollapsed ? ' is-hidden' : ''}`,
+      hidden: bootCollapsed,
+      children: [
+        el('div', { class: 'boot-row arc-setting-row' }, [
+          el('label', { class: 'boot-toggle' }, [
+            el('input', {
+              type: 'checkbox',
+              class: 'boot-checkbox',
+              checked: applyOnBoot,
+              disabled: !waiverAccepted || bootToggleInFlight,
+              onchange: (ev: Event) => void onBootToggle((ev.target as HTMLInputElement).checked),
+            }),
+            el('span', { text: 'Apply the active profile when Arc Power starts' }),
+          ]),
         ]),
+        el('p', { class: `card-note boot-reason is-${bootCopy.reason}`, role: 'status', text: bootCopy.note }),
+        startupTaskMissing && !startupBlocked(bootState)
+          ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
+          : null,
+        bootMismatch
+          ? el('p', { class: 'card-note boot-hint', text: 'The startup registration and the saved settings disagree - the toggle reflects the registration.' })
+          : null,
+      ],
+    });
+    const bootToggle = collapsibleSectionToggleButton({
+      name: 'Start at boot',
+      controlsId: 'profiles-boot-collapse-body',
+      collapsed: bootCollapsed,
+      toggleClass: 'arc-boot-toggle',
+      headingCopyClass: 'arc-card-copy',
+      chevronClass: 'arc-boot-chevron',
+      eyebrow: { text: 'PROFILE AUTOMATION', className: 'arc-section-kicker' },
+      title: { text: 'Start at boot', className: 'card-title' },
+      trailing: { text: 'Apply the active profile automatically when Arc Power starts. This is independent of Start with Windows, which only launches Arc Power.', className: 'arc-card-subtitle' },
+      onToggle: () => {
+        bootCollapsed = !bootCollapsed;
+        setCollapsibleSectionCollapsed(bootBody, bootToggle, 'Start at boot', bootCollapsed, {
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
+          persist: () => writeCardCollapsed('profilesStartAtBoot', bootCollapsed),
+        });
+      },
+    });
+    const bootCard = el('section', { class: 'card boot-card arc-surface-card collapsible-card' }, [
+      el('div', { class: 'arc-card-heading arc-boot-heading collapsible-section-heading collapsible-card-heading' }, [
+        bootToggle,
         el('span', { class: `arc-card-status${applyOnBoot ? ' is-active' : ''}`, text: applyOnBoot ? 'ENABLED' : 'DISABLED' }),
       ]),
-      el('div', { class: 'boot-row arc-setting-row' }, [
-        el('label', { class: 'boot-toggle' }, [
-          el('input', {
-            type: 'checkbox',
-            class: 'boot-checkbox',
-            checked: applyOnBoot,
-            disabled: !waiverAccepted || bootToggleInFlight,
-            onchange: (ev: Event) => void onBootToggle((ev.target as HTMLInputElement).checked),
-          }),
-          el('span', { text: 'Apply the active profile when Arc Power starts' }),
-        ]),
-      ]),
-      el('p', { class: `card-note boot-reason is-${bootCopy.reason}`, role: 'status', text: bootCopy.note }),
-      startupTaskMissing && !startupBlocked(bootState)
-        ? el('p', { class: 'card-note boot-hint', text: 'Packaged startup needs one-time administrator approval to launch Arc Power reliably at logon.' })
-        : null,
-      bootMismatch
-        ? el('p', { class: 'card-note boot-hint', text: 'The startup registration and the saved settings disagree - the toggle reflects the registration.' })
-        : null,
+      bootBody,
     ]);
 
     // Active state is per physical GPU, not per focused GPU. The focused GPU
@@ -1334,39 +1467,86 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const filtered = envelope.profiles
       .filter((p) => showFilter === 'all' || activeRows.has(p));
     filtered.sort((a, b) => sortMode === 'recent' ? b.createdAt.localeCompare(a.createdAt) : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-    const listCard = el('section', { class: 'card profile-browser profile-list-card arc-surface-card' }, [
-      el('div', { class: 'profile-browser-head' }, [
-        el('div', { class: 'profile-browser-title' }, [
-          el('h2', { class: 'card-title', text: 'Profiles' }),
-          el('p', { class: 'card-note', text: 'Each profile shows the physical GPU it belongs to.' }),
-        ]),
+    let listCollapsed = readCardCollapsed('profilesList');
+    const listBody = collapsibleSectionBody({
+      id: 'profiles-list-collapse-body',
+      className: `profile-list-body collapsible-card-body${listCollapsed ? ' is-hidden' : ''}`,
+      hidden: listCollapsed,
+      children: [
+        el('div', { class: 'profile-browser-toolbar', dataset: { transferMode: transferModeNow() } }, ((transferButtons) => [
+          el('button', { class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile +', onClick: () => void onCreate() }),
+          el('button', {
+            class: `btn btn-ghost btn-sm profile-export${transferButtons.exportButton.busy ? ' is-busy' : ''}`,
+            type: 'button',
+            text: transferButtons.exportButton.label,
+            'aria-label': PROFILE_TRANSFER_EXPORT_ARIA,
+            title: PROFILE_TRANSFER_EXPORT_TITLE,
+            'aria-disabled': transferButtons.exportButton.ariaDisabled ? 'true' : undefined,
+            onClick: () => void exportProfiles(),
+          }),
+          el('button', {
+            class: `btn btn-ghost btn-sm profile-import${transferButtons.importButton.busy ? ' is-busy' : ''}`,
+            type: 'button',
+            text: transferButtons.importButton.label,
+            'aria-label': PROFILE_TRANSFER_IMPORT_ARIA,
+            title: PROFILE_TRANSFER_IMPORT_TITLE,
+            'aria-disabled': transferButtons.importButton.ariaDisabled ? 'true' : undefined,
+            onClick: () => void importProfiles(),
+          }),
+          el('label', { class: 'profile-filter-label', text: 'Show' }),
+          buildDropdown(showFilter, [
+            { value: 'all', label: 'All Profiles' },
+            { value: 'active', label: 'Active' },
+          ], { className: 'profile-filter', ariaLabel: 'Show profiles', onChange: (value) => { showFilter = value as typeof showFilter; renderList(); } }),
+          el('label', { class: 'profile-filter-label', text: 'Sort' }),
+          buildDropdown(sortMode, [
+            { value: 'alphabetical', label: 'Alphabetically' },
+            { value: 'recent', label: 'Recently created' },
+          ], { className: 'profile-filter', ariaLabel: 'Sort profiles', onChange: (value) => { sortMode = value as typeof sortMode; renderList(); } }),
+          el('div', { class: 'profile-view-toggle' }, [
+            el('button', { class: `btn btn-ghost btn-sm${cardMode === 'grid' ? ' active' : ''}`, text: 'Grid', onclick: () => { cardMode = 'grid'; renderList(); } }),
+            el('button', { class: `btn btn-ghost btn-sm${cardMode === 'list' ? ' active' : ''}`, text: 'List', onclick: () => { cardMode = 'list'; renderList(); } }),
+          ]),
+          el('span', {
+            class: 'profile-transfer-status sr-only',
+            role: 'status',
+            'aria-live': 'polite',
+            text: transferStatusText ?? '',
+          }),
+        ])(profileTransferButtonState(transferBusy))),
+        filtered.length === 0
+          ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
+          : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(
+            p,
+            activeRows.has(p),
+            gpuIdentity.key,
+          ))),
+      ],
+    });
+    const listToggle = collapsibleSectionToggleButton({
+      name: 'Profiles',
+      controlsId: 'profiles-list-collapse-body',
+      collapsed: listCollapsed,
+      toggleClass: 'profile-browser-toggle',
+      headingCopyClass: 'profile-browser-title',
+      chevronClass: 'profile-browser-chevron',
+      title: { text: 'Profiles', className: 'card-title' },
+      trailing: { text: 'Each profile shows the physical GPU it belongs to.', className: 'card-note' },
+      onToggle: () => {
+        listCollapsed = !listCollapsed;
+        setCollapsibleSectionCollapsed(listBody, listToggle, 'Profiles', listCollapsed, {
+          mode: 'animated',
+          animate: true,
+          hiddenAtRest: true,
+          persist: () => writeCardCollapsed('profilesList', listCollapsed),
+        });
+      },
+    });
+    const listCard = el('section', { class: 'card profile-browser profile-list-card arc-surface-card collapsible-card' }, [
+      el('div', { class: 'profile-browser-head collapsible-section-heading collapsible-card-heading' }, [
+        listToggle,
       ]),
-      el('div', { class: 'profile-browser-toolbar' }, [
-        el('button', { class: 'btn btn-primary btn-sm profile-create', text: 'Add Profile +', onClick: () => void onCreate() }),
-        el('button', { class: 'btn btn-ghost btn-sm', text: 'Export', onClick: () => void exportProfiles() }),
-        el('button', { class: 'btn btn-ghost btn-sm', text: 'Import', onClick: importProfiles }),
-        el('label', { class: 'profile-filter-label', text: 'Show' }),
-        buildDropdown(showFilter, [
-          { value: 'all', label: 'All Profiles' },
-          { value: 'active', label: 'Active' },
-        ], { className: 'profile-filter', ariaLabel: 'Show profiles', onChange: (value) => { showFilter = value as typeof showFilter; renderList(); } }),
-        el('label', { class: 'profile-filter-label', text: 'Sort' }),
-        buildDropdown(sortMode, [
-          { value: 'alphabetical', label: 'Alphabetically' },
-          { value: 'recent', label: 'Recently created' },
-        ], { className: 'profile-filter', ariaLabel: 'Sort profiles', onChange: (value) => { sortMode = value as typeof sortMode; renderList(); } }),
-        el('div', { class: 'profile-view-toggle' }, [
-          el('button', { class: `btn btn-ghost btn-sm${cardMode === 'grid' ? ' active' : ''}`, text: 'Grid', onclick: () => { cardMode = 'grid'; renderList(); } }),
-          el('button', { class: `btn btn-ghost btn-sm${cardMode === 'list' ? ' active' : ''}`, text: 'List', onclick: () => { cardMode = 'list'; renderList(); } }),
-        ]),
-      ]),
-      filtered.length === 0
-        ? el('p', { class: 'card-note profile-empty', text: envelope.profiles.length === 0 ? 'No profiles yet - add one to get started.' : 'No profiles match the current filter.' })
-        : el('div', { class: `profile-list profile-cards ${cardMode === 'grid' ? 'profile-grid' : 'profile-list-mode'}` }, filtered.map((p) => profileRow(
-          p,
-          activeRows.has(p),
-          gpuIdentity.key,
-        ))),
+      listBody,
     ]);
 
     clear(root);
@@ -1399,7 +1579,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const originalKnown = Object.fromEntries(PROFILE_EDIT_SETTING_KEYS
       .filter((key) => Object.hasOwn(originalSettings, key))
       .map((key) => [key, (originalSettings as Record<string, unknown>)[key]])) as Settings;
-    const root = modalRoot();
+    const root = modalRootEl();
     clear(root);
     const titleId = 'profile-editor-title-' + profile.id.replace(/[^a-zA-Z0-9_-]/g, '-');
     let cleanupEditorUi: (() => void) | null = null;
@@ -1585,87 +1765,39 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       const domain = curveDomain(fanPoints);
       const stage = el('div', { class: 'fan-stage profile-editor-fan-stage' });
       let selected = Math.max(0, fanPoints.length - 1);
-      let editingFanPointIndex: number | null = null;
-      let fanReadoutVisible = false;
-      let fanDragActive = false;
-      let fanDragMoved = false;
-      let fanPointerInsideReadout = false;
       let fanEditingCleanup: (() => void) | null = null;
-      let fanDragCleanup: (() => void) | null = null;
       let activeFanPlot: HTMLElement | null = null;
-      let activeFanDots: HTMLElement | null = null;
-      let activeFanReadout: HTMLElement | null = null;
-      const fanReadoutContains = (node: EventTarget | null): boolean =>
-        !!activeFanReadout && !!node && node instanceof Node
-          && (node === activeFanReadout || activeFanReadout.contains(node));
-      const stopFanEditing = (): void => {
-        editingFanPointIndex = null;
-        fanEditingCleanup?.();
-        fanEditingCleanup = null;
-      };
-      const hideFanReadout = (): void => {
-        if (activeFanReadout) activeFanReadout.hidden = true;
-        fanReadoutVisible = false;
-        fanPointerInsideReadout = false;
-      };
-      const resetFanReadout = (): void => {
-        fanDragCleanup?.();
-        fanDragCleanup = null;
-        hideFanReadout();
-        fanDragActive = false;
-        fanDragMoved = false;
-        stopFanEditing();
-      };
+      const fanCaps = loadedCaps;
+      // The shared dot interaction (components/fan-plot-interaction.ts):
+      // dots layer, hover/click readout, drag vs click, editing lifecycle.
+      // This adapter keeps only the profile-draft semantics: typed edits
+      // replace the SVG + sync dots in place (updateFanPoint below), drag
+      // moves mark the draft touched and rebuild the stage, and starting
+      // an edit rebuilds the plot (startEditingRedraw).
+      const interaction = createFanPlotInteraction({
+        getPoints: () => fanPoints,
+        setPoints: (points) => { fanPoints = points; },
+        getSelectedIndex: () => selected,
+        setSelectedIndex: (idx) => { selected = idx; },
+        domain: () => domain,
+        isConnected: () => fanBody.isConnected,
+        // Profiles dismisses only when the click lands OUTSIDE a dot or
+        // the readout popup itself (narrower than the fan editor's
+        // layer-wide '.fan-dots' rule - preserved as-is).
+        dismissSelector: '.fan-dot, .fan-dot-readout',
+        connectedCheckFirst: true,
+        guardZeroRect: true,
+        dragClearsEditing: true,
+        startEditingRedraw: () => redrawFan(),
+        onEditPoint: (idx, _raw, input, field) => updateFanPoint(idx, field, input),
+        onDragMove: () => { fanTouched = true; },
+        dragRedraw: () => redrawFan(),
+        registerEditingCleanup: (cleanup) => { fanEditingCleanup = cleanup; },
+        inputAriaLabels: { speed: 'Fan speed percent', t: 'Fan temperature' },
+      });
+      const resetFanReadout = (): void => interaction.reset();
       cleanupEditorUi = resetFanReadout;
-      const showFanReadout = (index: number, editable: boolean): void => {
-        const point = fanPoints[index];
-        const readout = activeFanReadout;
-        if (!point || !readout) return;
-        readout.classList.toggle('fan-dot-readout-editing', editable);
-        const label = readout.querySelector<HTMLElement>('.fan-dot-readout-label');
-        const speedInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="speed"]');
-        const tempInput = readout.querySelector<HTMLInputElement>('input[data-readout-field="t"]');
-        if (label) label.textContent = `${point.speedPct}% @ ${point.t} °C · #${index}`;
-        if (speedInput) speedInput.value = String(point.speedPct);
-        if (tempInput) tempInput.value = String(point.t);
-        readout.dataset['idx'] = String(index);
-        readout.hidden = false;
-        const layer = readout.parentElement;
-        const rect = layer?.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
-          const box = readout.getBoundingClientRect();
-          const dotX = rect.width * tempToX(point.t, domain) / 100;
-          const dotY = rect.height * (100 - point.speedPct) / 100;
-          const flipBelow = dotY - 8 - box.height < 0 && dotY + 10 + box.height <= rect.height;
-          readout.classList.toggle('fan-dot-readout-below', flipBelow);
-          readout.style.left = `${Math.min(Math.max(box.width / 2, dotX), rect.width - box.width / 2)}px`;
-          readout.style.top = `${dotY}px`;
-        } else {
-          readout.classList.remove('fan-dot-readout-below');
-          readout.style.left = `${tempToX(point.t, domain)}%`;
-          readout.style.top = `${100 - point.speedPct}%`;
-        }
-        fanReadoutVisible = true;
-      };
-      const startFanEditing = (index: number): void => {
-        fanEditingCleanup?.();
-        selected = index;
-        editingFanPointIndex = index;
-        fanReadoutVisible = true;
-        const guard = (event: PointerEvent): void => {
-          if (!fanBody.isConnected) {
-            stopFanEditing();
-            return;
-          }
-          if (event.target instanceof Element && event.target.closest('.fan-dot, .fan-dot-readout')) return;
-          stopFanEditing();
-          hideFanReadout();
-        };
-        document.addEventListener('pointerdown', guard);
-        fanEditingCleanup = () => document.removeEventListener('pointerdown', guard);
-        redrawFan();
-      };
-      const updateFanPoint = (index: number, fieldName: 't' | 'speed', input: HTMLInputElement): void => {
+      function updateFanPoint(index: number, fieldName: 't' | 'speed', input: HTMLInputElement): void {
         if (input.value.trim() === '') return;
         const raw = Number(input.value);
         const point = fanPoints[index];
@@ -1675,150 +1807,26 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           : point.t;
         const nextSpeed = fieldName === 'speed' ? raw : point.speedPct;
         fanTouched = true;
-        fanPoints = movePoint(fanPoints, index,
-          nextTemp,
-          nextSpeed);
+        fanPoints = movePoint(fanPoints, index, nextTemp, nextSpeed);
         selected = index;
         const updated = fanPoints[index];
         if (fieldName === 't') input.value = String(updated.t);
         else input.value = String(updated.speedPct);
         const svg = activeFanPlot?.querySelector('svg');
-        svg?.replaceWith(fanCurvePlot(fanPoints, loadedCaps.fan.maxRpm, true, domain));
-        activeFanDots?.querySelectorAll<HTMLElement>('.fan-dot').forEach((dot, dotIndex) => {
-          const next = fanPoints[dotIndex];
-          if (!next) return;
-          dot.dataset['t'] = String(next.t);
-          dot.dataset['speed'] = String(next.speedPct);
-          dot.style.left = tempToX(next.t, domain) + '%';
-          dot.style.top = (100 - next.speedPct) + '%';
-          dot.classList.toggle('fan-dot-selected', dotIndex === selected);
-        });
-        if (fanReadoutVisible) showFanReadout(index, editingFanPointIndex !== null);
-      };
-      const redrawFan = (): void => {
+        svg?.replaceWith(fanCurvePlot(fanPoints, fanCaps.fan.maxRpm, true, domain));
+        interaction.syncAllDots();
+        if (interaction.isReadoutVisible()) interaction.showReadout(index, interaction.isEditing());
+      }
+      function redrawFan(): void {
         clear(stage);
         activeFanPlot = null;
-        activeFanDots = null;
-        activeFanReadout = null;
         if (fanMode !== 'curve') return;
-        const maxRpm = loadedCaps.fan.maxRpm;
         const plot = el('div', { class: 'fan-plot' });
         activeFanPlot = plot;
-        plot.append(fanCurvePlot(fanPoints, maxRpm, true, domain));
-        const dotsLayer = el('div', { class: 'fan-dots' });
-        activeFanDots = dotsLayer;
-        fanPoints.forEach((point, index) => {
-          const dot = el('div', {
-            class: 'fan-dot' + (index === selected ? ' fan-dot-selected' : ''),
-            role: 'button',
-            tabindex: '0',
-            'aria-label': 'Fan point ' + (index + 1) + ': ' + point.speedPct + '% at ' + point.t + ' C',
-            dataset: { t: String(point.t), speed: String(point.speedPct), idx: String(index) },
-          });
-          dot.style.left = tempToX(point.t, domain) + '%';
-          dot.style.top = (100 - point.speedPct) + '%';
-          dot.addEventListener('pointerover', () => {
-            if (editingFanPointIndex === null) showFanReadout(index, false);
-          });
-          dot.addEventListener('pointerout', (event: PointerEvent) => {
-            if (fanDragActive || editingFanPointIndex !== null) return;
-            if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout) return;
-            hideFanReadout();
-          });
-          dot.addEventListener('pointerdown', (event: PointerEvent) => {
-            event.preventDefault();
-            selected = index;
-            fanDragActive = true;
-            fanDragMoved = false;
-            fanReadoutVisible = true;
-            const rect = plot.getBoundingClientRect();
-            const startX = event.clientX;
-            const startY = event.clientY;
-            const cleanupDrag = (): void => {
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-              window.removeEventListener('pointercancel', onCancel);
-              if (fanDragCleanup === cleanupDrag) fanDragCleanup = null;
-            };
-            const onMove = (moveEvent: PointerEvent): void => {
-              if (!fanDragMoved && (Math.abs(moveEvent.clientX - startX) > 4 || Math.abs(moveEvent.clientY - startY) > 4)) fanDragMoved = true;
-              if (!fanDragMoved || !rect.width || !rect.height) return;
-              const xPct = Math.min(100, Math.max(0, ((moveEvent.clientX - rect.left) / rect.width) * 100));
-              const yPct = Math.min(100, Math.max(0, ((moveEvent.clientY - rect.top) / rect.height) * 100));
-              fanPoints = movePoint(fanPoints, index, xToTemp(xPct, domain), 100 - yPct);
-              fanTouched = true;
-              selected = index;
-              editingFanPointIndex = null;
-              redrawFan();
-            };
-            const onUp = (): void => {
-              cleanupDrag();
-              fanDragActive = false;
-              if (fanDragMoved) {
-                stopFanEditing();
-                hideFanReadout();
-              } else {
-                startFanEditing(index);
-              }
-            };
-            const onCancel = (): void => {
-              cleanupDrag();
-              fanDragActive = false;
-              stopFanEditing();
-              hideFanReadout();
-            };
-            fanDragCleanup?.();
-            fanDragCleanup = cleanupDrag;
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-            window.addEventListener('pointercancel', onCancel);
-          });
-          dot.addEventListener('keydown', (event: KeyboardEvent) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return;
-            event.preventDefault();
-            startFanEditing(index);
-            activeFanReadout?.querySelector<HTMLInputElement>('input[data-readout-field="speed"]')?.focus();
-          });
-          dotsLayer.append(dot);
-        });
-        const speedInput = el('input', {
-          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 'speed' },
-          min: 0, max: 100, step: 1,
-          'aria-label': 'Fan speed percent',
-          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 'speed', event.target as HTMLInputElement),
-        }) as HTMLInputElement;
-        const tempInput = el('input', {
-          type: 'number', class: 'fan-readout-input', dataset: { readoutField: 't' },
-          min: domain.minT, max: domain.maxT, step: 1,
-          'aria-label': 'Fan temperature',
-          oninput: (event: Event) => updateFanPoint(Number(activeFanReadout?.dataset['idx'] ?? selected), 't', event.target as HTMLInputElement),
-        }) as HTMLInputElement;
-        const readout = el('div', { class: 'fan-dot-readout', hidden: true }, [
-            el('span', { class: 'fan-dot-readout-label' }),
-            el('div', { class: 'fan-dot-readout-fields' }, [
-              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Fan %' }), speedInput]),
-              el('label', { class: 'fan-dot-readout-field' }, [el('span', { class: 'fan-dot-readout-field-label', text: 'Temp' }), tempInput]),
-            ]),
-          ]);
-        readout.addEventListener('pointerenter', () => { fanPointerInsideReadout = true; });
-        readout.addEventListener('pointerleave', () => {
-          fanPointerInsideReadout = false;
-          if (fanDragActive || editingFanPointIndex !== null) return;
-          if (!readout.contains(document.activeElement)) hideFanReadout();
-        });
-        readout.addEventListener('focusout', (event: FocusEvent) => {
-          if (fanReadoutContains(event.relatedTarget) || fanPointerInsideReadout || fanDragActive || editingFanPointIndex !== null) return;
-          hideFanReadout();
-        });
-        activeFanReadout = readout;
-        dotsLayer.append(readout);
-        plot.append(dotsLayer);
+        plot.append(fanCurvePlot(fanPoints, fanCaps.fan.maxRpm, true, domain));
         stage.append(plot, fanAxis());
-        if (fanReadoutVisible) {
-          const readoutIndex = editingFanPointIndex ?? selected;
-          showFanReadout(readoutIndex, editingFanPointIndex !== null);
-        }
-      };
+        interaction.attach(plot, plot);
+      }
       const modeRow = el('div', { class: 'chips fan-mode-toggle' });
       const renderModeRow = (): void => {
         clear(modeRow);
@@ -1984,7 +1992,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
     const note = el('p', {
       class: 'card-note profile-editor-safety-note',
-      text: 'Save edits the stored profile only. Nothing is applied now; Load or the next enabled boot apply will use the edited values.',
+      text: 'Save edits the stored profile only. Nothing is applied now; the Active switch or the next enabled boot apply will use the edited values.',
     });
     const actions = el('div', { class: 'modal-actions profile-editor-actions' });
     const cancelButton = el('button', { class: 'btn btn-ghost', type: 'button', text: 'Cancel' }) as HTMLButtonElement;
@@ -2000,7 +2008,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       tabindex: '-1',
     }, [
       el('h2', { class: 'modal-title', id: titleId, text: 'Edit ' + profile.name }),
-      el('p', { class: 'modal-device', text: profileOwnerLabel(profile) }),
+      el('p', { class: 'modal-device', text: profileOwnerLabel(profile, openedState.devices) }),
       form,
     ]);
     root.append(el('div', { class: 'modal-overlay profile-editor-overlay' }, [dialog]));
@@ -2012,15 +2020,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         if (profileEditorShouldCloseOnEscape(saving)) close();
         return;
       }
-      if (event.key !== 'Tab') return;
-      const focusable = profileEditorTabbables(dialog);
-      if (focusable.length === 0) { event.preventDefault(); dialog.focus(); return; }
-      const index = focusable.indexOf(document.activeElement as HTMLElement);
-      const activeIndex = index < 0 ? null : index;
-      const wrapTarget = profileEditorTabWrapTargetIndex(focusable.length, activeIndex, event.shiftKey);
-      if (wrapTarget === null) return;
-      event.preventDefault();
-      focusable[wrapTarget].focus();
+      trapTabKey(dialog, event, { focusables: profileEditorTabbables(dialog) });
     });
 
     form.addEventListener('submit', (event: Event) => {
@@ -2108,29 +2108,83 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
 
   const profileRow = (p: Profile, active: boolean, deviceKey: string | null): HTMLElement => {
     const usableOnCurrentGpu = profileMatchesGpu(p, deviceKey);
-    const gpuLabel = profileOwnerLabel(p);
     const live = ctx.store.get();
+    const gpuLabel = profileOwnerLabel(p, live.devices);
     const selectedKey = profileGpuIdentity(live).key;
     const selectedDevice = gameProfileTargetDevice(gameProfileTargetDevices(live.devices), selectedKey);
     let editReason = profileEditUnavailableReason(p, selectedKey, live.deviceId, selectedDevice);
     if (!editReason && live.caps?.deviceKey && live.caps.deviceKey !== p.deviceKey) {
       editReason = 'Loaded capabilities do not match this profile owner; refresh the selected GPU before editing.';
     }
-    // F3 instant apply (M2C-B): the Load button is a single trigger - one
-    // attempt, immediate result (no in-flight cancel surface anymore).
+    // The Load button is replaced by an Active switch scoped to the
+    // PROFILE's adapter: activation replaces that GPU's mapping, deactivation
+    // clears only it. Checked state always comes from the persisted envelope.
     const ambiguousId = envelope.profiles.filter((candidate) => candidate.id === p.id).length !== 1;
-    const loadBtn = el('button', {
-      class: 'btn btn-primary btn-sm',
-      text: 'Load',
-      disabled: ambiguousId,
-      title: ambiguousId ? 'Cannot load profiles with duplicate IDs; deleting one removes every profile with that ID.' : usableOnCurrentGpu ? 'Apply this profile to the current GPU' : `Apply this profile directly to ${gpuLabel}`,
+    const targetDevice = profileTargetDevice(live, p);
+    const targetGpuKey = targetDevice?.deviceKey ?? (p.deviceKey ?? null);
+    const targetGpuLabel = targetDevice?.name || p.deviceName || 'this GPU';
+    let rowBusy = false;
+    const switchState = activeProfileSwitchState({
+      settings: envelope.settings,
+      profiles: envelope.profiles,
+      profile: p,
+      targetDeviceKey: targetGpuKey,
+      targetGpuLabel,
+      targetAvailable: targetDevice !== null && Number.isInteger(targetDevice.id),
+      duplicateId: ambiguousId,
+      busy: rowBusy,
+      pageBusy: profileWriteGuard.inFlight,
+      gameProfileActive: gameProfileUsesGpu(gameCatalogSession.settings, targetGpuKey),
+      restoreResolvable: GAME_PROFILE_RESTORE_RESOLVABLE,
     });
-    let loadInFlight = false;
-    loadBtn.addEventListener('click', () => {
-      if (loadInFlight) return;
-      loadInFlight = true;
-      void onLoad(p, () => { loadInFlight = false; });
+    const switchId = 'profile-active-' + p.id.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const switchCopy = el('span', {
+      class: 'profile-active-copy',
+      text: switchState.busy ? switchState.busyLabel : (switchState.checked ? 'Active' : 'Inactive'),
     });
+    // The row actions are compact ghost buttons; the Active control joins that
+    // family instead of rendering a separate switch widget. The state lives in
+    // the text and the filled/hollow glyph, never in colour alone.
+    const switchGlyph = el('span', {
+      class: 'profile-active-glyph',
+      'aria-hidden': 'true',
+      text: switchState.checked ? '●' : '○',
+    });
+    // A disabled switch's reason stays in the visible hint slot and is also
+    // the button's accessible description, so it is never title-only.
+    const switchReason = switchState.disabled && !switchState.busy && !profileWriteGuard.inFlight
+      ? switchState.title
+      : null;
+    const switchNoteText = [switchReason, switchState.hint].filter(Boolean).join(' ') || null;
+    const switchNoteId = switchId + '-note';
+    const switchNote = switchNoteText
+      ? el('small', {
+        class: switchReason ? 'profile-active-hint profile-active-reason' : 'profile-active-hint',
+        id: switchNoteId,
+        text: switchNoteText,
+      })
+      : null;
+    const switchButton = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-sm profile-active-switch',
+      id: switchId,
+      role: 'switch',
+      'aria-checked': switchState.checked ? 'true' : 'false',
+      'aria-label': switchState.ariaLabel,
+      'aria-busy': switchState.busy ? 'true' : undefined,
+      'aria-describedby': switchNote ? switchNoteId : undefined,
+      disabled: switchState.disabled,
+      title: switchState.title,
+      onclick: () => {
+        if (rowBusy) return;
+        rowBusy = true;
+        // No optimistic toggle: the button keeps the persisted aria-checked
+        // until the refresh after the operation repaints the row.
+        const wantActive = !switchState.checked;
+        void onToggleActive(p, wantActive, switchButton, switchCopy, targetDevice, switchState.globalLegacy)
+          .finally(() => { rowBusy = false; });
+      },
+    }, [switchGlyph, switchCopy]);
     const row = el('div', {
       class: `profile-row${active ? ' profile-active' : ''}`,
       dataset: { id: p.id },
@@ -2143,7 +2197,10 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       ]),
       el('div', { class: 'chips profile-chips' }, settingsSummary(p.settings, caps, p.deviceName ?? caps?.deviceName ?? '').map((t) => el('span', { class: 'chip', text: t }))),
       el('div', { class: 'profile-actions' }, [
-        loadBtn,
+        el('div', { class: 'profile-active-control' }, [
+          switchButton,
+          switchNote,
+        ]),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Save', disabled: !usableOnCurrentGpu, title: usableOnCurrentGpu ? 'Overwrite this profile with the current driver settings' : 'This profile belongs to another GPU', onClick: () => void onSave(p) }),
         el('button', {
           class: 'btn btn-ghost btn-sm profile-edit-button',
@@ -2203,7 +2260,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (box) box.disabled = true;
     try {
       if (checked) {
-        const activeMap = Object.fromEntries(Object.entries(activeProfileIds(envelope.settings)).filter(([deviceKey, profileId]) => {
+        const activeMap = Object.fromEntries(Object.entries(activeProfileMap(envelope.settings)).filter(([deviceKey, profileId]) => {
           const profile = canonicalProfileById(envelope.profiles, profileId);
           return profile ? profileMatchesGpu(profile, deviceKey) : false;
         }));
@@ -2357,7 +2414,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // focused adapter; this path does not persist a new binding.
       let targetCaps = targetDeviceId === live.deviceId ? live.caps : await api.getCapabilities(targetDeviceId);
       let targetState = targetDeviceId === live.deviceId ? live.state : await api.getCurrentSettings(targetDeviceId);
-      if (!targetCaps || !targetState) throw new Error(`Could not read ${profileOwnerLabel(p)} before loading the profile.`);
+      if (!targetCaps || !targetState) throw new Error(`Could not read ${profileOwnerLabel(p, live.devices)} before loading the profile.`);
 
       // M3-C review F4: the waiver gate reads the target adapter's LIVE caps,
       // not the focused GPU's caps.
@@ -2384,22 +2441,21 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // saved VF curve, and the apply is a clean two-step transaction.
       if (!tuningStateIsStock(targetState, targetCaps)) {
         toast('info', 'Resetting to stock before applying…', p.name);
-        let reset: Awaited<ReturnType<typeof api.resetToDefaults>> | null = null;
-        let resetError: unknown = null;
-        try { reset = await api.resetToDefaults(targetDeviceId); } catch (err) { reset = null; resetError = err; }
-        const resetState = reset?.state ?? null;
-        const resetVerdict = resetState ? resetStockVerdict(resetState, targetCaps) : null;
-        if (!resetState || resetError !== null || resetVerdict?.stock !== true) {
-          // The reason (rejection, held lock or non-stock read-back) is the
-          // diagnostic - the fixed sentence only survives as a last resort.
-          // A reset failure stays an error toast with the verbatim detail.
-          const detail = resetFailureText({ error: resetError, beforeState: targetState, afterState: resetState, caps: targetCaps });
-          updateFocusedStore({ lastApply: { ok: false, at: Date.now(), detail } });
-          toast('error', 'Profile not applied', detail);
-          return;
-        }
+        const resetState = await verifiedStockResetForProfile({
+          deviceId: targetDeviceId, caps: targetCaps, state: targetState,
+          isStock: tuningStateIsStock, resetToDefaults: api.resetToDefaults,
+          onFailure: ({ error, afterState }) => {
+            // The reason (rejection, held lock or non-stock read-back) is the
+            // diagnostic - the fixed sentence only survives as a last resort.
+            // A reset failure stays an error toast with the verbatim detail.
+            const detail = resetFailureText({ error, beforeState: targetState, afterState, caps: targetCaps });
+            updateFocusedStore({ lastApply: { ok: false, at: Date.now(), detail } });
+            toast('error', 'Profile not applied', detail);
+          },
+        });
+        if (!resetState) return;
         // A reset that SUCCEEDED with policy notes says so before applying.
-        resetPolicyNotes = resetVerdict?.policyNotes ?? [];
+        resetPolicyNotes = resetStockVerdict(resetState, targetCaps).policyNotes;
         if (resetPolicyNotes.length > 0) {
           toast('info', POLICY_NOTE_TITLE, resetPolicyNotes.join(' '));
         }
@@ -2407,24 +2463,18 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         before = resetState;
       }
       for (;;) {
-        const current = await api.profilesList();
-        if (!profileLoadIsCurrent(p, current.profiles)) {
-          toast('warn', 'Profile changed or has duplicate IDs', 'Refresh the profile list and resolve duplicate IDs before loading.');
-          return;
-        }
         // M4O: { profileApply: true } keeps saved profiles independent of the
         // interactive OC-mode gate; runtime capability refusals still surface
         // as per-control error toasts.
-        const settingsToApply = profileSettingsForCapabilities(p.settings, targetCaps, targetState);
-        // Old Auto Tuning VF profiles did not carry the marker; infer it from
-        // the name so the apply/activation allowance matches the stored curve.
-        if (Array.isArray(settingsToApply.vfCurve)
-          && (p.name === 'Auto Tuning' || p.name.startsWith('Auto OC VFCurve')
-            || p.name === 'Auto UV' || p.name.startsWith('Auto UV VFCurve')
-            || p.name.startsWith('Auto Tuning (VF '))) {
-          settingsToApply.vfCurveAutoTuned = true;
+        const attempt = await applyProfileOnce(
+          { profile: p, deviceId: targetDeviceId, caps: targetCaps, state: targetState, targetDevice },
+          { listProfiles: api.profilesList, applySettings: api.applySettings, isCurrent: profileLoadIsCurrent },
+        );
+        if (attempt.kind === 'stale') {
+          toast('warn', 'Profile changed or has duplicate IDs', 'Refresh the profile list and resolve duplicate IDs before loading.');
+          return;
         }
-        appliedResponse = await api.applySettings(targetDeviceId, settingsToApply, { profileApply: true, ...gpuApplyTargetOptions(targetDevice) });
+        appliedResponse = attempt.response;
         const { result, state: fresh } = appliedResponse;
         if (fresh) {
           targetState = fresh;
@@ -2555,6 +2605,69 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     } finally {
       done();
     }
+  };
+
+  /** The sidecar is optional: an unreadable game catalog never gates the
+   * legacy profile page, so it counts as "no game profile". */
+  const resolveGameProfileActiveForGpu = async (deviceKey: string | null): Promise<boolean> => {
+    try {
+      if (gameCatalogSession.loading) await gameCatalogSession.loading;
+      else if (!gameCatalogSession.loaded) await loadGameCatalogSession();
+    } catch { /* unreadable sidecar: do not block deactivation */ }
+    return gameProfileUsesGpu(gameCatalogSession.settings, deviceKey);
+  };
+
+  /**
+   * The Active switch's single write path.
+   *
+   * ON is exactly the existing load path (apply + activate), then a tray
+   * rebuild. OFF is deactivation only - it never applies or resets GPU
+   * settings - and its switch state comes solely from the re-read that
+   * follows the verified deactivation. The page-level guard and the row's
+   * own busy flag keep two toggles from overlapping.
+   */
+  const onToggleActive = async (
+    p: Profile,
+    wantActive: boolean,
+    control: HTMLButtonElement,
+    copy: HTMLElement,
+    targetDevice: DeviceInfo | null,
+    globalLegacy: boolean,
+  ): Promise<void> => {
+    if (!targetDevice || !Number.isInteger(targetDevice.id)) {
+      toast('warn', GPU_NOT_CONNECTED_MESSAGE, '');
+      return;
+    }
+    const targetGpuKey = targetDevice.deviceKey ?? null;
+    // Resolve the game-profile signal BEFORE touching the guard: it can await
+    // the catalog, and a losing attempt must never disable or clear a guard
+    // owned by another in-flight toggle.
+    const gameProfileActive = wantActive ? false : await resolveGameProfileActiveForGpu(targetGpuKey);
+    if (profileWriteGuard.inFlight) return;
+    control.disabled = true;
+    control.setAttribute('aria-busy', 'true');
+    copy.textContent = wantActive ? 'Applying…' : 'Deactivating…';
+    // The runner acquires the guard, releases it before its final repaint and
+    // repaints; the page never resets a guard it may not own.
+    await runActiveProfileToggle(wantActive, {
+      activate: () => onLoad(p, () => {}),
+      deactivate: () => deactivateProfileOnGpu({
+        profilesList: api.profilesList,
+        profilesSettingsSave: api.profilesSettingsSave,
+        trayRebuild: api.trayRebuild,
+      }, targetGpuKey),
+      refresh,
+      trayRebuild: () => api.trayRebuild(),
+      toast: (tone, title, message) => toast(tone, title, message),
+      gameProfileActive,
+      restoreResolvable: GAME_PROFILE_RESTORE_RESOLVABLE,
+      globalLegacy,
+      guard: profileWriteGuard,
+      // Every refresh() above re-rendered with the guard still held; this
+      // repaint runs after the runner releases it, so the switches are
+      // enabled again in the final DOM.
+      render: renderList,
+    });
   };
 
   renderList();

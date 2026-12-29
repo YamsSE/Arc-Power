@@ -125,7 +125,7 @@ function importedName(name, usedNames) {
  * The plan retains orphaned bindings, so a later device reappearance can
  * resolve them without silently changing which GPU owns a profile.
  */
-export function planProfileTransferImport({ incoming, existing = [], devices = [], currentSettings = {} } = {}) {
+export function planProfileTransferImport({ incoming, existing = [], devices = [], currentSettings = {}, sanitizeProfileSettings = null } = {}) {
   const envelope = validateProfileTransferEnvelope(incoming);
   const current = Array.isArray(existing) ? existing : [];
   const deviceKeys = (Array.isArray(devices) ? devices : []).map(profileTransferDeviceKey).filter(Boolean);
@@ -146,6 +146,20 @@ export function planProfileTransferImport({ incoming, existing = [], devices = [
       skipped.push(profile.id);
       continue;
     }
+    // Persist-only settings: strip session/restore markers and run the full
+    // control validator (the same helper profiles-save uses). A profile that
+    // still fails is rejected whole and reported - never a partial settings
+    // object - so an unknown/garbage control cannot land in profiles.json.
+    let profileSettings = profile.settings;
+    if (typeof sanitizeProfileSettings === 'function') {
+      try {
+        profileSettings = sanitizeProfileSettings(profile.settings);
+      } catch (error) {
+        skipped.push(profile.id);
+        identityWarnings.push({ type: 'profile-settings-rejected', profileId: profile.id, message: String(error?.message ?? error) });
+        continue;
+      }
+    }
     const deviceKey = typeof profile.deviceKey === 'string' && profile.deviceKey.trim() ? profile.deviceKey.trim() : null;
     if (deviceKey && (deviceCounts.get(deviceKey) ?? 0) !== 1) {
       orphaned.push(profile.id);
@@ -156,7 +170,7 @@ export function planProfileTransferImport({ incoming, existing = [], devices = [
     }
     const name = importedName(profile.name, usedNames);
     usedNames.add(name.toLowerCase());
-    replacements.set(profile.id, { ...profile, name });
+    replacements.set(profile.id, { ...profile, name, settings: profileSettings });
   }
 
   const mergedProfiles = current.slice();

@@ -781,7 +781,7 @@ pub fn scan() -> Value {
 
 fn excluded_paths() -> Vec<Value> {
     let mut excluded = Vec::new();
-    for variable in ["ARC_POWER_BROKER_EXECUTABLE", "ARC_POWER_HOST_EXECUTABLE"] {
+    for variable in ["ARC_POWER_HOST_EXECUTABLE"] {
         if let Some(path) = fixed_env(variable) { excluded.push(json!(path)); }
     }
     excluded

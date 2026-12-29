@@ -1,0 +1,107 @@
+{
+  "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+  "method": "Production createApplyFlyin and styles.css, isolated fixture without preload/native bridge; headless Edge --disable-gpu; ephemeral loopback and CDP; temporary profile.",
+  "edgeVersion": "159.0.4402.55",
+  "captures": [
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "undervolt-normal-900.png",
+      "state": "normal",
+      "width": 900,
+      "height": 720,
+      "sha256": "4571856ce4faac595a05e10296bd32e80f83b044db264f44880bcff9dd107a5e",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "false",
+        "focus": "btn btn-primary auto-oc-flyin-apply-exact",
+        "focusVisible": true,
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(239, 241, 255)",
+        "panelBackground": "rgb(14, 20, 48)",
+        "warning": "Safer step not re-tested",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "recovery-unverified-900.png",
+      "state": "recovery",
+      "width": 900,
+      "height": 720,
+      "sha256": "3af14943e69d9a3ab8e146e16a5780598a4ee9ccc2dcb2a47d5def8863eb518b",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": "Automatic restore is unavailable because exclusive access cannot be verified. Settings remain unverified and the recovery journal was retained. Leave for recovery to exit without changes; the next boot may attempt recovery, whose safety is unverified.",
+        "busy": "false",
+        "focus": "",
+        "focusVisible": false,
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(239, 241, 255)",
+        "panelBackground": "rgb(14, 20, 48)",
+        "warning": "Safer step not re-tested",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "undervolt-narrow-360.png",
+      "state": "normal",
+      "width": 360,
+      "height": 800,
+      "sha256": "c1cbd9a7e7a5d6288458c36ec2f1f65427db4cb040b82d79f84046c129b1bafa",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 340,
+        "scrollWidth": 338,
+        "clientWidth": 338,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "false",
+        "focus": "",
+        "focusVisible": false,
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(239, 241, 255)",
+        "panelBackground": "rgb(14, 20, 48)",
+        "warning": "Safer step not re-tested",
+        "denied": 0
+      }
+    },
+    {
+      "label": "renderer preview (fixture backend, software raster) — not native-host proof",
+      "file": "busy-900.png",
+      "state": "busy",
+      "width": 900,
+      "height": 720,
+      "sha256": "fd20bffcd5058e1a53fcd3510f144b18cfd20970259fb682c570b905acb1e048",
+      "proof": {
+        "title": "Auto Tune Result",
+        "table": "TABLE",
+        "panelWidth": 660,
+        "scrollWidth": 658,
+        "clientWidth": 658,
+        "leaveVisible": true,
+        "error": null,
+        "busy": "true",
+        "focus": "",
+        "focusVisible": false,
+        "outlineWidth": "3px",
+        "outlineColor": "rgb(239, 241, 255)",
+        "panelBackground": "rgb(14, 20, 48)",
+        "warning": "Safer step not re-tested",
+        "denied": 0
+      }
+    }
+  ]
+}

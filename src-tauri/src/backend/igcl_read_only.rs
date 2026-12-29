@@ -33,6 +33,7 @@ use super::igcl_raw::{
     ctlOverclockPowerLimitGetFn, ctlOverclockPowerLimitSetFn,
     ctlOverclockTemperatureLimitGetFn, ctlOverclockTemperatureLimitSetFn,
     ctl_display_properties_t, ctl_display_settings_t, ctl_edid_management_args_t,
+    ctl_pci_address_t, ctl_pci_properties_t, ctl_pci_speed_t,
     ctl_intel_arc_sync_monitor_params_t, ctl_intel_arc_sync_profile_params_t,
     ctl_get_set_wire_format_config_t, ctl_retro_scaling_caps_t, ctl_retro_scaling_settings_t,
     ctl_scaling_caps_t, ctl_scaling_settings_t, ctl_wire_format_t,
@@ -43,7 +44,7 @@ use super::igcl_raw::{
     ctlGetSetWireFormatFn, ctlGetSupportedRetroScalingCapabilityFn,
     ctlGetSupportedScalingCapabilityFn, ctlPanelDescriptorAccessFn,
     ctlPixelTransformationGetConfigFn, ctlPixelTransformationSetConfigFn,
-    ctl_panel_descriptor_access_args_t, ctl_pci_properties_t,
+    ctl_panel_descriptor_access_args_t,
 };
 use serde::Serialize;
 use std::{ffi::{c_void, CString}, fmt, marker::PhantomData, path::Path, ptr, rc::Rc};
@@ -138,6 +139,67 @@ struct FirmwareVersion { major: u64, minor: u64, build: u64 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct AdapterBdf { pub bus: u8, pub device: u8, pub function: u8 }
+
+/// Full PCI address observed through ctlPciGetProperties on a specific IGCL
+/// adapter handle. ApplyIdentity intentionally remains the existing partial
+/// bus/device/function proof; the V1 exception must obtain this complete
+/// address from the selected V2 handle and match it against the same setter
+/// session's fully enumerated V1 handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FullPciAddress {
+    pub(crate) domain: u32,
+    pub(crate) bus: u32,
+    pub(crate) device: u32,
+    pub(crate) function: u32,
+}
+
+impl FullPciAddress {
+    pub(crate) fn from_fields(domain: u32, bus: u32, device: u32, function: u32) -> Result<Self, IgclError> {
+        if domain == u32::MAX { return Err(IgclError::local("pci-properties", "PCI domain is unavailable")); }
+        if domain > 0xffff || bus > 255 || device > 31 || function > 7 {
+            return Err(IgclError::local("pci-properties", "PCI address fields are malformed"));
+        }
+        Ok(Self { domain, bus, device, function })
+    }
+
+    pub(crate) fn matches_apply_identity(&self, identity: &super::gpu_apply_identity::ApplyIdentity) -> bool {
+        self.bus == identity.bus && self.device == identity.slot && self.function == identity.function
+    }
+}
+
+/// Outcome of the per-handle `ctlPciGetProperties` probe.
+///
+/// Only the native `ERROR_UNSUPPORTED_FEATURE` (0x4000_000a) status maps to
+/// `Unsupported`; a missing export, malformed response or any other native
+/// failure stays an `IgclError` so ordinary callers keep their old errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PciAddressObservation {
+    Known(FullPciAddress),
+    Unsupported,
+}
+
+/// Opt-in legacy (V1) enumeration LUID probe. Default is Off: the shipped
+/// legacy enumeration keeps its null-pointer/size-0 device-properties call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LegacyLuidProbe {
+    #[default]
+    Off,
+    On,
+}
+
+fn decode_pci_properties(exported: bool, status: u32, properties: &ctl_pci_properties_t)
+    -> Result<FullPciAddress, IgclError> {
+    if !exported { return Err(IgclError::local("pci-properties", "ctlPciGetProperties is unavailable")); }
+    if status != SUCCESS { return Err(IgclError::native("ctlPciGetProperties", status)); }
+    // Only the outer header and the address member this function reads are
+    // validated; maxSpeed is not identity and may be left zero by a driver.
+    if properties.Size as usize != std::mem::size_of::<ctl_pci_properties_t>() || properties.Version != 0
+        || properties.address.Size as usize != std::mem::size_of::<ctl_pci_address_t>()
+        || properties.address.Version != 0
+    { return Err(IgclError::local("pci-properties", "ctlPciGetProperties returned malformed structure headers")); }
+    FullPciAddress::from_fields(properties.address.domain, properties.address.bus,
+        properties.address.device, properties.address.function)
+}
 #[repr(C)]
 struct AdapterProperties {
     size: u32, version: u8, device_id: *mut c_void, device_id_size: u32,
@@ -889,6 +951,23 @@ impl ReadOnlyIgcl {
     }
 
     pub fn enumerate_adapters(&mut self) -> Result<Vec<AdapterInfo>, IgclError> {
+        self.enumerate_adapters_inner(false, LegacyLuidProbe::Off)
+    }
+
+    /// Strict enumeration for an exact write target: count/fill must describe
+    /// one unchanged complete snapshot. The ordinary informational inventory
+    /// keeps its historical count behavior. The legacy LUID probe stays off.
+    pub(crate) fn enumerate_adapters_complete(&mut self) -> Result<Vec<AdapterInfo>, IgclError> {
+        self.enumerate_adapters_inner(true, LegacyLuidProbe::Off)
+    }
+
+    /// Complete enumeration with the opt-in legacy LUID probe. Only the
+    /// diagnostic requests this; production keeps the default-off path.
+    pub(crate) fn enumerate_adapters_complete_probing_luid(&mut self) -> Result<Vec<AdapterInfo>, IgclError> {
+        self.enumerate_adapters_inner(true, LegacyLuidProbe::On)
+    }
+
+    fn enumerate_adapters_inner(&mut self, require_complete: bool, luid_probe: LegacyLuidProbe) -> Result<Vec<AdapterInfo>, IgclError> {
         if self.api.is_null() || self.close_failed { return Err(IgclError::local("enumerate", "session is closed or cleanup failed")); }
         let mut count = 0;
         let result = unsafe { (self.functions.enumerate)(self.api, &mut count, ptr::null_mut()) };
@@ -900,6 +979,9 @@ impl ReadOnlyIgcl {
         let result = unsafe { (self.functions.enumerate)(self.api, &mut count, handles.as_mut_ptr()) };
         if result != SUCCESS { return Err(IgclError::native("ctlEnumerateDevices(fill)", result)); }
         if count > capacity { return Err(IgclError::local("enumerate", "driver increased count beyond supplied capacity")); }
+        if require_complete && count != capacity {
+            return Err(IgclError::local("enumerate", "adapter count changed during enumeration"));
+        }
         let mut devices = Vec::with_capacity(count as usize);
         for (index, handle) in handles.iter().copied().take(count as usize).enumerate() {
             if handle.is_null() { return Err(IgclError::local("enumerate", "driver returned a null adapter handle")); }
@@ -907,11 +989,50 @@ impl ReadOnlyIgcl {
             let mut props = AdapterProperties::new(&mut luid);
             if self.legacy_properties {
                 props.version = 0;
-                props.device_id = ptr::null_mut();
-                props.device_id_size = 0;
+                if luid_probe == LegacyLuidProbe::On {
+                    // Opt-in probe: a recognizable 8-byte aligned sentinel is
+                    // offered to the v0 legacy properties call. A response is
+                    // accepted only when the driver kept the pointer, kept
+                    // device_id_size at 8, overwrote the sentinel and
+                    // returned a nonzero value. Otherwise the probe output
+                    // is discarded and re-zeroed, and the historical
+                    // null-pointer/size-0 call is retried.
+                    let sentinel = [0xA5_u8; 8];
+                    let mut buffer = DeviceId(sentinel);
+                    let requested = buffer.0.as_mut_ptr().cast::<c_void>();
+                    props.device_id = requested;
+                    props.device_id_size = 8;
+                    let result = unsafe { (self.functions.properties)(handle, &mut props) };
+                    let accepted = result == SUCCESS
+                        && props.device_id == requested
+                        && props.device_id_size == 8
+                        && buffer.0 != sentinel
+                        && buffer.0.iter().any(|byte| *byte != 0);
+                    if accepted {
+                        luid.0 = buffer.0;
+                    } else {
+                        luid.0 = [0_u8; 8];
+                        props.device_id = ptr::null_mut();
+                        props.device_id_size = 0;
+                        let result = unsafe { (self.functions.properties)(handle, &mut props) };
+                        if result != SUCCESS {
+                            return Err(IgclError::native("ctlGetDeviceProperties", result));
+                        }
+                    }
+                } else {
+                    props.device_id = ptr::null_mut();
+                    props.device_id_size = 0;
+                    let result = unsafe { (self.functions.properties)(handle, &mut props) };
+                    if result != SUCCESS {
+                        return Err(IgclError::native("ctlGetDeviceProperties", result));
+                    }
+                }
+            } else {
+                let result = unsafe { (self.functions.properties)(handle, &mut props) };
+                if result != SUCCESS {
+                    return Err(IgclError::native("ctlGetDeviceProperties", result));
+                }
             }
-            let result = unsafe { (self.functions.properties)(handle, &mut props) };
-            if result != SUCCESS { return Err(IgclError::native("ctlGetDeviceProperties", result)); }
             // Never dereference a pointer returned or rewritten by the driver.
             let luid = (props.device_id_size == 8 && luid.0.iter().any(|b| *b != 0))
                 .then(|| luid.0.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -1027,6 +1148,51 @@ impl ReadOnlyIgcl {
     /// oracle); everything else is output-scoped.
     pub(crate) fn display_adapter_handle(&self, index: usize) -> Option<Handle> {
         self.handles.get(index).copied().filter(|handle| !handle.is_null())
+    }
+
+    /// Read the complete PCI address for one already-selected adapter handle.
+    /// All BDF fields come from the declared ctl_pci_properties_t address
+    /// member; reserved bytes are never interpreted as identity.
+    pub(crate) fn pci_address(&self, index: usize) -> Result<FullPciAddress, IgclError> {
+        match self.pci_address_probe(index)? {
+            PciAddressObservation::Known(address) => Ok(address),
+            // Preserve the historical error for non-A380 callers: an
+            // unsupported native query is reported as the same native status.
+            PciAddressObservation::Unsupported => {
+                Err(IgclError::native("ctlPciGetProperties", ERROR_UNSUPPORTED_FEATURE))
+            }
+        }
+    }
+
+    /// Per-handle `ctlPciGetProperties` probe. Only the native
+    /// `ERROR_UNSUPPORTED_FEATURE` status is a categorical `Unsupported`
+    /// answer; a missing export, closed session, malformed response or any
+    /// other native status stays an `IgclError`.
+    pub(crate) fn pci_address_probe(&self, index: usize) -> Result<PciAddressObservation, IgclError> {
+        if self.api.is_null() || self.close_failed {
+            return Err(IgclError::local("pci-properties", "session is closed or cleanup failed"));
+        }
+        let handle = *self.handles.get(index)
+            .ok_or_else(|| IgclError::local("pci-properties", "unknown adapter index"))?;
+        let function = self.functions.pci_properties
+            .ok_or_else(|| IgclError::local("pci-properties", "ctlPciGetProperties is unavailable"))?;
+        let mut properties: ctl_pci_properties_t = unsafe { std::mem::zeroed() };
+        properties.Size = std::mem::size_of::<ctl_pci_properties_t>() as u32;
+        properties.Version = 0;
+        properties.address.Size = std::mem::size_of::<ctl_pci_address_t>() as u32;
+        properties.address.Version = 0;
+        // A sentinel distinguishes an API that leaves a field untouched from
+        // a legitimate zero-valued domain. Every field is an ABI member, not
+        // reserved-byte interpretation.
+        properties.address.domain = u32::MAX;
+        properties.address.bus = u32::MAX;
+        properties.address.device = u32::MAX;
+        properties.address.function = u32::MAX;
+        properties.maxSpeed.Size = std::mem::size_of::<ctl_pci_speed_t>() as u32;
+        properties.maxSpeed.Version = 0;
+        let status = unsafe { function(handle, (&mut properties as *mut ctl_pci_properties_t).cast()) };
+        if status == ERROR_UNSUPPORTED_FEATURE { return Ok(PciAddressObservation::Unsupported); }
+        decode_pci_properties(true, status, &properties).map(PciAddressObservation::Known)
     }
 
     /// The driver's own Resizable-BAR verdict (`ctlPciGetProperties`) plus
@@ -2332,6 +2498,31 @@ mod tests {
     thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 
     #[derive(Default)]
+    struct PciPropertiesDriver {
+        domain: u32, bus: u32, device: u32, function: u32,
+        status: u32, missing_domain: bool, malformed_header: bool,
+        handles: Vec<usize>,
+    }
+    thread_local! { static PCI_PROPERTIES_DRIVER: RefCell<PciPropertiesDriver> = RefCell::new(PciPropertiesDriver::default()); }
+
+    unsafe extern "C" fn fake_pci_properties(handle: Handle, raw: *mut c_void) -> u32 {
+        let properties = unsafe { &mut *raw.cast::<ctl_pci_properties_t>() };
+        assert_eq!(properties.Size, std::mem::size_of::<ctl_pci_properties_t>() as u32);
+        assert_eq!(properties.address.Size, std::mem::size_of::<ctl_pci_address_t>() as u32);
+        PCI_PROPERTIES_DRIVER.with(|driver| {
+            let mut driver = driver.borrow_mut();
+            driver.handles.push(handle as usize);
+            if driver.status != SUCCESS { return driver.status; }
+            if !driver.missing_domain { properties.address.domain = driver.domain; }
+            properties.address.bus = driver.bus;
+            properties.address.device = driver.device;
+            properties.address.function = driver.function;
+            if driver.malformed_header { properties.address.Size = 0; }
+            SUCCESS
+        })
+    }
+
+    #[derive(Default)]
     struct DisplayEnumerationDriver {
         count: u32,
         fill_count: Option<u32>,
@@ -2847,6 +3038,302 @@ mod tests {
         let mut functions = base_functions();
         configure(&mut functions);
         ReadOnlyIgcl::initialize(functions, #[cfg(windows)] None)
+    }
+
+    #[test]
+    fn full_pci_address_requires_complete_domain_and_validated_ctlpci_properties() {
+        let identity = crate::backend::gpu_apply_identity::ApplyIdentity {
+            device_key: "pci:0x00008086:0x000056a5@9:0.0".into(),
+            vendor: 0x8086, device: 0x56a5, bus: 9, slot: 0, function: 0, luid: None,
+        };
+        let expected = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+        assert!(expected.matches_apply_identity(&identity),
+            "the full-domain observation corroborates the already selected PCI/BDF identity");
+        assert!(!FullPciAddress::from_fields(0x1234, 8, 0, 0).unwrap().matches_apply_identity(&identity));
+        assert!(FullPciAddress::from_fields(u32::MAX, 9, 0, 0).is_err(), "an untouched domain sentinel is missing proof");
+        assert!(FullPciAddress::from_fields(0x1_0000, 9, 0, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 256, 0, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 9, 32, 0).is_err());
+        assert!(FullPciAddress::from_fields(0x1234, 9, 0, 8).is_err());
+
+        let mut properties: ctl_pci_properties_t = unsafe { std::mem::zeroed() };
+        properties.Size = std::mem::size_of::<ctl_pci_properties_t>() as u32;
+        properties.Version = 0;
+        properties.address.Size = std::mem::size_of::<ctl_pci_address_t>() as u32;
+        properties.address.Version = 0;
+        properties.address.domain = 0x1234;
+        properties.address.bus = 9;
+        properties.address.device = 0;
+        properties.address.function = 0;
+        assert_eq!(decode_pci_properties(true, SUCCESS, &properties).unwrap(), expected);
+        assert!(decode_pci_properties(false, SUCCESS, &properties).is_err(), "missing export fails closed");
+        assert!(decode_pci_properties(true, 0x4000_0006, &properties).is_err(), "query failure fails closed");
+        let mut malformed = properties;
+        malformed.address.Size = 0;
+        assert!(decode_pci_properties(true, SUCCESS, &malformed).is_err(), "malformed nested layout fails closed");
+        let mut missing_domain = properties;
+        missing_domain.address.domain = u32::MAX;
+        assert!(decode_pci_properties(true, SUCCESS, &missing_domain).is_err(), "missing domain fails closed");
+    }
+
+    #[test]
+    fn pci_address_query_uses_the_selected_adapter_handle_and_fails_closed_on_missing_api_or_bad_data() {
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, ..PciPropertiesDriver::default()
+        });
+        let mut session = start_with(State { count:2, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        session.enumerate_adapters().unwrap();
+        assert_eq!(session.pci_address(1).unwrap(), FullPciAddress::from_fields(0x1234,9,0,0).unwrap());
+        PCI_PROPERTIES_DRIVER.with(|driver| assert_eq!(driver.borrow().handles, [3],
+            "PCI properties are read on the exact selected adapter handle"));
+        session.close().unwrap();
+
+        let mut missing = start(State { count:1, ..State::default() }).unwrap();
+        missing.enumerate_adapters().unwrap();
+        assert!(missing.pci_address(0).is_err(), "missing ctlPciGetProperties export refuses");
+        missing.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, status:0x4000_0006, ..PciPropertiesDriver::default()
+        });
+        let mut failed = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        failed.enumerate_adapters().unwrap();
+        assert!(failed.pci_address(0).is_err(), "query failure is not an identity");
+        failed.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, missing_domain:true, ..PciPropertiesDriver::default()
+        });
+        let mut missing_domain = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        missing_domain.enumerate_adapters().unwrap();
+        assert!(missing_domain.pci_address(0).is_err(), "an untouched domain sentinel is rejected");
+        missing_domain.close().unwrap();
+    }
+
+    #[test]
+    fn pci_address_probe_only_maps_native_unsupported_feature_to_unsupported() {
+        let expected = FullPciAddress::from_fields(0x1234, 9, 0, 0).unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, status:0x4000_000a, ..PciPropertiesDriver::default()
+        });
+        let mut unsupported = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        unsupported.enumerate_adapters().unwrap();
+        assert_eq!(unsupported.pci_address_probe(0).unwrap(), PciAddressObservation::Unsupported,
+            "only native ERROR_UNSUPPORTED_FEATURE is a categorical unsupported answer");
+        let error = unsupported.pci_address(0).unwrap_err();
+        assert_eq!((error.operation, error.status), ("ctlPciGetProperties", Some(0x4000_000a)),
+            "the non-A380 wrapper keeps its old native error");
+        unsupported.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, status:0x4000_0006, ..PciPropertiesDriver::default()
+        });
+        let mut other = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        other.enumerate_adapters().unwrap();
+        let error = other.pci_address_probe(0).unwrap_err();
+        assert_eq!((error.operation, error.status), ("ctlPciGetProperties", Some(0x4000_0006)),
+            "every other native status stays an error, never Unsupported");
+        other.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, malformed_header:true, ..PciPropertiesDriver::default()
+        });
+        let mut malformed = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        malformed.enumerate_adapters().unwrap();
+        let error = malformed.pci_address_probe(0).unwrap_err();
+        assert_eq!(error.status, None, "a malformed response is a local error, never Unsupported");
+        malformed.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, missing_domain:true, ..PciPropertiesDriver::default()
+        });
+        let mut missing = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        missing.enumerate_adapters().unwrap();
+        assert!(missing.pci_address_probe(0).unwrap_err().status.is_none(),
+            "an untouched domain sentinel is a local error, never Unsupported");
+        missing.close().unwrap();
+
+        let mut absent = start(State { count:1, ..State::default() }).unwrap();
+        absent.enumerate_adapters().unwrap();
+        let error = absent.pci_address_probe(0).unwrap_err();
+        assert_eq!(error.detail, "ctlPciGetProperties is unavailable");
+        absent.close().unwrap();
+
+        PCI_PROPERTIES_DRIVER.with(|driver| *driver.borrow_mut() = PciPropertiesDriver {
+            domain:0x1234, bus:9, device:0, function:0, ..PciPropertiesDriver::default()
+        });
+        let mut known = start_with(State { count:1, ..State::default() }, |functions| {
+            functions.pci_properties = Some(fake_pci_properties);
+        }).unwrap();
+        known.enumerate_adapters().unwrap();
+        assert_eq!(known.pci_address_probe(0).unwrap(), PciAddressObservation::Known(expected));
+        known.close().unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LegacyProbeResponse { Accept, Unchanged, Zero, Size(u32), PointerChange, Fail(u32) }
+
+    #[derive(Clone, Debug)]
+    struct LegacyLuidDriver {
+        response: LegacyProbeResponse,
+        baseline_status: u32,
+        calls: Vec<(u32, u8, bool, u32, bool)>,
+        sentinel_before: Vec<Option<[u8; 8]>>,
+    }
+    impl Default for LegacyLuidDriver {
+        fn default() -> Self {
+            Self { response: LegacyProbeResponse::Accept, baseline_status: SUCCESS,
+                calls: Vec::new(), sentinel_before: Vec::new() }
+        }
+    }
+    thread_local! { static LEGACY_LUID_DRIVER: RefCell<LegacyLuidDriver> = RefCell::new(LegacyLuidDriver::default()); }
+
+    unsafe extern "C" fn fake_legacy_properties(_handle: Handle, raw: *mut AdapterProperties) -> u32 {
+        let props = unsafe { &mut *raw };
+        let baseline = props.device_id.is_null() && props.device_id_size == 0;
+        let aligned = props.device_id.is_null() || props.device_id as usize % 8 == 0;
+        let before = (!props.device_id.is_null() && props.device_id_size == 8)
+            .then(|| unsafe { *(props.device_id.cast::<[u8; 8]>()) });
+        LEGACY_LUID_DRIVER.with(|state| {
+            let mut state = state.borrow_mut();
+            state.calls.push((props.size, props.version, props.device_id.is_null(),
+                props.device_id_size, aligned));
+            state.sentinel_before.push(before);
+            props.name[..4].copy_from_slice(b"Arc\0");
+            props.pci_vendor_id = 0x8086;
+            props.pci_device_id = 0x56a5;
+            if baseline { return state.baseline_status; }
+            match state.response {
+                LegacyProbeResponse::Accept => {
+                    let bytes = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), props.device_id.cast(), 8); }
+                    SUCCESS
+                }
+                LegacyProbeResponse::Unchanged => SUCCESS,
+                LegacyProbeResponse::Zero => {
+                    let bytes = [0_u8; 8];
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), props.device_id.cast(), 8); }
+                    SUCCESS
+                }
+                LegacyProbeResponse::Size(size) => {
+                    let bytes = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), props.device_id.cast(), 8); }
+                    props.device_id_size = size;
+                    SUCCESS
+                }
+                LegacyProbeResponse::PointerChange => {
+                    let bytes = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), props.device_id.cast(), 8);
+                        props.device_id = (props.device_id as usize + 8) as *mut c_void;
+                    }
+                    SUCCESS
+                }
+                LegacyProbeResponse::Fail(status) => status,
+            }
+        })
+    }
+
+    unsafe extern "C" fn fake_legacy_init(_args: *mut InitArgs, api: *mut Handle) -> u32 {
+        unsafe { *api = 1_usize as Handle; }
+        SUCCESS
+    }
+
+    fn start_legacy_with_luid_probe() -> Result<ReadOnlyIgcl, IgclError> {
+        STATE.with(|state| *state.borrow_mut() = State { count: 1, ..State::default() });
+        let mut functions = base_functions();
+        functions.init = fake_legacy_init;
+        functions.properties = fake_legacy_properties;
+        ReadOnlyIgcl::initialize_legacy(functions, #[cfg(windows)] None)
+    }
+
+    #[test]
+    fn legacy_luid_probe_is_opt_in_and_accepts_only_clean_pointer_size_sentinel_nonzero_output() {
+        LEGACY_LUID_DRIVER.with(|driver| *driver.borrow_mut() = LegacyLuidDriver::default());
+        let mut accepted = start_legacy_with_luid_probe().unwrap();
+        let adapters = accepted.enumerate_adapters_complete_probing_luid().unwrap();
+        assert_eq!(adapters.len(), 1);
+        assert_eq!(adapters[0].luid.as_deref(), Some("0102030405060708"));
+        LEGACY_LUID_DRIVER.with(|driver| {
+            let driver = driver.borrow();
+            assert_eq!(driver.calls, [(320, 0, false, 8, true)],
+                "probe shape: Size=320, Version=0, device_id_size=8 and an 8-byte aligned pointer");
+            assert_eq!(driver.sentinel_before, [Some([0xA5; 8])],
+                "an 8-byte aligned sentinel is offered to the driver");
+        });
+        accepted.close().unwrap();
+
+        // Default OFF keeps today's null-pointer/size-0 enumeration.
+        LEGACY_LUID_DRIVER.with(|driver| *driver.borrow_mut() = LegacyLuidDriver::default());
+        let mut baseline = start_legacy_with_luid_probe().unwrap();
+        let adapters = baseline.enumerate_adapters_complete().unwrap();
+        assert!(adapters[0].luid.is_none(), "the default enumeration never requests a LUID");
+        LEGACY_LUID_DRIVER.with(|driver| assert_eq!(driver.borrow().calls, [(320, 0, true, 0, true)]));
+        baseline.close().unwrap();
+    }
+
+    #[test]
+    fn legacy_luid_probe_rejects_zero_sentinel_size_and_pointer_changes_then_preserves_enumeration() {
+        for (response, label) in [
+            (LegacyProbeResponse::Unchanged, "unchanged sentinel"),
+            (LegacyProbeResponse::Zero, "zero output"),
+            (LegacyProbeResponse::Size(4), "size 4"),
+            (LegacyProbeResponse::Size(9), "size 9"),
+            (LegacyProbeResponse::PointerChange, "changed pointer"),
+            (LegacyProbeResponse::Fail(0x4000_0006), "probe call failure"),
+        ] {
+            LEGACY_LUID_DRIVER.with(|driver| *driver.borrow_mut() = LegacyLuidDriver {
+                response, baseline_status: SUCCESS, ..LegacyLuidDriver::default()
+            });
+            let mut session = start_legacy_with_luid_probe().unwrap();
+            let adapters = session.enumerate_adapters_complete_probing_luid()
+                .unwrap_or_else(|error| panic!("{label}: baseline retry must preserve enumeration: {error}"));
+            assert_eq!(adapters.len(), 1, "{label}");
+            assert!(adapters[0].luid.is_none(), "{label}: rejected probe output is discarded");
+            assert_eq!(adapters[0].pci_vendor_id, 0x8086, "{label}");
+            LEGACY_LUID_DRIVER.with(|driver| {
+                let driver = driver.borrow();
+                assert_eq!(driver.calls.len(), 2, "{label}: probe then one baseline retry");
+                assert_eq!(driver.calls[1], (320, 0, true, 0, true),
+                    "{label}: the retry re-zeroes pointer/size and preserves the baseline call");
+            });
+            session.close().unwrap();
+        }
+
+        // Baseline failure still fails enumeration.
+        for response in [LegacyProbeResponse::Unchanged, LegacyProbeResponse::Fail(0x4000_0006)] {
+            LEGACY_LUID_DRIVER.with(|driver| *driver.borrow_mut() = LegacyLuidDriver {
+                response, baseline_status: 0x4000_0006, ..LegacyLuidDriver::default()
+            });
+            let mut session = start_legacy_with_luid_probe().unwrap();
+            let error = session.enumerate_adapters_complete_probing_luid().unwrap_err();
+            assert_eq!((error.operation, error.status), ("ctlGetDeviceProperties", Some(0x4000_0006)));
+            LEGACY_LUID_DRIVER.with(|driver| assert_eq!(driver.borrow().calls.len(), 2));
+            session.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn complete_legacy_enumeration_rejects_a_count_change_between_count_and_fill() {
+        let mut session = start_with(State { count:2, fill_count:Some(1), ..State::default() }, |_| {}).unwrap();
+        let error = session.enumerate_adapters_complete().unwrap_err();
+        assert!(error.to_string().contains("changed during enumeration"), "{error}");
+        session.close().unwrap();
     }
 
     #[test]

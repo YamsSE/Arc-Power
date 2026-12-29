@@ -1,5 +1,20 @@
 # Tauri / WebView2 migration
 
+> Historical: describes the Electron-compatibility era; current state is tracked in docs/electron-removal-plan.md
+
+> Wave 2 state (1.4.2): dev and mock runs are brokerless native - `run-tauri.ps1`
+> launches the Tauri host without spawning the Electron compatibility service.
+> The Electron `--ui-verify` driver is replaced by the CDP driver in
+> `src-tauri/tests/webview2/` (coverage ledger:
+> `docs/agent-reference/ui-verify-coverage.md`). Recording and advanced-overlay
+> mock surfaces are deferred to Wave 2.5. The text below describes the earlier
+> Electron-compatibility era and is kept as history.
+>
+> Wave 3 state (1.4.2): the Electron host in `src/main` is deleted, assets moved
+> to `src-tauri/resources` and shared JS to `src/shared`, and the Electron
+> devDependency is removed; residual compatibility references in the
+> build/launcher scripts and the deferred Wave 2.5 mock surfaces remain.
+
 > Version 1.3.0 release and 1.2.5 in-app upgrade contract:
 > see [v1.3-rust-migration-release.md](v1.3-rust-migration-release.md).
 
@@ -229,6 +244,52 @@ backend argument validation, frame permissions and hardware safety checks still
 run against the corresponding proxy identity. Splash uses its original distinct
 preload. Its two guarded commands are published before the startup update decision;
 the final device-service manifest extends that early readiness later.
+
+### Recovered retest bridge (Phase 1)
+
+The main renderer alone may invoke `recovered-retest-status` (no arguments)
+and `recovered-retest-start` (`{ offerId, revision }`). Their preload methods
+are `recoveredRetestStatus()` and `startRecoveredRetest(request)`. The typed
+status union is `available` with `offerId` and `revision`, `blocked` with
+`recovery_pending`, `authority_unproven`, `reconciliation_required` or
+`device_unavailable` (or the named unproven gate), `unavailable` with
+`no_proven_candidate` or `not_supported`, `consumed`, or `stale`. After a
+start the durable phases report `in_progress` (`intent`/`applying`/`running`),
+`committed`, `restored`, or `recovery_blocked` (`recovery_pending` or
+`restore_verified_pending_clear`). Start returns `started` or `rejected` with a
+status. Correlation values are opaque, bounded, host-generated, and never
+authorization credentials. Requests cannot supply the device or tuple.
+
+The host now owns the offer and the attempt. Status is derived from the
+durable schema-2 checkpoint: the checkpoint device key is re-resolved against
+the merged inventory and a pure eligibility mapper compares the live
+capability fingerprint, fan mode (only `auto`), recorded versus live VRAM and
+LKG validity. When every gate is proven the host issues the one-shot offer
+itself; a consumed offer is reported as `consumed`, never re-issued. Start
+revalidates `{offerId, revision}`, consumes the offer atomically with a fresh
+pre-retest tuple read, takes the single recovery admission and runs one
+background worker (gated apply and read-back, fresh window, bounded status
+poll, durable commit or verified restore). Malformed identifiers and stale
+associations return `stale`. The renderer reads status on reload and on both
+takeover and interrupted-run notices; a notice is only a refresh trigger. It
+shows ONE "Re-test recovered settings" action only for an `available` offer,
+sends only `offerId`/`revision`, disables repeat submission while pending,
+keeps a generation guard against stale replies, and refreshes after start,
+settlement and stale rejection. The confirmation names the candidate as
+UNVERIFIED HISTORICAL, says success keeps it, and says failure attempts to
+restore the state captured just before the retest. The old notice-derived
+tuple retest in the Auto Tuning modal remains separate and disabled. The
+isolated mock store's fixed `recovered-retest-fixture.txt` values exercise
+the union only; even its `available` status cannot start a run. No live
+hardware run has been performed.
+
+The retest is the explicitly requested UNVERIFIED-LKG retest, not
+same-window proof and not generic accepted-tuple recovery. Live-window
+checkpoint proof is still not established (WHEA has no proven live watermark,
+and the other producers cannot prove cut-off attribution), and accepted-tuple
+recovery stays disabled because `mediationComplete` is never asserted. See
+[ADR 0002](adr/0002-unverified-lkg-retest.md), which supersedes
+[ADR 0001](adr/0001-vram-recovery-authority.md) for this feature.
 
 ## Native lifecycle and media
 

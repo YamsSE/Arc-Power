@@ -1,4 +1,4 @@
-import { isValidNativeVfCurve, shouldCommitVfCurveRefresh } from './vf-curve.ts';
+import { isValidNativeVfCurve, sameVfCurve, shouldCommitVfCurveRefresh } from './vf-curve.ts';
 import type { VfCurvePoint } from './vf-curve.ts';
 import type { VfCurveRange } from '../types.ts';
 
@@ -69,6 +69,72 @@ export function discardVfCurveDraft(applied: VfCurvePoint[]): {
   nativeApplyDraft: null;
 } {
   return { draft: applied.map((point) => ({ ...point })), nativeApplyDraft: null };
+}
+
+/** Deep-copied validated snapshot; later mutation of the source cannot leak in. */
+export function snapshotVfCurve(
+  points: VfCurvePoint[] | null | undefined,
+  range: VfCurveRange,
+): VfCurvePoint[] | null {
+  return isValidNativeVfCurve(points, range) ? points.map((point) => ({ ...point })) : null;
+}
+
+/**
+ * Points whose frequency or voltage differs between the requested curve
+ * and the verified effective curve. Zero when the count is not computable
+ * (no request, no effective curve, or mismatched lengths).
+ */
+export function countNormalizedVfPoints(
+  requested: VfCurvePoint[] | null | undefined,
+  effective: VfCurvePoint[] | null | undefined,
+): number {
+  if (!requested || !effective || requested.length !== effective.length) return 0;
+  return requested.reduce((count, point, index) =>
+    count + (point.freqMhz !== effective[index].freqMhz || point.voltageV !== effective[index].voltageV ? 1 : 0), 0);
+}
+
+/**
+ * Adoption decision after a verified LIVE read-back (MD4): the verified
+ * effective curve becomes BOTH the draft and the applied curve, so the
+ * editor is clean with no 'Use effective' step. The requested curve is
+ * retained separately, only as a dashed display-only overlay, when it
+ * differs from the effective curve. Invalid effective data never
+ * replaces the draft and never becomes applied.
+ */
+export function adoptVerifiedEffective(
+  requested: VfCurvePoint[] | null,
+  verified: VfCurvePoint[] | null | undefined,
+  range: VfCurveRange,
+): {
+  draft: VfCurvePoint[] | null;
+  applied: VfCurvePoint[] | null;
+  requestedOverlay: VfCurvePoint[] | null;
+  requestedRetained: boolean;
+  normalizedPointCount: number;
+  effective: VfCurvePoint[] | null;
+} {
+  const effective = snapshotVfCurve(verified, range);
+  if (!effective) {
+    return {
+      draft: requested ? requested.map((p) => ({ ...p })) : null,
+      applied: null,
+      requestedOverlay: null,
+      requestedRetained: requested !== null,
+      normalizedPointCount: 0,
+      effective: null,
+    };
+  }
+  const requestedOverlay = requested && !sameVfCurve(requested, effective, 0, 0)
+    ? requested.map((p) => ({ ...p }))
+    : null;
+  return {
+    draft: effective.map((p) => ({ ...p })),
+    applied: effective.map((p) => ({ ...p })),
+    requestedOverlay,
+    requestedRetained: requestedOverlay !== null,
+    normalizedPointCount: countNormalizedVfPoints(requested, effective),
+    effective,
+  };
 }
 
 /** Only a verified LIVE result for this editor can clear a stale snapshot. */

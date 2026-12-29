@@ -86,14 +86,12 @@ impl PawnIoApi for SystemApi {
     fn installer_path(&self) -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Some(root) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
-            // build-tauri-dist stages the complete compatibility payload here;
-            // PawnIO_setup.exe is an Electron asar-unpacked resource.
-            candidates.push(root.join("compatibility-backend/resources/app.asar.unpacked/src/main/backend/PawnIO_setup.exe"));
-            // Also support a direct native resource layout if one is introduced.
+            // build-tauri-dist stages the bundled installer as a native
+            // resource next to the host.
             candidates.push(root.join("resources/PawnIO_setup.exe"));
         }
         if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-            candidates.push(root.join("src/main/backend/PawnIO_setup.exe"));
+            candidates.push(root.join("src-tauri/resources/PawnIO_setup.exe"));
         }
         candidates.into_iter().find(|candidate| candidate.is_file())
     }

@@ -1,15 +1,7 @@
 import { el, clear } from '../dom.ts';
 import { recordingAcceleratorFromKeyboardEvent } from '../pure/recording-hotkey.ts';
 
-const ROOT_ID = 'modal-root';
-
-function modalRoot(): HTMLElement {
-  return document.getElementById(ROOT_ID) ?? (() => {
-    const root = el('div', { id: ROOT_ID });
-    document.body.append(root);
-    return root;
-  })();
-}
+import { modalRootEl } from './modal-dialog.ts';
 
 /** Capture one supported keyboard accelerator without persisting it. */
 export function showRecordingHotkeyDialog(
@@ -18,7 +10,7 @@ export function showRecordingHotkeyDialog(
   options: { requireModifier?: boolean } = {},
 ): Promise<string | null> {
   return new Promise((resolve) => {
-    const root = modalRoot();
+    const root = modalRootEl();
     clear(root);
     let closed = false;
     const finish = (value: string | null): void => {

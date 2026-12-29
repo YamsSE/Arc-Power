@@ -14,13 +14,13 @@
 
 import { el, clear } from '../dom.ts';
 import { fanAxis, fanCurvePlot } from '../components/fan-curve-view.ts';
+import { createFanPlotInteraction } from '../components/fan-plot-interaction.ts';
 import type { PageContext } from '../router.ts';
 import { api } from '../ipc.ts';
 import type { CurvePoint } from '../pure/curve.ts';
 import {
   curveDomain,
   tempToX,
-  xToTemp,
   rpmMarkerY,
   movePoint,
   removePoint,
@@ -555,143 +555,73 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
   container.append(card);
   resumeRow?.afterAttach();
 
-  // M4-C: point hover/drag readout state - lives at renderEditor scope so it
-  // SURVIVES redraw() (each redraw re-runs the curve branch; any state
-  // declared there would reset on every drag move). `domainRef` is the
-  // current curve branch's static domain (set at branch start).
-  let hoverReadout: HTMLElement | null = null;
-  let readoutVisible = false;
-  let dragActive = false;
-  // M4-I (F1): the drag-vs-click discriminator - pointerdown+up with NO
-  // movement is a CLICK (elevates the dot to the EDITABLE popup); a moved
-  // pointer is a drag (the readout hides on release). Threshold ~4 px
-  // (synthetic verify events dispatch no move at all - a click stays clean).
-  let dragMoved = false;
-  // M4-I (F1): the dot currently in EDIT mode (its editable popup is open
-  // and STAYS until another dot is clicked or a click lands outside);
-  // null when not editing. While editing the hover-dismiss is disabled.
-  let editingIdx: number | null = null;
-  // M4-H (S2 - the vanish guard): whether the pointer is currently INSIDE
-  // the readout popup (pointerenter/pointerleave on the popup). The dot's
-  // pointerout must NOT hide while this is true (the popup is a SIBLING of
-  // the dots, so moving from a dot into the popup fires the dot's
-  // pointerout with relatedTarget inside the popup - the guard below).
-  let pointerInsideReadout = false;
+  // M4-C: point hover/drag readout - the shared interaction helper
+  // (components/fan-plot-interaction.ts) owns the dots layer, the hover /
+  // click-edit readout, drag vs click, and the editing lifecycle, so the
+  // Tuning editor and the Profiles editor run ONE implementation. The
+  // helper lives at renderEditor scope so its state SURVIVES redraw()
+  // (each redraw re-runs the curve branch and re-attaches the layer).
+  // domainRef is the current curve branch's static domain (set below).
   let domainRef = curveDomain([]);
-  const readoutContains = (node: EventTarget | null): boolean => {
-    if (!hoverReadout || !node || !(node instanceof Node)) return false;
-    return node === hoverReadout || hoverReadout.contains(node);
-  };
-  const showReadout = (idx: number, editable: boolean) => {
-    const p = editor.points[idx];
-    if (!hoverReadout || !p) return;
-    // M4-H: showReadout updates a LABEL node + the two input values (never
-    // textContent - the popup carries the editable inputs now).
-    // M4-I (F1): the editable flag switches the popup between the PLAIN
-    // label readout (hover - pointer-events none, no fields) and the
-    // EDITABLE popup (click - pointer-events auto, the fields visible).
-    hoverReadout.classList.toggle('fan-dot-readout-editing', editable);
-    const label = hoverReadout.querySelector<HTMLElement>('.fan-dot-readout-label');
-    const tempInput = hoverReadout.querySelector<HTMLInputElement>('input[data-readout-field="t"]');
-    const speedInput = hoverReadout.querySelector<HTMLInputElement>('input[data-readout-field="speed"]');
-    if (label) label.textContent = `${p.speedPct}% @ ${p.t} °C · #${idx}`;
-    if (tempInput) tempInput.value = String(p.t);
-    if (speedInput) speedInput.value = String(p.speedPct);
-    hoverReadout.dataset['idx'] = String(idx);
-    const xPct = tempToX(p.t, domainRef);
-    const yPct = 100 - p.speedPct;
-    // M4-C (round-1 fix): the readout must stay FULLY inside the stage -
-    // the old above-dot parking (translate(-50%,-100%) + margin-top:-8px)
-    // clipped under .fan-stage overflow:hidden for top-edge dots (speed
-    // >= ~91%: the default curve's 100% points, the 'Max' preset)
-    // and the side edges cut half of it at temp 0/100. Position the box in
-    // px against the measured dots layer: flip BELOW the dot when there is
-    // no room above (the .fan-dot-readout-below class), and clamp
-    // horizontally so the box never leaves the plot. The %-positioned
-    // default stays as the fallback when the layer cannot be measured.
-    hoverReadout.hidden = false;
-    const layer = hoverReadout.parentElement;
-    const lr = layer ? layer.getBoundingClientRect() : null;
-    if (lr && lr.width > 0 && lr.height > 0) {
-      const box = hoverReadout.getBoundingClientRect();
-      const dotX = (lr.width * xPct) / 100;
-      const dotY = (lr.height * yPct) / 100;
-      const flipBelow = dotY - 8 - box.height < 0 && dotY + 10 + box.height <= lr.height;
-      hoverReadout.classList.toggle('fan-dot-readout-below', flipBelow);
-      hoverReadout.style.left = `${Math.min(Math.max(box.width / 2, dotX), lr.width - box.width / 2)}px`;
-      hoverReadout.style.top = `${dotY}px`;
-      readoutVisible = true;
-      return;
-    }
-    hoverReadout.classList.remove('fan-dot-readout-below');
-    hoverReadout.style.left = `${xPct}%`;
-    hoverReadout.style.top = `${yPct}%`;
-    readoutVisible = true;
-  };
-  const hideReadout = () => {
-    if (hoverReadout) hoverReadout.hidden = true;
-    readoutVisible = false;
-    pointerInsideReadout = false;
-  };
-  // M4-I (F1): the EDITING lifecycle. The editable popup STAYS until the
-  // user clicks another dot (the popup moves) or a click lands OUTSIDE (a
-  // document-level pointerdown listener added while editing). The listener
-  // is removed on redraw/view-switch - never a leak onto other pages (the
-  // module-level activeEditingCleanup slot: only one fan editor renders at
-  // a time; renderFanEditor's entry + resetReadout both stop any leftover
-  // editing).
-  const stopEditing = () => {
-    editingIdx = null;
-    activeEditingCleanup?.();
-    activeEditingCleanup = null;
-  };
-  const startEditing = (idx: number) => {
-    // Another dot clicked while editing -> the popup MOVES to it (the old
-    // guard is replaced; the dot's own pointerdown already passed through
-    // the guard's inside-the-layer check).
-    activeEditingCleanup?.();
-    editingIdx = idx;
+  // M4-H (A2): the popup-edit path - the SAME clamp semantics the old
+  // per-point boxes had, applied to the popup's two inputs. All math
+  // stays in pure/curve.ts (movePoint for the temp clamp-between +
+  // speed 0..100 clamp, clampPointCount for the count clamp). The dot +
+  // readout sync IN PLACE so typing keeps focus (a full redraw would
+  // drop the caret).
+  const onEditPoint = (idx: number, raw: number, input: HTMLInputElement, field: 't' | 'speed') => {
+    // M4-C (round-2 fix): an EMPTIED box is not a typed value -
+    // Number('') === 0 is finite, so the old code instantly moved the
+    // point to 0 C / 0 % (or the between-neighbor clamp), rewrote the
+    // box to '0', and a blur without retyping left the point at 0 - a
+    // curve mutation the user never intended. Same empty-input policy
+    // as the gpuLock editor ('' is rejected for exactly this reason):
+    // keep the previous value and leave the box as the user left it.
+    if (input.value.trim() === '') return;
+    if (!Number.isFinite(raw)) return;
+    const cur = editor.points[idx];
+    // The EDIT path clamps to the static domain exactly like the drag
+    // path does (xToTemp clamps). clampTempBetween only clamps BETWEEN
+    // neighbors, so typing 150 / -5 into the OUTER points (no neighbor
+    // on that side) must clamp here - the min/max attributes are advisory.
+    const t = field === 't' ? Math.min(domainRef.maxT, Math.max(domainRef.minT, raw)) : cur.t;
+    editor.points = clampPointCount(
+      field === 't' ? movePoint(editor.points, idx, t, cur.speedPct) : movePoint(editor.points, idx, cur.t, raw),
+      maxPoints,
+    );
     editor.selectedIdx = idx;
-    readoutVisible = true;
-    const cleanup = (() => {
-      const guard = (ev: PointerEvent) => {
-        // A click on the dots layer (a dot or the popup itself - class
-        // based, the layer is scoped inside redraw) is handled by the dot
-        // handlers - never dismiss here. A click ANYWHERE else ends the
-        // editing (the popup closes).
-        if (ev.target instanceof Element && ev.target.closest('.fan-dots')) return;
-        // The view was switched away (the container is gone) - clean up
-        // without touching stale DOM.
-        if (!container.isConnected) {
-          stopEditing();
-          return;
-        }
-        stopEditing();
-        hideReadout();
-      };
-      document.addEventListener('pointerdown', guard);
-      return () => document.removeEventListener('pointerdown', guard);
-    })();
-    activeEditingCleanup = cleanup;
-    // Elevate the CURRENT popup to the EDITABLE mode in place (the dots
-    // were already re-rendered with the selected styling by the click's
-    // pointerdown; a full re-render here would also drop the popup's
-    // focus).
-    showReadout(idx, true);
+    syncFanEditorDraftState(editor);
+    const moved = editor.points[idx];
+    // The clamped value is the honest one - reflect it back into the box.
+    if (field === 't' && String(input.value) !== String(moved.t)) input.value = String(moved.t);
+    if (field === 'speed' && String(input.value) !== String(moved.speedPct)) input.value = String(moved.speedPct);
+    interaction.syncDotInPlace(idx);
+    // The in-place sync keeps the popup's CURRENT mode (editable while
+    // editing, label-only while hovering).
+    if (interaction.isReadoutVisible()) interaction.showReadout(idx, interaction.isEditing());
   };
+  const interaction = createFanPlotInteraction({
+    getPoints: () => editor.points,
+    setPoints: (points) => { editor.points = points; },
+    getSelectedIndex: () => editor.selectedIdx,
+    setSelectedIndex: (idx) => { editor.selectedIdx = idx; },
+    domain: () => domainRef,
+    isConnected: () => container.isConnected,
+    // M4-I (F1): dismiss only when the click lands OUTSIDE the whole
+    // dots layer (a dot or the popup itself - class based).
+    dismissSelector: '.fan-dots',
+    capturePointer: true,
+    rerenderOnPointerDown: true,
+    readoutInitIdx: true,
+    onEditPoint,
+    dragRedraw: () => redraw(),
+    registerEditingCleanup: (cleanup) => { activeEditingCleanup = cleanup; },
+  });
   // M4-C (round-1 fix): drop ALL hover/drag state + hide the box - used by
   // the non-drag redraw triggers (mode toggle, presets, reset, add/remove)
   // where a carried-over readout used to pop up with no pointer near a dot.
-  // M4-I (F1): a redraw trigger also ENDS any active editing (the plan:
-  // the editing guard is removed on redraw).
-  const resetReadout = () => {
-    if (hoverReadout) hoverReadout.hidden = true;
-    readoutVisible = false;
-    dragActive = false;
-    dragMoved = false;
-    pointerInsideReadout = false;
-    stopEditing();
-  };
+  // A redraw trigger also ENDS any active editing (the guard is removed).
+  const resetReadout = () => interaction.reset();
 
   const redraw = () => {
     clear(modeRow);
@@ -767,221 +697,13 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
       card.dataset['fanDomainMin'] = String(domain.minT);
       card.dataset['fanDomainMax'] = String(domain.maxT);
 
-      const stage = el('div', { class: 'fan-stage' }, [
-        el('div', { class: 'fan-plot' }, [
-          fanCurvePlot(editor.points, maxRpm, true, domain),
-          el('div', { class: 'fan-marker', id: 'fan-rpm-marker', hidden: true, tabindex: '0', role: 'img' }, [
-            el('span', { class: 'fan-marker-tooltip', 'aria-hidden': 'true' }),
-          ]),
-          el('div', { class: 'fan-dots' }),
+      const plotEl = el('div', { class: 'fan-plot' }, [
+        fanCurvePlot(editor.points, maxRpm, true, domain),
+        el('div', { class: 'fan-marker', id: 'fan-rpm-marker', hidden: true, tabindex: '0', role: 'img' }, [
+          el('span', { class: 'fan-marker-tooltip', 'aria-hidden': 'true' }),
         ]),
-        fanAxis(),
       ]);
-      const dotsLayer = stage.querySelector<HTMLElement>('.fan-dots') as HTMLElement;
-
-      const renderDots = () => {
-        clear(dotsLayer);
-        editor.points.forEach((p, idx) => {
-          const dot = el('div', {
-            class: `fan-dot${idx === editor.selectedIdx ? ' fan-dot-selected' : ''}`,
-            dataset: { t: String(p.t), speed: String(p.speedPct), idx: String(idx) },
-          });
-          dot.style.left = `${tempToX(p.t, domain)}%`;
-          dot.style.top = `${100 - p.speedPct}%`;
-          // M4-C: hovering a dot shows the readout; the drag keeps it live.
-          // M4-I (F1): hovering shows the PLAIN label readout (never the
-          // editable popup) and NEVER edits; while a dot is being EDITED
-          // the hover-dismiss is disabled (the popup only closes via
-          // another dot's click or an outside click).
-          dot.addEventListener('pointerover', () => {
-            if (editingIdx !== null) return;
-            showReadout(idx, false);
-          });
-          // M4-H (S2 - the vanish guard): the popup is a SIBLING of the
-          // dots, so moving from a dot into the popup fires this pointerout
-          // with relatedTarget INSIDE the popup - hiding then would kill
-          // the popup before a click can land. Hide only when the pointer
-          // left for somewhere OUTSIDE the popup (and never mid-drag).
-          // M4-I (F1): while EDITING, the pointerout never dismisses (the
-          // editable popup stays until another dot click / outside click).
-          dot.addEventListener('pointerout', (ev: PointerEvent) => {
-            if (dragActive) return;
-            if (editingIdx !== null) return;
-            if (readoutContains(ev.relatedTarget) || pointerInsideReadout) return;
-            hideReadout();
-          });
-          dot.addEventListener('pointerdown', (ev) => {
-            ev.preventDefault();
-            // Synthetic events (ui-verify) have no active pointer - the
-            // capture is best-effort there.
-            try { dot.setPointerCapture(ev.pointerId); } catch { /* no active pointer */ }
-            editor.selectedIdx = idx;
-            dragActive = true;
-            // M4-I (F1): the drag-vs-click discriminator - the movement
-            // threshold (~4 px) separates a click from a drag; the start
-            // position is captured here.
-            dragMoved = false;
-            const startX = ev.clientX;
-            const startY = ev.clientY;
-            // M4-C: a drag shows the readout even without a prior hover
-            // (renderDots restores it via readoutVisible).
-            readoutVisible = true;
-            renderDots();
-            const rect = stage.getBoundingClientRect();
-            const onMove = (me: PointerEvent) => {
-              if (!dragMoved && (Math.abs(me.clientX - startX) > 4 || Math.abs(me.clientY - startY) > 4)) {
-                dragMoved = true;
-              }
-              if (!dragMoved) return; // a stationary pointer is not a drag yet
-              const x = ((me.clientX - rect.left) / rect.width) * 100;
-              const y = ((me.clientY - rect.top) / rect.height) * 100;
-              const t = xToTemp(x, domain);
-              const speed = 100 - Math.min(100, Math.max(0, y));
-              editor.points = movePoint(editor.points, idx, t, speed);
-              redraw(); // renderDots restores the readout via readoutVisible
-            };
-            const onUp = () => {
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-              dragActive = false;
-              if (dragMoved) {
-                // A real drag: the readout hides on release (the old
-                // unconditional hide - now click-aware).
-                hideReadout();
-                stopEditing();
-              } else {
-                // M4-I (F1): pointerdown+up with NO movement is a CLICK -
-                // it elevates the dot to the EDITABLE popup, which STAYS
-                // until another dot is clicked (the popup moves) or a click
-                // lands outside (the document-level guard).
-                startEditing(idx);
-              }
-            };
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-          });
-          dotsLayer.append(dot);
-        });
-        // M4-C: the readout sits on top of the dots and is restored on
-        // every layer rebuild - during a drag each redraw re-positions it
-        // at the moved point.
-        // M4-H: the popup is now EDITABLE - a label node + two inputs
-        // (Fan % + Temp) with the old box clamps (empty keeps the value;
-        // temp clamped to the domain AND between neighbors; speed clamped
-        // 0..100; the clamped value reflected back; the dot + readout sync
-        // IN PLACE so typing keeps focus). The inputs need
-        // pointer-events: auto (CSS) and the vanish guard above keeps the
-        // popup alive while the pointer is inside it.
-        hoverReadout = el('div', { class: 'fan-dot-readout', hidden: true, dataset: { idx: String(editor.selectedIdx) } }, [
-          el('span', { class: 'fan-dot-readout-label' }),
-          el('div', { class: 'fan-dot-readout-fields' }, [
-            el('label', { class: 'fan-dot-readout-field' }, [
-              el('span', { class: 'fan-dot-readout-field-label', text: 'Fan %' }),
-              el('input', {
-                type: 'number',
-                class: 'fan-readout-input',
-                dataset: { readoutField: 'speed' },
-                min: 0,
-                max: 100,
-                step: 1,
-                oninput: (e: Event) => onEditPoint(Number(hoverReadout?.dataset['idx'] ?? 0), Number((e.target as HTMLInputElement).value), e.target as HTMLInputElement, 'speed'),
-              }),
-            ]),
-            el('label', { class: 'fan-dot-readout-field' }, [
-              el('span', { class: 'fan-dot-readout-field-label', text: 'Temp' }),
-              el('input', {
-                type: 'number',
-                class: 'fan-readout-input',
-                dataset: { readoutField: 't' },
-                min: domain.minT,
-                max: domain.maxT,
-                step: 1,
-                oninput: (e: Event) => onEditPoint(Number(hoverReadout?.dataset['idx'] ?? 0), Number((e.target as HTMLInputElement).value), e.target as HTMLInputElement, 't'),
-              }),
-            ]),
-          ]),
-        ]);
-        // M4-H (S2): the popup's own pointer state feeds the vanish guard -
-        // the dot's pointerout keeps the popup alive while the pointer is
-        // over it; the blur rule below only hides when focus leaves BOTH
-        // inputs while the pointer is NOT over the popup. M4-I (F1): while
-        // EDITING neither the pointer-leave nor the focus-out may hide the
-        // popup (it stays until another dot click / an outside click).
-        hoverReadout.addEventListener('pointerenter', () => { pointerInsideReadout = true; });
-        hoverReadout.addEventListener('pointerleave', () => {
-          pointerInsideReadout = false;
-          // M4-H review nit 1: the pointer left the popup to empty stage
-          // space with nothing focused - hide (an edit keeps the box via
-          // the focus rule below; a move onto a dot re-shows it).
-          if (dragActive) return;
-          if (editingIdx !== null) return;
-          if (!hoverReadout || !hoverReadout.contains(document.activeElement)) hideReadout();
-        });
-        hoverReadout.addEventListener('focusout', (ev: FocusEvent) => {
-          if (readoutContains(ev.relatedTarget)) return; // focus moved between the inputs
-          if (pointerInsideReadout) return; // the pointer is over the popup - keep it
-          if (dragActive) return; // M4-H review nit 2: a dot drag hides the box via blur - keep it live for the drag
-          if (editingIdx !== null) return; // M4-I (F1): editing keeps the popup
-          hideReadout();
-        });
-        dotsLayer.append(hoverReadout);
-        if (readoutVisible) {
-          // M4-I (F1): the restore is EDITING-aware - an active edit keeps
-          // the EDITABLE popup on the edited dot; a plain hover (or a drag)
-          // shows the label-only readout.
-          const restoreIdx = editingIdx !== null ? editingIdx : editor.selectedIdx;
-          showReadout(restoreIdx, editingIdx !== null);
-        }
-      };
-
-      // M4-H (A2): the popup-edit path - the SAME clamp semantics the old
-      // per-point boxes had, applied to the popup's two inputs. All math
-      // stays in pure/curve.ts (movePoint for the temp clamp-between +
-      // speed 0..100 clamp, clampPointCount for the count clamp). The dot +
-      // readout sync IN PLACE so typing keeps focus (a full redraw would
-      // drop the caret).
-
-      const onEditPoint = (idx: number, raw: number, input: HTMLInputElement, field: 't' | 'speed') => {
-        // M4-C (round-2 fix): an EMPTIED box is not a typed value -
-        // Number('') === 0 is finite, so the old code instantly moved the
-        // point to 0 °C / 0 % (or the between-neighbor clamp), rewrote the
-        // box to '0', and a blur without retyping left the point at 0 - a
-        // curve mutation the user never intended. Same empty-input policy
-        // as the gpuLock editor ('' is rejected for exactly this reason): keep the previous value and leave the box as the
-        // user left it.
-        if (input.value.trim() === '') return;
-        if (!Number.isFinite(raw)) return;
-        const cur = editor.points[idx];
-        // M4-C (round-1 fix): the EDIT path must clamp to the static
-        // 0..100 domain exactly like the drag path does (xToTemp clamps).
-        // clampTempBetween only clamps BETWEEN neighbors, so typing 150 / -5
-        // into the OUTER points (no neighbor on that side) used to reach the
-        // driver table unclamped - the min/max attributes are advisory.
-        const t = field === 't' ? Math.min(domain.maxT, Math.max(domain.minT, raw)) : cur.t;
-        editor.points = clampPointCount(
-          field === 't' ? movePoint(editor.points, idx, t, cur.speedPct) : movePoint(editor.points, idx, cur.t, raw),
-          maxPoints,
-        );
-        editor.selectedIdx = idx;
-        syncFanEditorDraftState(editor);
-        const moved = editor.points[idx];
-        // The clamped value is the honest one - reflect it back into the box.
-        if (field === 't' && String(input.value) !== String(moved.t)) input.value = String(moved.t);
-        if (field === 'speed' && String(input.value) !== String(moved.speedPct)) input.value = String(moved.speedPct);
-        const dot = dotsLayer.querySelector<HTMLElement>(`.fan-dot[data-idx="${idx}"]`);
-        if (dot) {
-          dot.dataset.t = String(moved.t);
-          dot.dataset.speed = String(moved.speedPct);
-          dot.style.left = `${tempToX(moved.t, domain)}%`;
-          dot.style.top = `${100 - moved.speedPct}%`;
-        }
-        dotsLayer.querySelectorAll('.fan-dot').forEach((d) => {
-          d.classList.toggle('fan-dot-selected', Number((d as HTMLElement).dataset.idx) === idx);
-        });
-        // M4-I (F1): the in-place sync keeps the popup's CURRENT mode
-        // (editable while editing, label-only while hovering).
-        if (readoutVisible) showReadout(idx, editingIdx !== null);
-      };
+      const stage = el('div', { class: 'fan-stage' }, [plotEl, fanAxis()]);
 
       const maxReached = editor.points.length >= maxPoints;
 
@@ -1045,7 +767,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
           }),
         )),
       );
-      renderDots();
+      interaction.attach(plotEl, stage);
     }
 
     // Fan Apply lives in the mode row at the top of the card. The whole

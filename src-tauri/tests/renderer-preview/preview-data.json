@@ -1,0 +1,219 @@
+{
+  "featureset": "b580",
+  "fixtureMode": "preview fixture backend (Arc B580 golden mock fixtures + preview-only additions)",
+  "appVersion": {
+    "version": "1.4.2",
+    "commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "appBuildInfo": { "kind": "dev" },
+  "appElevated": { "elevated": false, "workerApply": false },
+  "bootApplyOutcome": null,
+  "driverInfo": { "driverDate": null },
+  "updateCheck": { "available": false },
+  "intelDriverUpdateCheck": { "arc": null, "pro": null },
+  "deviceGet": { "deviceId": null, "deviceKey": null },
+  "devicePreferredGet": {
+    "deviceId": 0,
+    "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0"
+  },
+  "deviceSelectionGenerationGet": { "generation": 0 },
+  "startupGet": {
+    "startWithWindows": false,
+    "applyOnBoot": false,
+    "registration": "run",
+    "registered": false,
+    "bootApply": { "owner": "none", "reason": "unelevated" }
+  },
+  "driverMonitorCheck": {
+    "schemaVersion": 1,
+    "observations": {},
+    "transitions": {},
+    "changes": []
+  },
+  "capabilitiesPatch": {
+    "waiverAccepted": true
+  },
+  "activeProfileId": "profile-balanced-daily",
+  "profilesSettingsPatch": {
+    "waiverAccepted": true,
+    "ocOnBoot": false,
+    "ocMode": "advanced",
+    "theme": "classic",
+    "activeProfileId": "profile-balanced-daily",
+    "lastSeenChangelogVersion": "1.4.2"
+  },
+  "profiles": [
+    {
+      "id": "profile-balanced-daily",
+      "name": "Balanced Daily",
+      "createdAt": "2026-12-10T09:15:00.000Z",
+      "schemaVersion": 3,
+      "ocOnBoot": false,
+      "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+      "deviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+      "settings": {
+        "powerLimitW": 115,
+        "gpuVoltOffsetV": -25,
+        "gpuFreqOffsetMhz": 0,
+        "tempLimitC": 100,
+        "vramFreqOffsetGts": 2375,
+        "fanMode": "auto"
+      }
+    },
+    {
+      "id": "profile-max-performance",
+      "name": "Max Performance",
+      "createdAt": "2026-12-12T18:40:00.000Z",
+      "schemaVersion": 3,
+      "ocOnBoot": false,
+      "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+      "deviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+      "settings": {
+        "powerLimitW": 130,
+        "gpuVoltOffsetV": 25,
+        "gpuFreqOffsetMhz": 75,
+        "tempLimitC": 100,
+        "vramFreqOffsetGts": 2500,
+        "fanMode": "curve",
+        "fanCurve": [
+          { "t": 20, "speedPct": 20 },
+          { "t": 40, "speedPct": 28 },
+          { "t": 60, "speedPct": 40 },
+          { "t": 80, "speedPct": 55 },
+          { "t": 90, "speedPct": 70 }
+        ]
+      }
+    }
+  ],
+  "gameCatalog": [
+    {
+      "exePath": "C:\\Games\\Starfield\\Starfield.exe",
+      "processName": "Starfield.exe",
+      "displayName": "Starfield",
+      "source": "scan",
+      "createdAt": "2026-12-01T10:00:00.000Z",
+      "updatedAt": "2026-12-01T10:00:00.000Z"
+    },
+    {
+      "exePath": "C:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe",
+      "processName": "Cyberpunk2077.exe",
+      "displayName": "Cyberpunk 2077",
+      "source": "scan",
+      "createdAt": "2026-12-02T11:30:00.000Z",
+      "updatedAt": "2026-12-02T11:30:00.000Z"
+    },
+    {
+      "exePath": "C:\\Games\\Forza Horizon 5\\ForzaHorizon5.exe",
+      "processName": "ForzaHorizon5.exe",
+      "displayName": "Forza Horizon 5",
+      "source": "manual",
+      "createdAt": "2026-12-03T14:20:00.000Z",
+      "updatedAt": "2026-12-03T14:20:00.000Z"
+    }
+  ],
+  "gameSettings": [
+    {
+      "exePath": "C:\\Games\\Starfield\\Starfield.exe",
+      "enabled": true,
+      "tuningProfileId": "profile-max-performance",
+      "graphics": {
+        "frameGenOverride": "2x",
+        "flipMode": "application-default",
+        "frameLimit": { "enabled": true, "value": 120 },
+        "lowLatency": "on"
+      },
+      "gpuProfiles": [
+        {
+          "deviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+          "deviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+          "enabled": true,
+          "tuningProfileId": "profile-max-performance",
+          "graphics": {
+            "frameGenOverride": "2x",
+            "flipMode": "application-default",
+            "frameLimit": { "enabled": true, "value": 120 },
+            "lowLatency": "on"
+          },
+          "createdAt": "2026-12-01T10:05:00.000Z",
+          "updatedAt": "2026-12-01T10:05:00.000Z"
+        }
+      ],
+      "createdAt": "2026-12-01T10:05:00.000Z",
+      "updatedAt": "2026-12-01T10:05:00.000Z"
+    }
+  ],
+  "gameSessionLatest": {},
+  "gamesScan": { "apps": [] },
+  "arcSleepSnapshot": {
+    "rtssAvailable": true,
+    "activeLimiter": "igcl",
+    "limiterDeviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
+    "limiterDeviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
+    "liveAdjustmentSupported": false,
+    "frameLimitEffectiveNow": true,
+    "baseCapFps": 60,
+    "baseFrameLimit": { "enabled": true, "value": 60 },
+    "currentFrameLimitFps": 60,
+    "effectiveCapFps": 60,
+    "policy": null,
+    "status": "ready",
+    "message": null,
+    "diagnostics": {
+      "gpuUtilPct": 42,
+      "reportedFps": null,
+      "fpsStatus": "disabled",
+      "fastAdjustmentApplied": false
+    }
+  },
+  "postprocessSharpening": {
+    "value": { "enabled": false, "percentage": 50 },
+    "overrideCount": 0,
+    "runtimeReady": true,
+    "capturePaused": false,
+    "asrPaused": false,
+    "provider": "screen",
+    "requiresRestart": false,
+    "active": false,
+    "reason": null,
+    "selection": { "phase": "idle", "secondsRemaining": 0, "targetName": null },
+    "legacyIntegrations": [],
+    "legacyManifestStatus": "clear"
+  },
+  "postprocessSharpeningHotkey": {
+    "accelerator": "Alt+F10",
+    "registered": true,
+    "reason": null
+  },
+  "arcSuperResolution": {
+    "value": { "enabled": false },
+    "runtimeReady": true,
+    "asrPaused": false,
+    "requiresRestart": false,
+    "active": false,
+    "reason": null
+  },
+  "vendorInfo": {
+    "vramBytes": 12884901888,
+    "computeCores": null,
+    "computeUnits": null
+  },
+  "rgbProfileList": {
+    "available": false,
+    "profiles": [],
+    "startupRgbProfileId": null
+  },
+  "recordingStatus": {
+    "available": false,
+    "running": false,
+    "mode": null,
+    "startedAt": null,
+    "error": "Capture engine idle until recording is requested",
+    "encoders": [],
+    "audioInputs": [],
+    "audioOutputs": [],
+    "probeComplete": false,
+    "hotkeys": { "registered": {}, "conflicts": {}, "error": null },
+    "instantReplaySave": { "status": "idle", "error": null, "outputPath": null, "updatedAt": null }
+  },
+  "fpsPoll": null
+}
