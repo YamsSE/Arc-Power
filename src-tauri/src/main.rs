@@ -385,7 +385,7 @@ fn wait_startup_reconcile_ready(broker: &Broker) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(35);
     while !broker.startup_reconcile_ready.load(std::sync::atomic::Ordering::SeqCst) {
         if Instant::now() >= deadline {
-            return Err("Native startup registration repair did not finish; maintenance was cancelled".into());
+            return Err("Native startup registration repair did not finish. Maintenance was cancelled.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -407,7 +407,7 @@ fn clear_cache_and_relaunch(app: &tauri::AppHandle, broker: &Arc<Broker>, args: 
     let startup_deadline = Instant::now() + Duration::from_secs(35);
     while !broker.maintenance_boot_ready.load(SeqCst) || !broker.maintenance_native_boot_ready.load(SeqCst) {
         if Instant::now() >= startup_deadline {
-            return Err("Arc Power startup checks did not finish; cache maintenance was cancelled".into());
+            return Err("Arc Power startup checks did not finish. Cache maintenance was cancelled.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -441,7 +441,7 @@ fn clear_cache_and_relaunch(app: &tauri::AppHandle, broker: &Arc<Broker>, args: 
         if Instant::now() >= deadline {
             let _ = arc_power_tauri::backend::intel_driver_download::IntelDriverDownloadService::resume_shared(&download_root);
             broker.maintenance_pending.store(false, SeqCst);
-            return Err("Arc Power requests did not drain; cache maintenance was cancelled".into());
+            return Err("Arc Power requests did not drain. Cache maintenance was cancelled.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -602,7 +602,7 @@ fn maintenance_and_relaunch(app: &tauri::AppHandle, broker: &Arc<Broker>, args: 
     let startup_deadline = Instant::now() + Duration::from_secs(35);
     while !broker.maintenance_boot_ready.load(SeqCst) || !broker.maintenance_native_boot_ready.load(SeqCst) {
         if Instant::now() >= startup_deadline {
-            return Err("Arc Power startup checks did not finish; maintenance was cancelled".into());
+            return Err("Arc Power startup checks did not finish. Maintenance was cancelled.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -626,7 +626,7 @@ fn maintenance_and_relaunch(app: &tauri::AppHandle, broker: &Arc<Broker>, args: 
         if broker.active_invocations.load(SeqCst) == 0 && pending_empty { break; }
         if Instant::now() >= drain_deadline {
             return maintenance_abort_before_teardown(
-                broker, &download_root, "Arc Power requests did not drain; maintenance was cancelled".into());
+                broker, &download_root, "Arc Power requests did not drain. Maintenance was cancelled.".into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }

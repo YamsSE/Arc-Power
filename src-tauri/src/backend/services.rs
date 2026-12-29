@@ -1362,7 +1362,7 @@ fn invoke_inner<'a>(
                     Ok(opened) => (opened.igcl, opened.raw_index, opened.device, Some(opened.evidence)),
                     Err(error) => {
                         return a380_power_preflight_reply(&path, &expected_identity,
-                            format!("A380 full-domain PCI identity is unavailable: {error}; no settings were written."),
+                            format!("A380 full-domain PCI identity is unavailable: {error}. No settings were written."),
                             "pci-identity-unavailable");
                     }
                 }
@@ -1401,13 +1401,13 @@ fn invoke_inner<'a>(
                     let (Some(before_range), Some(fresh_range)) = (before_range, fresh_range) else {
                         let _ = igcl.close();
                         return a380_power_preflight_reply(&path, &expected_identity,
-                            "A380 power apply requires a same-device raw DriverStore W range; no settings were written.",
+                            "A380 power apply requires a same-device raw DriverStore W range. No settings were written.",
                             "driver-witness-unavailable");
                     };
                     if !super::apply_gates::a380_power_witness_still_matches(before_range, fresh_range) {
                         let _ = igcl.close();
                         return a380_power_preflight_reply(&path, &expected_identity,
-                            "A380 raw DriverStore units/min/max/step changed during preflight; no settings were written.",
+                            "A380 raw DriverStore units/min/max/step changed during preflight. No settings were written.",
                             "stale-target");
                     }
                     // Profiles gate as advanced for ordinary ranges, but that
@@ -1432,13 +1432,13 @@ fn invoke_inner<'a>(
                                 super::igcl_read_only::PciAddressObservation::Known(_) => {
                                     let _ = igcl.close();
                                     return a380_power_preflight_reply(&path, &expected_identity,
-                                        "ctlPciGetProperties did not match the selected A380 ApplyIdentity; no settings were written.",
+                                        "ctlPciGetProperties did not match the selected A380 ApplyIdentity. No settings were written.",
                                         "stale-target");
                                 }
                                 super::igcl_read_only::PciAddressObservation::Unsupported => {
                                     let _ = igcl.close();
                                     return a380_power_preflight_reply(&path, &expected_identity,
-                                        "A380 full-domain PCI identity is unavailable: ctlPciGetProperties: IGCL returned 0x4000000a; no settings were written.",
+                                        "A380 full-domain PCI identity is unavailable: ctlPciGetProperties: IGCL returned 0x4000000a. No settings were written.",
                                         "pci-identity-unavailable");
                                 }
                             }
@@ -1450,7 +1450,7 @@ fn invoke_inner<'a>(
                         Ok(super::apply_gates::A380PowerRoute::NotApplicable) => {
                             let _ = igcl.close();
                             return a380_power_preflight_reply(&path, &expected_identity,
-                                "The A380 V1 power route could not bind its PCI identity; no settings were written.",
+                                "The A380 V1 power route could not bind its PCI identity. No settings were written.",
                                 "stale-target");
                         }
                         Err(error) => {
@@ -1542,7 +1542,7 @@ fn invoke_inner<'a>(
                             let _ = igcl.close();
                             return a380_power_preflight_reply(
                                 &path, &expected_identity,
-                                format!("A380 V1 full-domain identity proof failed: {error}; no settings were written."),
+                                format!("A380 V1 full-domain identity proof failed: {error}. No settings were written."),
                                 "stale-target",
                             );
                         }
@@ -5566,7 +5566,7 @@ fn a380_should_apply_w_pair(stored_mode: &str, raw_range: &Value, requested_w: f
     if stored_mode != super::apply_gates::OC_MODE_ADVANCED { return Ok(false); }
     let stock = raw_range.get("default").and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or("A380 stock power default is unavailable; no settings were written.")?;
+        .ok_or("A380 stock power default is unavailable. No settings were written.")?;
     Ok(requested_w > stock)
 }
 
@@ -6100,15 +6100,15 @@ fn a380_identity_refusal_reply(
 ) -> Option<Result<Value, String>> {
     let (message, error_code) = match refusal.stage {
         super::legacy_igcl::A380RefusalStage::V2Pci => (
-            format!("A380 full-domain PCI identity is unavailable: {}; no settings were written.", refusal.message),
+            format!("A380 full-domain PCI identity is unavailable: {}. No settings were written.", refusal.message),
             "pci-identity-unavailable",
         ),
         super::legacy_igcl::A380RefusalStage::V1Pci => (
-            format!("A380 V1 full-domain identity proof failed: {}; no settings were written.", refusal.message),
+            format!("A380 V1 full-domain identity proof failed: {}. No settings were written.", refusal.message),
             "stale-target",
         ),
         super::legacy_igcl::A380RefusalStage::V1Fallback => (
-            format!("A380 V1 identity fallback refused: {}; no settings were written.", refusal.message),
+            format!("A380 V1 identity fallback refused: {}. No settings were written.", refusal.message),
             "stale-target",
         ),
     };

@@ -99,8 +99,8 @@ impl StartupUpdateCoordinator {
             Err(error) => {
                 state.startup_outcome = Some(Err(error.clone()));
                 let timed_out = error.contains("timed out");
-                let message = if timed_out { "Update check timed out — continuing startup" }
-                    else { "Update check unavailable — continuing startup" };
+                let message = if timed_out { "Update check timed out - continuing startup" }
+                    else { "Update check unavailable - continuing startup" };
                 let status = json!({"state":"error","message":message});
                 state.latest = status.clone();
                 Transition { status: Some(status), decision: Self::decide(&mut state, "continue") }
@@ -115,7 +115,7 @@ impl StartupUpdateCoordinator {
         }
         state.startup_settled = true;
         state.startup_outcome = Some(Err("GitHub update check timed out".into()));
-        let status = json!({"state":"error","message":"Update check timed out — continuing startup"});
+        let status = json!({"state":"error","message":"Update check timed out - continuing startup"});
         state.latest = status.clone();
         Transition { status: Some(status), decision: Self::decide(&mut state, "continue") }
     }
@@ -174,7 +174,7 @@ impl StartupUpdateCoordinator {
     pub fn start_handoff(&self) -> Transition {
         let mut state = self.state.lock().unwrap();
         if state.fatal_splash_failure || !state.update_pending { return Transition::default(); }
-        let status = json!({"state":"restarting","percent":100,"message":"Update downloaded — restarting Arc Power"});
+        let status = json!({"state":"restarting","percent":100,"message":"Update downloaded - restarting Arc Power"});
         state.latest = status.clone();
         state.handoff_started = true;
         Transition { status: Some(status), decision: None }
@@ -183,7 +183,7 @@ impl StartupUpdateCoordinator {
     pub fn installing(&self) -> Transition {
         let mut state = self.state.lock().unwrap();
         if state.fatal_splash_failure || !state.update_pending { return Transition::default(); }
-        let status = json!({"state":"restarting","percent":100,"message":"Update downloaded — restarting Arc Power"});
+        let status = json!({"state":"restarting","percent":100,"message":"Update downloaded - restarting Arc Power"});
         state.latest = status.clone();
         Transition { status: Some(status), decision: None }
     }
@@ -200,7 +200,7 @@ impl StartupUpdateCoordinator {
         if state.fatal_splash_failure { return Transition::default(); }
         let version = state.result.as_ref().and_then(|result| result.get("version")).cloned();
         let mut status = json!({"state":"available","percent":0,"error":true,
-            "message":"Update failed — choose UPDATE NOW to retry or SKIP FOR NOW"});
+            "message":"Update failed - choose UPDATE NOW to retry or SKIP FOR NOW"});
         if let Some(version) = version { status["version"] = version; }
         state.latest = status.clone();
         Transition { status: Some(status), decision: None }
