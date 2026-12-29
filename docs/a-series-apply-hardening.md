@@ -2,7 +2,9 @@
 
 Status: Phase A (T1-T5) implemented in the JS/renderer surfaces. The native
 A380 safety work now lives in `docs/tuning-safety-model.md`; the private
-identity and Sysman diagnostic seams remain mock/fake-only and uninvoked.
+identity and Sysman diagnostic seams remain mock/fake-only and uninvoked. The
+JS A380 Advanced power gate mirrors the native 75 W guarded V1 policy ceiling
+(see R5 and C5).
 
 Evidence class: **mock/fixture only**. Phase A ran no live Sysman/IGCL probe,
 performed no voltage write and no fan capability probe; every result below
@@ -56,20 +58,40 @@ In `src/main/apply-routing.js`:
 ### R5 - named A-series ceiling messages
 
 `ocModeRefusal` in `src/main/apply-routing.js` names the card, the saved value
-and the resolved cap read from the device row (never a hardcoded number) for an
-A-series LISTED card in Advanced mode, e.g.
+and the resolved cap for an A-series LISTED card in Advanced mode, e.g.
 `Arc A380: the profile's power limit is 120 W, above the 75 W Advanced cap for
 this card. Lower the saved value to 75 W or below, then apply again. Nothing
-was changed.` Temperature uses the same template. Controls, the
-`out-of-range` per-control code and the capability-ceiling flags are
-unchanged; non-A-series/unlisted cards keep `OC_CEILING_REFUSAL_MSG`.
+was changed.` Temperature uses the same template. For every listed A-series
+card except the A380 Advanced power ceiling, the cap is the device-limits row
+value, never a hardcoded number. The A380 device-limit row is 66 W stock /
+225 W Advanced in both the renderer (`src/renderer/pure/device-limits.ts`) and
+the native table (`src-tauri/src/backend/device_limits.rs`); the A380 Advanced
+power cap itself is the guarded V1 exception ceiling
+(`A380_V1_POWER_POLICY_MAX_W = 75.0` in `src-tauri/src/backend/apply_gates.rs`),
+finalized through the raw V2 power witness in
+`src-tauri/src/backend/gpu_capabilities.rs` (`a380_v1_power_ceiling`: the
+largest raw min/step grid point at or below 75 W). The JS gate mirrors that
+policy ceiling: `deviceGateThresholds` and `extendedRangesFor` derive the
+A380 Advanced power cap from the finalized/witness range grid bounded by
+`A380_V1_POWER_POLICY_MAX_W = 75`, falling back to 75 W when no valid grid is
+available, never taking the 225 W row. Controls, the `out-of-range`
+per-control code and the capability-ceiling flags are unchanged;
+non-A-series/unlisted cards keep `OC_CEILING_REFUSAL_MSG`.
 
 ### R6 - documentation matches the code
 
 This note and the corrected reset-coverage section in
 `docs/profile-reset-before-apply.md` (the native host apply does not call
 `restore_stock`; the M22 vs 1.3.4-CHANGELOG lock claim is recorded as
-driver-dependent and unresolved).
+driver-dependent and unresolved). The A380 ceiling statements here match the
+merged code: the device-limit row is 66 W stock / 225 W Advanced in both
+`src/renderer/pure/device-limits.ts` and
+`src-tauri/src/backend/device_limits.rs`, while the 75 W Advanced power
+ceiling is owned by the guarded V1 policy (`A380_V1_POWER_POLICY_MAX_W = 75.0`
+in `src-tauri/src/backend/apply_gates.rs`) finalized through the raw V2 witness
+in `src-tauri/src/backend/gpu_capabilities.rs` and mirrored by the JS gate in
+`src/main/apply-routing.js` (see `docs/tuning-safety-model.md`, A380 guarded
+V1 power exception).
 
 ## Contradictions
 
@@ -94,14 +116,20 @@ cap. The historical `-1000 mV` probe must never be repeated.
 
 ### C5 - the device rows are app policy, not hardware truth
 
-The `DeviceLimits` rows (A380 66 W stock / 75 W Advanced, A750 270 W, A770
+The `DeviceLimits` rows (A380 66 W stock / 225 W Advanced, A750 270 W, A770
 375 W, the 90/115 C temperature shapes) are documented or app-verified POLICY
 numbers. They cap what the UI offers and what the gates accept; they are not
 driver-reported capabilities and must never be presented as measured hardware
 ceilings. The A380 row itself notes the driver-reported max may be lower
-(~55 W) and the row overrides it. The driver props and the runtime remain the
-authority, and a refusal names the row as the app's cap - not as the card's
-physical limit.
+(~55 W) and the row overrides it. The A380 Advanced 75 W ceiling is not a
+device-limit row: it is the guarded V1 exception policy
+(`A380_V1_POWER_POLICY_MAX_W = 75.0` in
+`src-tauri/src/backend/apply_gates.rs`, finalized through the raw V2 witness
+in `src-tauri/src/backend/gpu_capabilities.rs`), mirrored by the JS gate in
+`src/main/apply-routing.js`. The driver props and the runtime remain the
+authority; a refusal names the app's resolved cap (the row for other listed
+cards, the 75 W policy ceiling for the A380 Advanced power limit) - not the
+card's physical limit.
 
 ### C6 - the 90 C row vs the 115 C clamp
 

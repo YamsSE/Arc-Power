@@ -25,7 +25,7 @@ import { DRIVER_TEMP_LIMIT_MAX_C, EXTENDED_PL_MAX_W, EXTENDED_TL_MAX_C } from '.
 // M17c: the per-device limits table (the listed rows + the default row).
 // The renderer TS imports fine under the packaged Electron (Node 22.21
 // type stripping); the pure module carries no runtime TS-only features.
-import { deviceLimitsOf } from '../renderer/pure/device-limits.ts';
+import { A380_PCI_DEVICE_ID, deviceLimitsOf } from '../renderer/pure/device-limits.ts';
 
 export const STD_PL_MAX_W = 252;
 export const STD_TL_MAX_C = 90;
@@ -33,6 +33,62 @@ export const STD_TL_MAX_C = 90;
 // the explicit zero clear. Keep the product's maximum request at -200 mV;
 // Battlemage percent units remain on IGCL.
 export const ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V = -0.200;
+// The A380 guarded V1 power exception policy ceiling (the native
+// A380_V1_POWER_POLICY_MAX_W = 75.0 in src-tauri/src/backend/apply_gates.rs).
+// The A380 device-limit row carries 66 W stock / 225 W Advanced, but the
+// guarded V1 exception owns this 75 W Advanced ceiling; the DEV JS gate mirrors
+// it through the raw witness grid instead of inheriting the 225 W row.
+export const A380_V1_POWER_POLICY_MAX_W = 75;
+
+const A380_DEVICE_ID_4 = A380_PCI_DEVICE_ID.slice(-4);
+
+/** Normalize a PCI device id to the same last-4-hex-digit form the native
+ *  is_a380_pci helper uses. Empty for anything that is not 1-8 hex digits. */
+function normalizePciDeviceId(pciDeviceId) {
+  if (typeof pciDeviceId !== 'string') return '';
+  const text = pciDeviceId.trim().toLowerCase().replace(/^0x/, '');
+  if (!/^[0-9a-f]{1,8}$/.test(text)) return '';
+  return text.slice(-4).padStart(4, '0');
+}
+
+function isA380LimitsKey(limitsKey) {
+  return normalizePciDeviceId(limitsKey?.pciDeviceId) === A380_DEVICE_ID_4;
+}
+
+/**
+ * Native parity for apply_gates::a380_v1_power_ceiling: the largest point on
+ * the raw DriverStore min/step grid that does not exceed the 75 W A380 V1
+ * policy ceiling. The raw V2 maximum is validated as part of the witness but
+ * deliberately does not cap the result.
+ * @param {{ units?: string, min?: unknown, max?: unknown, step?: unknown }|null|undefined} range
+ * @returns {number|null}
+ */
+function a380V1PowerCeiling(range) {
+  if (!range || range.units !== 'W') return null;
+  const { min, max, step } = range;
+  if (typeof min !== 'number' || !Number.isFinite(min)
+    || typeof max !== 'number' || !Number.isFinite(max)
+    || typeof step !== 'number' || !Number.isFinite(step)
+    || min < 0 || max <= min || step <= 0) return null;
+  if (min > A380_V1_POWER_POLICY_MAX_W) return null;
+  const intervals = Math.floor((A380_V1_POWER_POLICY_MAX_W - min) / step);
+  if (!Number.isFinite(intervals) || intervals < 0) return null;
+  let ceiling = min + intervals * step;
+  if (ceiling > A380_V1_POWER_POLICY_MAX_W) ceiling -= step;
+  return Number.isFinite(ceiling) && ceiling >= min && ceiling <= A380_V1_POWER_POLICY_MAX_W
+    ? ceiling
+    : null;
+}
+
+/** The A380 Advanced power ceiling from the first valid finalized/witness
+ *  range grid, or the named 75 W policy ceiling when none is available. */
+function a380AdvancedPowerCeiling(...ranges) {
+  for (const range of ranges) {
+    const ceiling = a380V1PowerCeiling(range);
+    if (ceiling !== null) return ceiling;
+  }
+  return A380_V1_POWER_POLICY_MAX_W;
+}
 
 export function applyStateMayHaveChanged(result) {
   return result?.stateMayHaveChanged === true
@@ -172,6 +228,9 @@ async function clearIgclVoltageOffset(backend, deviceId, opts, log) {
  * the stock shape otherwise (the per-AIB maxes + the TL 90 caps). A
  * listed-card advanced apply of e.g. 250 W on the A750 now PASSES the
  * advanced gate (the 270 ceiling) instead of refusing at the stock 216.
+ * The A380 ADVANCED power threshold is the native 75 W guarded V1 policy
+ * ceiling (A380_V1_POWER_POLICY_MAX_W), derived from the finalized/witness
+ * min/step grid when available - never the 225 W A380 device-limit row.
  * @param {unknown} limitsKey the device identity - the caps object (the
  *   pciDeviceId/aibVendor/aibModel fields) or null (the default row)
  * @param {boolean} advanced whether the ADVANCED (extended) ceiling applies
@@ -196,11 +255,19 @@ export function deviceGateThresholds(limitsKey, advanced, ranges = null) {
     && Number.isFinite(ranges.powerLimitW.max)
     ? ranges.powerLimitW.max
     : null;
+  const tlMax = typeof limits.tempLimitC?.max === 'number' ? limits.tempLimitC.max
+    : (advanced ? EXTENDED_TL_MAX_C : STD_TL_MAX_C);
+  if (advanced === true && isA380LimitsKey(limitsKey)) {
+    return {
+      plMax: a380AdvancedPowerCeiling(limitsKey?.driverRanges?.powerLimitW, ranges?.powerLimitW),
+      tlMax,
+      listed: true,
+    };
+  }
   return {
     plMax: typeof limits.powerLimitW?.max === 'number' ? limits.powerLimitW.max
       : (livePowerMax ?? (advanced ? EXTENDED_PL_MAX_W : STD_PL_MAX_W)),
-    tlMax: typeof limits.tempLimitC?.max === 'number' ? limits.tempLimitC.max
-      : (advanced ? EXTENDED_TL_MAX_C : STD_TL_MAX_C),
+    tlMax,
     listed: true,
   };
 }
@@ -551,7 +618,9 @@ function isValidLearnedTempCeiling(learnedMax, range) {
  * A770 profile passes the clamp and reaches the sysman-primary write
  * instead of a silent 315 W clamp. The M4O contract stays: an above-ceiling
  * (>375 W on the A770) profile still refuses via ocModeRefusal BEFORE this
- * clamp.
+ * clamp. The A380 is the exception: its ADVANCED power max is the 75 W
+ * guarded V1 policy ceiling from the finalized/witness grid, never the
+ * 225 W device-limit row.
  *
  * Overrides ONLY when the range key exists with the matching unit: a
  * W-unit device without a tempLimitC key yields undefined for it (no own
@@ -577,14 +646,19 @@ export function extendedRangesFor(caps) {
       aibVendor: caps.aibVendor ?? null,
       aibModel: caps.aibModel ?? null,
     }, { advanced: true });
-    const plMax = typeof advanced?.powerLimitW?.max === 'number'
-      ? advanced.powerLimitW.max
-      // A listed device can intentionally omit an app-defined Advanced
-      // ceiling. Preserve the driver's live range instead of replacing it
-      // with the generic 315 W unlisted-card ceiling.
-      : advanced?.listed === true
-        ? pl.max
-        : EXTENDED_PL_MAX_W;
+    const plMax = isA380LimitsKey(caps)
+      // Native parity: the A380 ADVANCED power ceiling is the guarded V1
+      // policy ceiling (75 W) on the finalized/witness min/step grid, never
+      // the 225 W device-limit row.
+      ? a380AdvancedPowerCeiling(caps?.driverRanges?.powerLimitW, pl)
+      : typeof advanced?.powerLimitW?.max === 'number'
+        ? advanced.powerLimitW.max
+        // A listed device can intentionally omit an app-defined Advanced
+        // ceiling. Preserve the driver's live range instead of replacing it
+        // with the generic 315 W unlisted-card ceiling.
+        : advanced?.listed === true
+          ? pl.max
+          : EXTENDED_PL_MAX_W;
     out.powerLimitW = { ...pl, max: plMax };
   }
   const tl = ranges.tempLimitC;
