@@ -107,11 +107,11 @@ async function runApply(ctx: PageContext, entry: RegistryEntry, action: ApplyAct
   setApplyButtonsDisabled(true);
   try {
     if (ctx.store.get().workerApply) {
-      toast('info', 'Administrator approval needed', `Applying this tweak requires administrator approval - approve the Windows prompt.`);
+      toast('info', 'Administrator approval needed', `Applying this tweak needs administrator approval - approve the Windows prompt.`);
     }
     const out = await api.registryApply(entry.id, action);
     if (out.indeterminate) {
-      toast('error', 'Apply outcome uncertain', out.message);
+      toast('error', 'Could not confirm the apply', out.message);
     } else if (out.timedOut) {
       toast('error', 'Apply timed out', out.message);
     } else if (out.canceled) {
@@ -137,14 +137,14 @@ function actionButtons(
 ): HTMLElement {
   const descriptor = entry.apply;
   if (!descriptor?.applyable) {
-    return el('p', { class: 'tweak-readonly-note', text: descriptor?.revertNote ?? 'Read-only info - no system-wide setting to apply.' });
+    return el('p', { class: 'tweak-readonly-note', text: descriptor?.revertNote ?? 'Read-only - no system-wide setting to apply.' });
   }
   // Refuse before the first step when this host cannot apply at all: a
   // four-step run that cannot land is worse than a disabled button that
   // explains why.
   const unavailable = capability?.available === false;
   const tooltip = (action: ApplyAction): string => {
-    if (unavailable) return capability?.reason ?? 'Changing this tweak is unavailable in this build.';
+    if (unavailable) return capability?.reason ?? 'You cannot change this tweak in this build.';
     const steps = descriptor.actions?.[action] ?? [];
     return `${ACTION_LABEL[action]} the tweak: ${steps.map(stepLabel).join('; ')}`;
   };
@@ -180,22 +180,22 @@ function actionButtons(
 
 function tweakDescription(entry: RegistryEntry, state: RegistryEntryState | undefined): string {
   if (entry.id === 'mpo') {
-    if (state?.state === 'enabled') return 'MPO suppression is enabled with MPOHack and DWM OverlayTestMode=5. Disable or Revert to restore the normal path.';
-    if (state?.state === 'disabled') return 'MPO is active. Enable writes both the legacy MPOHack value and DWM OverlayTestMode=5 for compatibility testing.';
-    return 'MPO follows the Windows default. Enable writes MPOHack plus DWM OverlayTestMode=5; validate behavior with PresentMon or GPUView.';
+    if (state?.state === 'enabled') return 'MPO suppression is on with MPOHack and DWM OverlayTestMode=5. Disable or Revert to restore the normal path.';
+    if (state?.state === 'disabled') return 'MPO is active. Enable sets both the legacy MPOHack value and DWM OverlayTestMode=5 for compatibility testing.';
+    return 'MPO uses the Windows default. Enable sets MPOHack and DWM OverlayTestMode=5. Check the result with PresentMon or GPUView.';
   }
   if (entry.id === 'tdr-delay') {
     const actual = state?.reads?.map((r) => `${r.read.value ?? r.read.path}=${r.found ? (r.value ?? r.detail) : 'not set'}`).join(', ');
     if (state?.state === 'enabled') return 'The TDR delay is raised to 60 s, so Windows will not reset the driver during a long compute run. Restart Windows for the change to take effect.';
-    if (state?.state === 'disabled') return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s; Revert restores whatever was set before Arc Power applied it.';
-    if (state?.state === 'unknown') return `A custom TDR delay is set (${actual ?? 'inspect the values below'}). Enable raises both values to 60 s; Revert restores these exact values.`;
-    return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s so long compute runs are not reset; a restart is required.';
+    if (state?.state === 'disabled') return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s. Revert restores whatever was set before Arc Power applied it.';
+    if (state?.state === 'unknown') return `A custom TDR delay is set (${actual ?? 'inspect the values below'}). Enable raises both values to 60 s. Revert restores these exact values.`;
+    return 'Windows uses its default 2 s TDR delay and 5 s DDI delay. Enable raises both to 60 s so long compute runs are not reset. A restart is required.';
   }
   if (entry.id === 'game-dvr') {
-    if (state?.state === 'enabled') return 'The Windows policy disables Game Bar background recording. This setting may have been changed by another app. Disable or Revert the tweak to change the policy.';
-    if (state?.state === 'disabled') return 'The Windows policy allows Game Bar recording; the per-user setting still determines whether it is active. Enable the tweak to disable it.';
-    if (state?.state === 'default') return 'The policy is not configured; recording follows the per-user Game Bar setting. Enable the tweak to disable it.';
-    return 'The recording policy could not be determined. Refresh to check it again.';
+    if (state?.state === 'enabled') return 'The Windows policy disables Game Bar background recording. Another app may have changed this setting. Disable or Revert the tweak to change the policy.';
+    if (state?.state === 'disabled') return 'The Windows policy allows Game Bar recording. The per-user setting still determines whether it is active. Enable the tweak to disable it.';
+    if (state?.state === 'default') return 'The policy is not configured. Recording follows the per-user Game Bar setting. Enable the tweak to disable it.';
+    return 'Could not determine the recording policy. Refresh to check again.';
   }
   return entry.description;
 }
@@ -293,12 +293,12 @@ export const tweaksPage: Page = {
         pageHero({
           kicker: 'SYSTEM ADJUSTMENTS',
           title: 'Tweaks',
-          subtitle: 'Reversible GPU registry tweaks. Applying a change requests administrator approval.',
+          subtitle: 'Reversible GPU registry tweaks. Applying a change asks for administrator approval.',
           heroClass: 'arc-page-hero tweaks-page-hero',
         }),
         el('div', { class: 'arc-page-toolbar tweaks-page-toolbar' }, [refreshButton]),
         catalog === null
-          ? el('p', { class: 'text-unknown', text: 'Loading registry state…' })
+          ? el('p', { class: 'text-unknown', text: 'Loading registry state...' })
           : entries.length === 0
             ? el('p', { class: 'text-error', text: 'The registry catalog could not be read - no tweaks to show.' })
             : el('div', { class: 'card-stack tweaks-card-stack' }, entries.map((entry) =>

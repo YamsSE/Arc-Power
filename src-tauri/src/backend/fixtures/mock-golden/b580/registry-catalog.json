@@ -21,7 +21,7 @@
       {
         "id": "mpo",
         "name": "Multiplane Overlay (MPO)",
-        "description": "MPO can cause stutter, flicker, or black screens. Windows normally leaves it on; Enable writes legacy MPOHack plus DWM OverlayTestMode=5 as an experimental suppression to validate with PresentMon or GPUView.",
+        "description": "MPO can cause stutter, flicker, or black screens. Windows usually leaves it on. Enable writes legacy MPOHack and DWM OverlayTestMode=5 as an experimental suppression. Check the result with PresentMon or GPUView.",
         "requiresElevation": true,
         "absentLabel": "Not set - MPO follows the driver default (usually on)",
         "reads": [
@@ -120,7 +120,7 @@
       {
         "id": "hags",
         "name": "Hardware-accelerated GPU scheduling",
-        "description": "HAGS lets the GPU scheduler manage VRAM instead of the CPU driver thread - better input latency on some systems, stutter on others. Needs a reboot to take effect.",
+        "description": "HAGS lets the GPU scheduler manage VRAM instead of the CPU driver thread. It may reduce input latency on some systems and cause stutter on others. Needs a reboot to take effect.",
         "requiresElevation": true,
         "absentLabel": "Not set - follows the Windows default (on for recent builds)",
         "reads": [
@@ -167,7 +167,7 @@
       {
         "id": "game-dvr",
         "name": "Game DVR / Background Recording",
-        "description": "Game Bar background recording can cost a few percent of FPS; this disables it machine-wide.",
+        "description": "Game Bar background recording can cost a few percent of FPS. This disables it machine-wide.",
         "requiresElevation": true,
         "absentLabel": "Not configured - recording follows the user setting",
         "reads": [
@@ -261,7 +261,7 @@
       {
         "id": "power-plan",
         "name": "Highest power plan",
-        "description": "Selects the Windows High performance power plan so the CPU stays at its maximum clocks. Off selects Balanced.",
+        "description": "Selects the Windows High performance power plan so the CPU stays at maximum clocks. Off selects Balanced.",
         "requiresElevation": true,
         "absentLabel": "No active power scheme recorded",
         "reads": [
@@ -301,7 +301,7 @@
       {
         "id": "tdr-delay",
         "name": "Long computation stability (TDR delay)",
-        "description": "Stops Windows from resetting the GPU driver during long GPU workloads by raising the TDR delay to 60 seconds. Requires a restart.",
+        "description": "Raises the TDR delay to 60 seconds so Windows does not reset the GPU driver during long GPU workloads. Requires a restart.",
         "requiresElevation": true,
         "absentLabel": "Not set - Windows uses its default 2 s TDR delay and 5 s DDI delay",
         "reads": [
@@ -322,7 +322,7 @@
         ],
         "apply": {
           "applyable": true,
-          "revertNote": "Revert restores the exact TdrDelay and TdrDdiDelay values that were present before Arc Power applied this tweak, and deletes a value that did not exist. Restart Windows for the restore to take effect.",
+          "revertNote": "Revert restores the exact TdrDelay and TdrDdiDelay values from before Arc Power applied this tweak, and deletes a value that did not exist. Restart Windows for the restore to take effect.",
           "actions": {
             "enable": [
               {

@@ -12,7 +12,7 @@ const CARD_ID = 'graphicsDisplayEffects';
 const STORAGE_KEY = 'arcpower.graphics.displayEffectsCollapsed.v1';
 const BODY_ID = 'graphics-display-effects-collapse-body';
 const CARD_NAME = 'Arc Image Scaling & Sharpening';
-const SUBTITLE = 'Choose your effects, then press Scale to apply them to a game.';
+const SUBTITLE = 'Choose your effects. Then press Scale to apply them to a game.';
 
 function camelFromDataAttr(name) {
   return name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
@@ -977,7 +977,7 @@ test('source pins outer-only collapse wiring, preserved selectors, and untouched
   assert.match(sharpeningSource, /postprocess-suite-body collapsible-card-body/);
   assert.match(sharpeningSource, /graphics-display-effects-collapse-body/);
   assert.match(sharpeningSource, /DISPLAY EFFECTS/);
-  assert.match(sharpeningSource, /Choose your effects, then press Scale to apply them to a game\./);
+  assert.match(sharpeningSource, /Choose your effects\. Then press Scale to apply them to a game\./);
 
   assert.match(graphicsSource, /import \{ renderScreenPostprocessCard \} from '\.\.\/components\/sharpening\.ts';/);
   assert.match(graphicsSource, /renderScreenPostprocessCard\(/);

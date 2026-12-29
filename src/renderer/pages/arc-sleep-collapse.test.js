@@ -42,7 +42,7 @@ const CARDS = [
   },
 ];
 
-const BASE_CAP_SUBTITLE = 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the effective cap when its policies are active.';
+const BASE_CAP_SUBTITLE = 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the active cap while its policies are active.';
 
 class ClassList {
   constructor(owner) {
@@ -650,7 +650,7 @@ test('Runtime summary card uses the exact title and keeps summary, status, and d
 
     assert.equal(diagnostics.className, 'arc-sleep-diagnostics');
     assert.equal(diagnostics.getAttribute('data-arc-sleep-diagnostics'), '');
-    assert.match(diagnostics.textContent, /^GPU 50\.0% · RTSS 60 FPS — /);
+    assert.match(diagnostics.textContent, /^GPU 50\.0% · RTSS 60 FPS - /);
 
     assert.equal(storage.writes.length, 0);
   });
@@ -779,7 +779,7 @@ test('Base FPS Cap keeps the GPU chip as a non-interactive heading sibling and m
     assert.equal(status.getAttribute('role'), 'status');
     assert.equal(
       status.textContent,
-      'Uses the selected GPU’s adapter-wide IGCL frame limit. This driver reports live changes, so Arc Sleep can adjust it while a game runs.',
+      "Uses the selected GPU's adapter-wide IGCL frame limit. This driver reports live changes, so Arc Sleep can adjust it while a game runs.",
     );
     const actions = bottom.querySelector('.arc-sleep-base-cap-actions');
     assert.ok(actions);
@@ -989,7 +989,7 @@ test('Idle Cap switch change still auto-saves while living inside the body', asy
     idle.checked = true;
     idle.dispatchEvent('change');
     const saveState = container.querySelector('[data-arc-sleep-save-state]');
-    assert.equal(saveState.textContent, 'Saving…');
+    assert.equal(saveState.textContent, 'Saving...');
     await flush();
     assert.equal(calls.profilesSettingsSave.length, 1);
     assert.equal(calls.profilesSettingsSave[0].arcSleep.idleEnabled, true);

@@ -42,9 +42,9 @@ export function renderPostprocessWindowSelector(): HTMLElement {
   const selectionText = (): string => {
     if (selection.phase === 'countdown') return selection.secondsRemaining > 0
       ? `Switch to your game · ${selection.secondsRemaining}s.`
-      : 'Checking the foreground window…';
+      : 'Checking the foreground window...';
     if (selection.phase === 'selected') return `Selected: ${selection.targetName ?? 'game window'} · pauses when unfocused.`;
-    return 'Effects start on the selected game and pause when you switch away.';
+    return 'Effects start on the selected game. They pause when you switch away.';
   };
   const statusText = (): string => error || runtimeWarning || selectionText();
   // B5: the one entry-point availability both the render pass and the status
@@ -68,10 +68,10 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     // the derived availability of the two backend booleans - never a
     // comparison against the reason copy.
     const availability = selectionAvailability();
-    const scaleTitle = availability.note || 'Switch to your game within five seconds after pressing Scale';
-    const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown' || !availability.enabled, title: scaleTitle, onclick: () => void selectWindow() });
-    const stop = el('button', { class: 'btn btn-ghost btn-sm postprocess-stop', text: stopping ? 'Stopping…' : 'Stop', disabled: stopping || (selection.phase === 'idle' && !busy), 'aria-label': 'Stop scaling and sharpening', title: 'Stop the active scaling session or cancel selection', onclick: () => void stopWindow() });
-    const setHotkey = el('button', { class: 'btn btn-ghost btn-sm', text: hotkeyBusy ? 'Saving…' : `Hotkey: ${hotkey?.accelerator ?? 'Alt+F10'}`, disabled: hotkeyBusy, title: 'Set the global shortcut for starting and stopping Scale', onclick: () => void editHotkey() });
+    const scaleTitle = availability.note || 'Press Scale, then switch to your game within five seconds.';
+    const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting...' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown' || !availability.enabled, title: scaleTitle, onclick: () => void selectWindow() });
+    const stop = el('button', { class: 'btn btn-ghost btn-sm postprocess-stop', text: stopping ? 'Stopping...' : 'Stop', disabled: stopping || (selection.phase === 'idle' && !busy), 'aria-label': 'Stop scaling and sharpening', title: 'Stop the active scaling session or cancel selection', onclick: () => void stopWindow() });
+    const setHotkey = el('button', { class: 'btn btn-ghost btn-sm', text: hotkeyBusy ? 'Saving...' : `Hotkey: ${hotkey?.accelerator ?? 'Alt+F10'}`, disabled: hotkeyBusy, title: 'Set the global shortcut to start and stop Scale.', onclick: () => void editHotkey() });
     const clearHotkey = el('button', {
       class: 'btn btn-secondary recording-hotkey-none', type: 'button', text: 'NONE',
       disabled: hotkeyBusy || hotkey?.accelerator === 'None',
@@ -88,7 +88,7 @@ export function renderPostprocessWindowSelector(): HTMLElement {
       el('p', { class: 'sharpening-runtime-status postprocess-window-status', text: statusText() }),
       ...(postprocessScaleNoteVisible(availability, statusText()) ? [el('p', { class: 'card-note postprocess-scale-paused', text: availability.note })] : []),
       el('div', { class: 'graphics-card-actions' }, [select, stop, setHotkey, clearHotkey]),
-      ...(hotkey && !hotkey.registered ? [el('p', { class: 'postprocess-hotkey-warning', text: hotkey.reason || `Scale shortcut ${hotkey.accelerator} could not be registered.` })] : []),
+      ...(hotkey && !hotkey.registered ? [el('p', { class: 'postprocess-hotkey-warning', text: hotkey.reason || `Could not register Scale shortcut ${hotkey.accelerator}.` })] : []),
     );
   };
   const stopWindow = async (): Promise<void> => {
@@ -196,7 +196,7 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     if (scale) {
       // B5: a status push must never re-enable Scale while capture is absent.
       scale.disabled = busy || stopping || selection.phase === 'countdown' || !availability.enabled;
-      scale.textContent = busy || selection.phase === 'countdown' ? 'Selecting…' : 'Scale';
+      scale.textContent = busy || selection.phase === 'countdown' ? 'Selecting...' : 'Scale';
     }
   });
   const detachObserver = new MutationObserver(() => {
@@ -304,12 +304,12 @@ export function renderGlobalSharpening(onStateChange?: (state: GlobalSharpeningA
         el('div', { class: 'sharpening-card-copy' }, [el('h2', { class: 'card-title', text: 'Arc Image Sharpening' }), el('p', { class: 'card-note', text: 'Set strength for selected game windows.' })]),
         el('div', { class: 'sharpening-card-control' }, [select, sliderRow]),
       ]),
-      sharpeningHelp('Starts with Scale. It can run alone or with ASR; windowed and borderless modes are recommended.'),
+      sharpeningHelp('Starts with Scale. It can run alone or with ASR. Windowed and borderless modes are recommended.'),
       ...legacyWarning(),
       ...(error ? [el('p', { class: 'text-error', text: error })] : []),
-      ...(externalChange ? [el('p', { class: 'settings-sync-status', text: 'Saved settings changed in the other window. Your draft is preserved; Save will overwrite that change.' })] : []),
+      ...(externalChange ? [el('p', { class: 'settings-sync-status', text: 'Saved settings changed in the other window. Your draft is preserved. Save will overwrite that change.' })] : []),
       el('div', { class: 'graphics-card-actions' }, [
-      el('button', { class: 'btn btn-primary btn-sm', text: busy ? 'Saving…' : saveStatus || 'Save', disabled: busy || !state || (!state.runtimeReady && draft.enabled), onclick: () => void apply() }),
+      el('button', { class: 'btn btn-primary btn-sm', text: busy ? 'Saving...' : saveStatus || 'Save', disabled: busy || !state || (!state.runtimeReady && draft.enabled), onclick: () => void apply() }),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', disabled: busy || !state, onclick: () => { saveStatus = ''; externalChange = false; draft = { enabled: false, percentage: 50 }; render(); notify(); } }),
       ]),
     );
@@ -430,12 +430,12 @@ export function renderArcSuperResolution(): HTMLElement {
         ]),
         el('div', { class: 'sharpening-card-control' }, [select]),
       ]),
-      sharpeningHelp('Scale starts ASR on the selected smaller game window. It can run alone or with sharpening; windowed and borderless modes are recommended.', 'How Scaling Works'),
+      sharpeningHelp('Scale starts ASR on the selected smaller game window. It can run alone or with sharpening. Windowed and borderless modes are recommended.', 'How Scaling Works'),
       ...(availability.note ? [el('p', { class: 'card-note asr-paused', text: availability.note })] : []),
       ...(error ? [el('p', { class: 'text-error', text: error })] : []),
-      ...(externalChange ? [el('p', { class: 'settings-sync-status', text: 'Saved settings changed in the other window. Your draft is preserved; Save will overwrite that change.' })] : []),
+      ...(externalChange ? [el('p', { class: 'settings-sync-status', text: 'Saved settings changed in the other window. Your draft is preserved. Save will overwrite that change.' })] : []),
       el('div', { class: 'graphics-card-actions' }, [
-        el('button', { class: 'btn btn-primary btn-sm asr-apply', text: busy ? 'Saving…' : applied ? 'Saved' : 'Save', disabled: busy || !state || (draft.enabled && (!state.runtimeReady || !availability.enabled)), onclick: () => void apply() }),
+        el('button', { class: 'btn btn-primary btn-sm asr-apply', text: busy ? 'Saving...' : applied ? 'Saved' : 'Save', disabled: busy || !state || (draft.enabled && (!state.runtimeReady || !availability.enabled)), onclick: () => void apply() }),
         el('button', { class: 'btn btn-ghost btn-sm', text: 'Reset to default', disabled: busy || !state, onclick: () => { draft = { enabled: false }; applied = false; externalChange = false; render(); } }),
       ]),
     );
@@ -517,7 +517,7 @@ export function renderScreenPostprocessCard(
     chevronClass: 'postprocess-suite-chevron',
     eyebrow: { text: 'DISPLAY EFFECTS', className: 'postprocess-suite-eyebrow' },
     title: { text: name, className: 'card-title' },
-    trailing: { text: 'Choose your effects, then press Scale to apply them to a game.', className: 'card-note' },
+    trailing: { text: 'Choose your effects. Then press Scale to apply them to a game.', className: 'card-note' },
     onToggle: () => {
       collapsed = !collapsed;
       setCollapsibleSectionCollapsed(body, toggle, name, collapsed, {

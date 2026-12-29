@@ -605,7 +605,7 @@ test('renders both monitoring cards with collapsible roots, headings, toggles an
     assert.equal(metricsToggle.querySelector('.card-title')?.textContent, 'Metrics');
     assert.equal(
       metricsToggle.querySelector('.card-note')?.textContent,
-      'Choose a section to expand its complete live readout.',
+      'Pick a section to expand its full live readout.',
     );
     const metricsChevron = metricsToggle.querySelector('.collapsible-section-chevron');
     assert.ok(metricsChevron);

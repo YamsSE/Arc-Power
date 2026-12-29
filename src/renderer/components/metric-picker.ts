@@ -33,7 +33,7 @@ export interface MetricPicker {
 export function createMetricPicker(options: MetricPickerOptions): MetricPicker {
   const excluded = new Set(options.exclude ?? []);
   const menuOptions = [
-    { value: '', label: 'Add stat…' },
+    { value: '', label: 'Add stat...' },
     ...OVERLAY_METRIC_GROUPS.flatMap((group) => group.stats.map((stat) => {
       const availability = overlayMetricAvailability(stat, options.gpu);
       const base = OVERLAY_STAT_LABELS[stat] ?? stat;

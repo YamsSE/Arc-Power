@@ -68,7 +68,7 @@ export function renderOverlaySettings(container: HTMLElement, ctx: PageContext, 
   overlayHeroStatusHost?.replaceChildren();
   clear(container);
   container.append(
-    el('div', { id: 'overlay-settings-root', class: 'overlay-settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings…' })]),
+    el('div', { id: 'overlay-settings-root', class: 'overlay-settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings...' })]),
   );
   void mount(ctx, container, generation);
 }
@@ -365,7 +365,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       el('label', {
         class: 'boot-toggle',
         title: rtssAvailable
-          ? 'Launch RivaTuner Statistics Server when you sign in to Windows.'
+          ? 'Start RivaTuner Statistics Server when you sign in to Windows.'
           : 'Install RTSS before enabling its Windows startup registration.',
       }, [
         el('input', {
@@ -441,7 +441,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const saveMonitors = (next: { hud: string | null; advanced: string | null }): void => {
       overlayMonitorChoice = next;
       void api.overlayMonitorsSet(next)
-        .then(() => toast('success', 'Overlay monitor', 'The overlay will use the selected display.'))
+        .then(() => toast('success', 'Overlay monitor', 'The overlay will use the display you select.'))
         .catch((err) => toast('error', 'Overlay monitor', err instanceof Error ? err.message : String(err)));
     };
     const hudMonitorSelect = buildDropdown(overlayMonitorChoice.hud ?? '', monitorOptions, {
@@ -469,7 +469,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         advancedMonitorSelect,
       ]),
       overlayMonitors.length === 0
-        ? el('p', { class: 'card-note', text: 'Monitor selection is available in the native build.' })
+        ? el('p', { class: 'card-note', text: 'You can select monitors in the native build.' })
         : null,
     ]);
 
@@ -543,7 +543,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         el('span', { class: 'shortcuts-note', text: 'Set in the editor.' }),
       ]),
       persisted.hotkeyLetter !== 'None' && overlayState && overlayState.exists && overlayState.hotkeyRegistered === false
-        ? el('p', { class: 'shortcuts-fail', text: `The ${persisted.hotkeyLetter} shortcut could not be registered - another application may be using it.` })
+        ? el('p', { class: 'shortcuts-fail', text: `The ${persisted.hotkeyLetter} shortcut could not be registered. Another application may be using it.` })
         : null,
       el('div', { class: 'shortcuts-section-row', text: 'Advanced panel' }),
       el('div', { class: 'shortcuts-row' }, [
@@ -556,7 +556,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         el('div', { class: 'shortcuts-edge' }, [advancedPositionSelect]),
       ]),
       persisted.advHotkeyLetter !== 'None' && advancedOverlayState && advancedOverlayState.exists && advancedOverlayState.hotkeyRegistered === false
-        ? el('p', { class: 'shortcuts-fail', text: `The CTRL + ${persisted.advHotkeyLetter.toUpperCase()} hotkey could not be registered - another application may be using it.` })
+        ? el('p', { class: 'shortcuts-fail', text: `The CTRL + ${persisted.advHotkeyLetter.toUpperCase()} hotkey could not be registered. Another application may be using it.` })
         : null,
     ]);
 
@@ -659,7 +659,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     try {
       await api.profilesSettingsSave({ overlayPollMs: clamped });
       persisted.pollMs = clamped;
-      toast('success', 'Overlay refresh rate changed', `The overlay reads every ${clamped} ms now.`);
+      toast('success', 'Overlay refresh rate changed', `The overlay now reads every ${clamped} ms.`);
     } catch (err) {
       toast('error', 'Overlay refresh rate could not be changed', err instanceof Error ? err.message : String(err));
       if (slider) slider.value = String(persisted.pollMs);
