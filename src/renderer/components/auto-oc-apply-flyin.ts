@@ -37,8 +37,8 @@ export const FLYIN_SAFE_BASELINE_LABEL = 'Apply safer step (before-test curve)';
 export const FLYIN_APPLY_LABEL = 'Apply tested';
 export const FLYIN_RETRY_APPLY_LABEL = 'Retry Apply';
 export const FLYIN_RETRY_JOURNAL_LABEL = 'Retry clearing the journal';
-export const DEVICE_CHANGED_MESSAGE = 'The GPU identity changed or is unavailable. Recovery is unverified; seek support.';
-export const APPLY_FAILED_RESTORED_MESSAGE = 'Could not apply; the settings from before the test were restored.';
+export const DEVICE_CHANGED_MESSAGE = 'The GPU identity changed or is unavailable. Recovery is unverified. Seek support.';
+export const APPLY_FAILED_RESTORED_MESSAGE = 'Could not apply. The settings from before the test were restored.';
 export const FLYIN_RESET_LABEL = 'Reset to Defaults';
 export const FLYIN_RESET_CONFIRM = 'This resets tuning to defaults on this GPU and clears the recovery journal.';
 export const FLYIN_RESET_CANCEL_LABEL = 'Cancel';
@@ -505,8 +505,8 @@ export function createApplyFlyin(handlers: ApplyFlyinHandlers): ApplyFlyinView {
     applySafe.textContent = origin === 'stock' ? FLYIN_SAFE_STOCK_LABEL
       : origin === 'before-test' ? FLYIN_SAFE_BASELINE_LABEL : FLYIN_SAFE_LABEL;
     const details = state.comparison.safeNotes.filter((item) => !/^not re-tested\.?$/i.test(item.trim()));
-    if (origin === 'stock') details.push('Safer step is the stock curve: no intermediate rung was accepted.');
-    else if (origin === 'before-test') details.push('Safer step is the before-test curve: no intermediate rung was accepted.');
+    if (origin === 'stock') details.push('Safer step uses the stock curve. No intermediate rung was accepted.');
+    else if (origin === 'before-test') details.push('Safer step uses the before-test curve. No intermediate rung was accepted.');
     warning.hidden = done || (!state.comparison.safeAvailable && details.length === 0);
     warning.textContent = [state.comparison.safeAvailable ? FLYIN_SAFE_FOOTNOTE : '', ...details].filter(Boolean).join(' · ');
     safeHeader.setAttribute('aria-describedby', state.comparison.safeAvailable ? SAFE_WARNING_ID : '');

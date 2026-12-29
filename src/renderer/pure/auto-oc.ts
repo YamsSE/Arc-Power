@@ -463,9 +463,9 @@ export function planVramStage(input: AutoOcStageInput, options: AutoOcPlanOption
   }
   const unique = dedupeSorted(steps);
   const note = unusableRungs.length
-    ? unusableRungs.length + ' requested VRAM rung(s) skipped: native snap changes the device-grid target (e.g. requested '
+    ? unusableRungs.length + ' requested VRAM rung(s) skipped. A native snap changes the device-grid target: requested '
       + unusableRungs[0].requested + ' MHz maps to ' + unusableRungs[0].mapped + ' MHz, but the setter would emit '
-      + unusableRungs[0].native + ' MHz).'
+      + unusableRungs[0].native + ' MHz.'
     : null;
   if (unique.length === 0) {
     const result = skipped('vram', 'VRAM clock', 'MHz', 'vramFreqOffsetGts', 'at-ceiling', current, requestedStep,
@@ -843,7 +843,7 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput,
   else if (input.integrated || input.mobile) refusal = { code: 'integrated-mobile', message: 'Not for integrated, mobile or hybrid graphics.' };
   else if (!input.vfSupported) refusal = { code: 'no-vf-curve', message: 'This GPU has no writable VF curve.' };
   else if (!tables.rangeOk) refusal = { code: 'no-vf-range', message: 'The VF curve range is unavailable.' };
-  else if (input.cleanupPending === true) refusal = { code: 'vf-cleanup-pending', message: 'VF cleanup latch — Blocked: recover verified stock first' };
+  else if (input.cleanupPending === true) refusal = { code: 'vf-cleanup-pending', message: 'VF cleanup latch - Blocked: recover verified stock first' };
   else if (!tables.stockOk) refusal = { code: 'invalid-stock', message: 'Driver STOCK VF curve is not a valid table.' };
   else if (!tables.liveOk) refusal = { code: 'invalid-live', message: 'Live VF curve is not a valid table.' };
   else if (!tables.referenceOk && !allowRetestReferenceMismatch) refusal = { code: 'reference-mismatch', message: 'Live VF curve differs from STOCK. Refresh it first.' };
@@ -991,11 +991,11 @@ export function isAutoOcAbortOutcome(outcome: AutoOcSoakOutcome | string): boole
  * stock/pre-sweep settings themselves are not stable on this GPU).
  */
 export const AUTO_OC_TDR_RECOVERY_LAST_VERIFIED_DETAIL =
-  'TDR occurred; restored last verified settings and retested.';
+  'TDR occurred. Restored the last verified settings and retested.';
 export const AUTO_OC_TDR_RECOVERY_PRESWEEP_DETAIL =
-  'TDR occurred; restored pre-sweep settings and retested.';
+  'TDR occurred. Restored the pre-sweep settings and retested.';
 export const AUTO_OC_TDR_BASELINE_UNSTABLE_DETAIL =
-  'TDR on baseline settings — stock is not stable; sweep aborted.';
+  'TDR on baseline settings - stock is not stable. Sweep aborted.';
 
 export interface AutoOcTdrEvidenceInput {
   outcome?: string | null;
@@ -1585,8 +1585,8 @@ export function autoOcStressEvidence(
     summary: parts.length > 0 ? parts.join(' · ') : 'no throughput evidence',
     inconclusive: collapsed && rate !== null
       ? 'Inconclusive: the workload was not stressing the GPU ('
-        + formatRate(rate) + ' of unique traffic in the window, under the '
-        + formatRate(floor) + ' floor), so this window is not a validated tuning.'
+        + formatRate(rate) + ' unique traffic in the window, under the '
+        + formatRate(floor) + ' floor). This window is not a validated tuning.'
       : null,
   };
 }
@@ -1605,7 +1605,7 @@ function classifyAutoOcSoakBase(
   }
   // A still-running snapshot is not evidence, whatever its counters say.
   if (status.state === 'running') {
-    return { outcome: 'unavailable', detail: 'The Stability run is still running; a partial window is not a pass.' };
+    return { outcome: 'unavailable', detail: 'The Stability run is still running. A partial window is not a pass.' };
   }
   // The Sysman device-health lane is ADVISORY: on cards whose Level Zero
   // `stype` constants are unverified it is permanently unreadable, so gating
@@ -1616,7 +1616,7 @@ function classifyAutoOcSoakBase(
     return {
       outcome: 'aborted',
       detail: 'Sysman required a device reset (' + (status.sysman?.bdf ?? 'the GPU')
-        + '), so this window is not verified.',
+        + '). This window is not verified.',
     };
   }
   const renderFault = renderFaultEvidence(status);
@@ -1628,7 +1628,7 @@ function classifyAutoOcSoakBase(
     return {
       outcome: 'driver-fault',
       detail: renderFault
-        ? 'WebView2 ' + renderFault.kind + ' during stability test; counters cannot clear it.'
+        ? 'WebView2 ' + renderFault.kind + ' during the stability test. Counters cannot clear it.'
         : driverFaults > 0
           ? driverFaults + ' Display driver fault(s) during the stability test.'
           : 'A Display driver fault occurred during the stability test.',
@@ -1676,11 +1676,11 @@ function classifyAutoOcSoakBase(
   if (isAutoOcSlowWindowAbortReason(reason)) {
     return {
       outcome: 'workload-hung',
-      detail: 'Workload stopped retiring work (' + reason + '); step inconclusive.',
+      detail: 'Workload stopped retiring work (' + reason + '). Step inconclusive.',
     };
   }
   if (reason === 'workload-error') {
-    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error), so the stability test proved nothing.' };
+    return { outcome: 'aborted', detail: 'The stress workload failed (workload-error). The stability test proved nothing.' };
   }
   if (reason) return { outcome: 'aborted', detail: String(reason) };
   if (status.state === 'aborted') {
@@ -1705,7 +1705,7 @@ function classifyAutoOcSoakBase(
       ? checks / windowSeconds : null;
     return {
       outcome: 'passed',
-      detail: 'No crash, TDR' + (wheaCoverageWarning(status.whea, status.wheaWarning) ? '' : ', WHEA') + ' or threshold breach in the window; no artifact was observed by the stress probe ('
+      detail: 'No crash, TDR' + (wheaCoverageWarning(status.whea, status.wheaWarning) ? '' : ', WHEA') + ' or threshold breach in the window. No artifact was observed by the stress probe ('
         + checks + ' check' + (checks === 1 ? '' : 's')
         + (rate === null ? '' : ', ' + rate.toFixed(1) + '/s')
         + '). Visually observed corruption is outside this probe\'s coverage.',

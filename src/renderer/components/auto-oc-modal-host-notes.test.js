@@ -336,8 +336,8 @@ test('a legacy row without host fields renders exactly as before', () => {
   const passed = autoOcStepRowView({ stage: 'core', value: 100, state: 'passed', tempC: 60 });
   assert.equal(passed.result, 'Passed');
   assert.equal(passed.pass, 'pass');
-  assert.equal(passed.passLabel, 'Passed \u2014 clean health');
-  assert.equal(passed.detail, 'Passed \u2014 clean health');
+  assert.equal(passed.passLabel, 'Passed - clean health');
+  assert.equal(passed.detail, 'Passed - clean health');
   const waiting = autoOcStepRowView({ stage: 'core', value: 100, state: 'pending' });
   assert.equal(waiting.result, 'Waiting');
   assert.equal(waiting.passLabel, 'Waiting for a verdict');

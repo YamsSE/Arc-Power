@@ -126,7 +126,7 @@ export function autoOcRevertLabel(revert: StabilityRevert | null | undefined): s
   if (!revert) return null;
   if (revert.revertState === 'failed') {
     const text = revertSuffix(revert).trim();
-    return text || 'host revert FAILED';
+    return text || 'host revert failed';
   }
   if (revert.reverted === true || revert.revertState === 'reverted') {
     return revertSuffix(revert).trim() || 'host reverted';
@@ -477,7 +477,7 @@ export async function runAutoOc(
     cleanupPending: false,
     modeRestored: false,
     profile: null,
-    message: 'Checking the sweep plan…',
+    message: 'Checking the sweep plan...',
     startedAt: api.now(),
     endedAt: null,
   };
@@ -846,7 +846,7 @@ export async function runAutoOc(
       const tdr = recoveryEvidence && (current.tdr > 0 || reason === 'tdr' || reason === 'device-removed');
       return {
         outcome: 'workload-hung',
-        detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms; the device stopped reporting.',
+        detail: 'No fresh sample for ' + Math.max(0, now - lastFreshAt) + ' ms. The device stopped reporting.',
         tempC: latest?.metrics?.currentTempC ?? null, vramTempC: latest?.metrics?.vramTempC ?? null,
         ...(recoveryEvidence ? { abortReason: reason, causes: tdr ? [{ kind: 'tdr' as const }] : undefined } : {}),
         ...current,
@@ -1079,7 +1079,7 @@ export async function runAutoOc(
   const TAIL_SUSPECT_MS = 2000;
 
   /** The advisory copy for an unreadable read-only device-health lane. */
-  const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory); observed WHEA/TDR/artifact faults still gate this window.';
+  const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory). Observed WHEA/TDR/artifact faults still gate this window.';
 
   /** Render-integrity checks per second over the window's real duration. */
   const checkRate = (
@@ -1242,7 +1242,7 @@ export async function runAutoOc(
             outcome: 'driver-fault', causes: [{ kind: 'driver-fault' }, ...terminalCauses],
             detail: renderFault
               ? 'WebView2 ' + renderFault.kind + ' was reported before the ' + label
-                + ' window could start (driver-fault); the previous row is failed and stepped back.'
+                + ' window could start (driver-fault). The previous row is failed and stepped back.'
               : 'A Display driver fault ended the ' + label + ' session before its window could start.',
             ...terminalCounters,
             renderFault, faultBeforeWindow: true,
@@ -1456,7 +1456,7 @@ export async function runAutoOc(
     });
     if (hangAt > 0) {
       const hung = result('hung', 'No fresh sample for ' + Math.max(0, hangAt - lastFreshAt)
-        + ' ms; the device stopped reporting. Timeout: 5000 ms.', { sessionEnded: true });
+        + ' ms. The device stopped reporting. Timeout: 5000 ms.', { sessionEnded: true });
       // The feed died before this window's setting was ever exercised.
       if (hangInherited && carried) hung.inheritedFrom = carried.index;
       return hung;
@@ -1478,8 +1478,8 @@ export async function runAutoOc(
       if (String(terminalSample.state) === 'aborted') {
         if (softSysmanReason(terminalSample.abortReason)) {
           return result('health', terminalSample.abortReason === 'sysman-memory-degraded'
-            ? 'Sysman reported degraded memory (sysman-memory-degraded) in the ' + label + ' window, so it is not verified.'
-            : 'Sysman required a device reset (sysman-reset-required) in the ' + label + ' window, so it is not verified.');
+            ? 'Sysman reported degraded memory (sysman-memory-degraded) in the ' + label + ' window. The window is not verified.'
+            : 'Sysman required a device reset (sysman-reset-required) in the ' + label + ' window. The window is not verified.');
         }
         const renderFault = renderFaultEvidence(terminalSample);
         if (renderFault || terminalSample.abortReason === 'driver-fault') {
@@ -1490,7 +1490,7 @@ export async function runAutoOc(
           return result('driver-fault',
             renderFault
               ? 'WebView2 ' + renderFault.kind + ' was reported during the ' + label
-                + ' window (driver-fault); the row is failed and stepped back.'
+                + ' window (driver-fault). The row is failed and stepped back.'
               : 'A Display driver fault occurred in the ' + label + ' window.',
             { renderFault, faultBeforeWindow: beforeWindow });
         }
@@ -1507,17 +1507,17 @@ export async function runAutoOc(
         const softEnd = String(terminalSample.abortReason ?? '');
         if (sharedVerdict.cause === 'artifact-abort') {
           return result('health', 'The stability workload stopped on a render-integrity mismatch in the '
-            + label + ' window; the step is not verified.', { artifactErrors: Math.max(artifactErrors, 1) });
+            + label + ' window. The step is not verified.', { artifactErrors: Math.max(artifactErrors, 1) });
         }
         if (softEnd === 'whea') {
-          return result('health', 'A WHEA error ended the ' + label + ' window; the step is not verified.',
+          return result('health', 'A WHEA error ended the ' + label + ' window. The step is not verified.',
             { whea: Math.max(whea, 1) });
         }
         if (softEnd === 'workload-hung' || softEnd === 'workload-stalled') {
           // 'workload-stalled' is the renamed progress watchdog: the GPU stopped
           // retiring work. It is a hang row, never a pass.
           return result('hung', 'The stability workload stopped retiring work in the ' + label
-            + ' window; the step is not verified.');
+            + ' window. The step is not verified.');
         }
         if (softEnd === 'tdr') {
           // A device-removed / TDR stop ends the session. Name the evidence
@@ -1534,7 +1534,7 @@ export async function runAutoOc(
         }
         if (softEnd === 'artifact-progress' || softEnd === 'workload-error' || softEnd === 'not-stressing') {
           return result('failed', 'The stability workload stopped before the ' + label
-            + ' window completed; the step is not verified.');
+            + ' window completed. The step is not verified.');
         }
         return result('aborted', vramSessionEndedMessage(
           label, elapsedMs, seconds * 1000,
@@ -1551,7 +1551,7 @@ export async function runAutoOc(
       return result('unverified', 'Unverified: ' + (host.hostNote ?? 'the host window was inconclusive') + '. The ladder stops.');
     }
     if (sharedVerdict.cause === 'thermal-missing') {
-      return result('failed', 'No temperature sample in the ' + label + ' window, so the thermal gate could not run.');
+      return result('failed', 'No temperature sample in the ' + label + ' window. The thermal gate could not run.');
     }
     if (sharedVerdict.cause === 'thermal') {
       return result('thermal', 'GPU reached ' + maxTemp + ' °C (limit ' + plan.abortTemperatureC + ' °C).');
@@ -1573,11 +1573,11 @@ export async function runAutoOc(
         + label + ' window.') + ' The step is not verified; the sweep steps back.', { causes: [{ kind: 'load-collapse', text: (Number(stress.bytesPerSec) / 1e9).toFixed(1) + ' GB/s below ' + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor' }] });
     }
     if (sharedVerdict.cause === 'unmeasured-throughput') {
-      return result('failed', 'unmeasured-throughput: No workload throughput evidence in the '
-        + label + ' window; the step is not verified.', { causes: [{ kind: 'unmeasured-throughput' }] });
+      return result('failed', 'unmeasured-throughput: no workload throughput evidence in the '
+        + label + ' window. The step is not verified.', { causes: [{ kind: 'unmeasured-throughput' }] });
     }
     return result('passed', 'No new observed error or temperature event in the ' + label
-      + ' window; no artifact was observed by the stress probe ('
+      + ' window. No artifact was observed by the stress probe ('
       + windowCoverage(artifacts, elapsedMs) + ')'
       + (stress.measured ? ' · ' + stress.summary : '')
       + '. Visually observed corruption is outside this probe\'s coverage.');
@@ -1633,7 +1633,7 @@ export async function runAutoOc(
       });
       status.activeIndex = row;
       setStep(row, { state: 'applying' });
-      status.message = 'Applying core offset ' + formatStageValue('core', value) + ' for the final stability test…';
+      status.message = 'Applying core offset ' + formatStageValue('core', value) + ' for the final stability test...';
       emit();
       const journalError = await writeJournal({
         phase: 'applying', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz,
@@ -1655,8 +1655,8 @@ export async function runAutoOc(
         return { verdict: 'aborted', runId: null };
       }
       setStep(row, { state: 'soaking' });
-      status.message = 'Testing the final stability test at ' + formatStageValue('core', value)
-        + ' for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s…';
+      status.message = 'Running the final stability test at ' + formatStageValue('core', value)
+        + ' for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s...';
       emit();
       await api.journal({ phase: 'soaking', stage: 'core', target: value, lastVerifiedMhz: status.lastVerifiedMhz });
 
@@ -2005,7 +2005,7 @@ export async function runAutoOc(
       const index = stepIndex('vram', value);
       status.activeIndex = index;
       setStep(index, { state: 'applying' });
-      status.message = 'Applying VRAM ' + value + ' MHz…';
+      status.message = 'Applying VRAM ' + value + ' MHz...';
       emit();
       let effective: number | null = value;
       try {
@@ -2037,14 +2037,14 @@ export async function runAutoOc(
       if (Math.abs(effective - value) > readbackTolerance
         || (adjacentDelta !== null && (adjacentDelta <= 0 || effective - previousMem! < adjacentDelta / 2))) {
         const detail = 'VRAM ' + value + ' MHz did not move the memory clock (still '
-          + effective + ' MHz), so the step is not verified.';
+          + effective + ' MHz). The step is not verified.';
         status.failure = { stage: 'vram', at: value, outcome: 'no-move', detail };
         setStep(index, { state: 'failed', detail, observedMemMhz: effective });
         vramStopped = detail;
         break;
       }
       setStep(index, { state: 'soaking', outcome: 'passed' });
-      status.message = 'Testing VRAM ' + effective + ' MHz for ' + AUTO_OC_VRAM_SOAK_SEC + ' s…';
+      status.message = 'Testing VRAM ' + effective + ' MHz for ' + AUTO_OC_VRAM_SOAK_SEC + ' s...';
       emit();
       await api.journal({ phase: 'soaking', stage: 'vram', target: effective, lastVerifiedMhz: status.lastVerifiedMhz });
       await options.sleep(AUTO_OC_VRAM_SETTLE_SEC * 1000);
@@ -2060,7 +2060,7 @@ export async function runAutoOc(
         });
         setStep(index, {
           state: 'skipped',
-          detail: 'Not tested — the device stopped reporting under VRAM ' + priorValue + ' MHz.',
+          detail: 'Not tested - the device stopped reporting under VRAM ' + priorValue + ' MHz.',
         });
         emit();
         break;
@@ -2141,7 +2141,7 @@ export async function runAutoOc(
           });
           setStep(index, {
             state: 'skipped',
-            detail: 'Not tested — the WebView2 GPU/render process failed under VRAM '
+            detail: 'Not tested - the WebView2 GPU/render process failed under VRAM '
               + blamedValue + ' MHz.',
           });
         } else {
@@ -2276,7 +2276,7 @@ export async function runAutoOc(
         setStep(index, {
         state: 'passed',
         hostNote: hostBenign(window),
-        detail: 'VRAM ' + effective + ' MHz passed the 8 s window; no artifact was observed by the stress probe ('
+        detail: 'VRAM ' + effective + ' MHz passed the 8 s window. No artifact was observed by the stress probe ('
           + windowCoverage(window.artifacts, window.elapsedMs) + '). Visually observed corruption is outside this probe\'s coverage.'
           + (window.sysmanUnavailable ? ' ' + SYS_LANE_ADVISORY : '')
           + (hostBenign(window) ? ' Host note: ' + hostNoteText(window) + '.' : ''),
@@ -2418,7 +2418,7 @@ export async function runAutoOc(
       status.activeIndex = row;
       setStep(row, { state: 'soaking' });
       status.message = first
-        ? 'Testing the full tuning (' + tuple + ') for 60 s…'
+        ? 'Testing the full tuning (' + tuple + ') for 60 s...'
         : 'Retesting ' + candidateVram + ' MHz with the full tuning for 60 s.';
       emit();
       await api.journal({ phase: 'soaking', stage: 'core', target: candidateCore, lastVerifiedMhz: status.lastVerifiedMhz });
@@ -2485,7 +2485,7 @@ export async function runAutoOc(
           });
           setStep(failedRow, {
             state: 'skipped',
-            detail: 'Not tested — the WebView2 GPU/render process failed under '
+            detail: 'Not tested - the WebView2 GPU/render process failed under '
               + (blamed?.label ?? 'the previous row') + '.',
           });
         }
@@ -2527,7 +2527,7 @@ export async function runAutoOc(
           status.validated = true;
           status.finalValidatedMhz = candidate.c;
           status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
-            + ' MHz — validated 60 s (host note: ' + note + ').';
+            + ' MHz - validated 60 s (host note: ' + note + ').';
           status.message = status.keptMessage;
           setStep(status.steps.length - 1, { state: 'passed', hostNote: true, causes: hostCauses(result), detail: (result.detail ? result.detail + ' ' : '') + 'Host note: ' + note });
           setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
@@ -2560,14 +2560,14 @@ export async function runAutoOc(
             return false;
           }
           if (action === 'fatal') {
-            status.keptMessage = 'The 60 s validation could not run — ' + result.detail
-              + ' Restoring the pre-sweep settings; no profile saved.';
+            status.keptMessage = 'The 60 s validation could not run - ' + result.detail
+              + ' Restoring the pre-sweep settings. No profile was saved.';
             status.message = status.keptMessage;
             fatalError = true;
             return false;
           }
           status.message = 'Validation failed at core ' + fmtCore(candidate.c)
-            + ' / VRAM ' + candidate.v + ' MHz — stepping back.';
+            + ' / VRAM ' + candidate.v + ' MHz - stepping back.';
           emit();
           continue;
         }
@@ -2579,7 +2579,7 @@ export async function runAutoOc(
           status.validated = true;
           status.finalValidatedMhz = candidate.c;
           status.keptMessage = 'Kept: core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v
-            + ' MHz — validated 60 s.' + (vramStopped ? ' ' + vramStopped : '');
+            + ' MHz - validated 60 s.' + (vramStopped ? ' ' + vramStopped : '');
           status.message = status.keptMessage;
           setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
           emit();
@@ -2594,7 +2594,7 @@ export async function runAutoOc(
         status.validated = true;
         status.finalValidatedMhz = candidate.c;
         const kept = 'core ' + fmtCore(candidate.c) + ', VRAM ' + candidate.v + ' MHz';
-        status.keptMessage = 'Kept: ' + kept + ' — validated 60 s.';
+        status.keptMessage = 'Kept: ' + kept + ' - validated 60 s.';
         status.message = status.keptMessage;
         setStage('vram', { state: tdrSalvage ? 'held' : candidate.v > vramFloor ? 'passed' : 'held', winner: candidate.v, detail: status.message });
         emit();
@@ -2604,7 +2604,7 @@ export async function runAutoOc(
         stage: 'core', at: currentCore, outcome: 'validation-failed',
         detail: lastDetail || 'No tuning tuple held for 60 s.',
       };
-      status.keptMessage = 'No tuning tuple held for 60 s — restoring the pre-sweep settings; no profile saved.';
+      status.keptMessage = 'No tuning tuple held for 60 s - restoring the pre-sweep settings. No profile was saved.';
       status.message = status.keptMessage;
       fatalError = true;
       return false;
@@ -2659,7 +2659,7 @@ export async function runAutoOc(
       status.activeIndex = index;
       setStep(index, { state: 'soaking' });
       status.message = 'Retesting ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
-        + ' for ' + soakSeconds + ' s — the first window produced no artifact check.';
+        + ' for ' + soakSeconds + ' s - the first window produced no artifact check.';
       emit();
       // The pause only lets the previous run's native slot settle. The
       // retest's freshness comes from the NEW run's own counters (checked
@@ -2695,7 +2695,7 @@ export async function runAutoOc(
       status.activeIndex = index;
       setStage(stage, { state: 'running', winner: stagePlan.current ?? null, detail: null });
       setStep(index, { state: 'applying' });
-      status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '…';
+      status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '...';
       emit();
       const journalError = await writeJournal({
         phase: 'applying', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz,
@@ -2707,7 +2707,7 @@ export async function runAutoOc(
         winners[stage] = stagePlan.current;
         setStage(stage, {
           state: 'held', winner: stagePlan.current ?? null,
-          detail: 'Journal write failed; the live value was kept.',
+          detail: 'Journal write failed. The live value was kept.',
         });
         continue;
       }
@@ -2718,13 +2718,13 @@ export async function runAutoOc(
         status.failure = { stage, at: value, outcome: 'apply', detail };
         setStep(index, { state: 'failed', outcome: 'failed', detail });
         winners[stage] = stagePlan.current;
-        setStage(stage, { state: 'held', winner: stagePlan.current ?? null, detail: 'Apply failed; the live value was kept.' });
+        setStage(stage, { state: 'held', winner: stagePlan.current ?? null, detail: 'Apply failed. The live value was kept.' });
         continue;
       }
       setStep(index, { state: 'soaking' });
       const soakSeconds = Math.min(5, Math.max(1, Number(stagePlan.soakSeconds) || AUTO_OC_PL_VOLT_SOAK_SEC));
       status.message = 'Testing ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
-        + ' for ' + soakSeconds + ' s…';
+        + ' for ' + soakSeconds + ' s...';
       emit();
       await api.journal({ phase: 'soaking', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
       const first = await soak(soakSeconds, 'The ' + stageLabel(stage) + ' window');
@@ -2874,8 +2874,8 @@ export async function runAutoOc(
     setStage('vram', {
       state: 'skipped',
       winner: null,
-      detail: 'Not run — the device stopped reporting under ' + blamed
-        + ', so the sweep ended after the stock-core validation.',
+      detail: 'Not run - the device stopped reporting under ' + blamed
+        + '. The sweep ended after the stock-core validation.',
     });
     endedEarly = true;
   };
@@ -2930,7 +2930,7 @@ export async function runAutoOc(
     status.activeIndex = row;
     status.activeStage = 'core';
     setStep(row, { state: 'applying' });
-    status.message = 'Re-applying the verified VF curve…';
+    status.message = 'Re-applying the verified VF curve...';
     emit();
     try {
       if (!api.applyVerifiedCurve) throw new Error('This host cannot re-apply a verified VF curve.');
@@ -2943,7 +2943,7 @@ export async function runAutoOc(
       return true;
     }
     setStep(row, { state: 'soaking' });
-    status.message = 'Testing the last verified settings for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s…';
+    status.message = 'Testing the last verified settings for ' + AUTO_OC_FINAL_VALIDATION_SEC + ' s...';
     emit();
     let result: SoakWindowResult;
     try {
@@ -2980,7 +2980,7 @@ export async function runAutoOc(
       status.lastVerifiedMhz = value;
       status.validated = true;
       status.finalValidatedMhz = value;
-      status.keptMessage = 'The verified VF curve remains live; the host reported a benign condition (' + note + '). No profile was saved.';
+      status.keptMessage = 'The verified VF curve remains live. The host reported a benign condition (' + note + '). No profile was saved.';
       setStage('core', { state: 'passed', winner: value });
       finishRetestStages();
       return true;
@@ -3056,7 +3056,7 @@ export async function runAutoOc(
         const index = stepIndex(stage, value);
         status.activeIndex = index;
         setStep(index, { state: 'applying' });
-        status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '…';
+        status.message = 'Applying ' + stageLabel(stage) + ' ' + formatStageValue(stage, value) + '...';
         emit();
         const journalError = await writeJournal({
           phase: 'applying', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz,
@@ -3079,7 +3079,7 @@ export async function runAutoOc(
         }
         setStep(index, { state: 'soaking' });
         status.message = 'Testing ' + stageLabel(stage) + ' ' + formatStageValue(stage, value)
-          + ' for ' + stagePlan.soakSeconds + ' s…';
+          + ' for ' + stagePlan.soakSeconds + ' s...';
         emit();
         await api.journal({ phase: 'soaking', stage, target: value, lastVerifiedMhz: status.lastVerifiedMhz });
         const windowResult: CoreWindowResult | null = stage === 'core' && coreSessionId
@@ -3113,13 +3113,13 @@ export async function runAutoOc(
           }
           winner = corePassing[corePassing.length - 1];
           const detail = 'Device hang suspected at ' + blamed
-            + ' — the device stopped reporting under it' + hangFacts(carried) + '.';
+            + ' - the device stopped reporting under it' + hangFacts(carried) + '.';
           status.failure = { stage, at: blamedValue, outcome: 'workload-hung', detail };
           status.message = detail;
           setStep(blamedIndex, { state: 'failed', outcome: 'workload-hung', detail });
           setStep(index, {
             state: 'skipped',
-            detail: 'Not tested — the device stopped reporting under ' + blamed + '.',
+            detail: 'Not tested - the device stopped reporting under ' + blamed + '.',
           });
           stageFailed = true;
           emit();
@@ -3171,7 +3171,7 @@ export async function runAutoOc(
             });
             setStep(index, {
               state: 'skipped',
-              detail: 'Not tested — the WebView2 GPU/render process failed under '
+              detail: 'Not tested - the WebView2 GPU/render process failed under '
                 + stageLabel(stage) + ' ' + formatStageValue(stage, blamedValue) + '.',
             });
           } else {
@@ -3297,7 +3297,7 @@ export async function runAutoOc(
       if (stage === 'core') {
         if (corePassing.length === 0) {
           setStage(stage, { state: 'failed', winner });
-          status.message = 'No core step passed; no final stability test is possible.';
+          status.message = 'No core step passed. No final stability test is possible.';
           endedEarly = true;
           break;
         }
@@ -3387,12 +3387,12 @@ export async function runAutoOc(
         // the next stage (PL, voltage) or end the sweep (core).
         status.message = winner === null
           ? 'No verified ' + stageLabel(stage) + ' value to step back to.'
-          : 'Stepping back ' + stageLabel(stage) + ' to ' + formatStageValue(stage, winner) + '…';
+          : 'Stepping back ' + stageLabel(stage) + ' to ' + formatStageValue(stage, winner) + '...';
         emit();
         let stepBackDetail: string | null = null;
         let stepBackFailed = false;
         if (winner === null) {
-          stepBackDetail = 'The live ' + stageLabel(stage) + ' value is unknown; nothing was re-applied.';
+          stepBackDetail = 'The live ' + stageLabel(stage) + ' value is unknown. Nothing was re-applied.';
         } else {
           try {
             await api.journal({ phase: 'step-back', stage, target: winner, lastVerifiedMhz: status.lastVerifiedMhz });
@@ -3486,7 +3486,7 @@ export async function runAutoOc(
       status.cleanupPending = !status.journalCleared;
       status.message = (status.keptMessage ?? 'The verified VF curve held the 60 s validation and remains live.')
         + (status.journalCleared ? ''
-          : ' The recovery journal could not be cleared; the next boot may restore the pre-retest curve.');
+          : ' The recovery journal could not be cleared. The next boot may restore the pre-retest curve.');
       finalized = true;
       keptLive = true;
       emit();
@@ -3512,7 +3512,7 @@ export async function runAutoOc(
       emit();
     } else if (success) {
       status.phase = 'completed';
-      status.message = 'Verifying the applied profile…';
+      status.message = 'Verifying the applied profile...';
       emit();
       let mode: 'stock' | 'advanced' | null = null;
       try { mode = await api.setMode('advanced'); } catch { mode = null; }
@@ -3575,7 +3575,7 @@ export async function runAutoOc(
             : null,
         ) + (status.journalCleared
           ? ''
-          : ' The sweep journal could not be cleared; recovery may run on the next start.');
+          : ' The sweep journal could not be cleared. Recovery may run on the next start.');
         finalized = true;
         applied = true;
         keptLive = true;
@@ -3621,22 +3621,22 @@ export async function runAutoOc(
           ? 'The Auto Tuning profile stays active with the tuned settings'
           : 'The Auto Tuning profile stays active, but the tuned settings could not all be re-applied'
             + (reapplyDetail ? ' (' + reapplyDetail + ')' : ''))
-          + '; ' + reasons.join(' and ') + '. Deactivate the profile to return to the pre-sweep settings.'
+          + ': ' + reasons.join(' and ') + '. Deactivate the profile to return to the pre-sweep settings.'
           + (status.journalCleared
             ? ''
-            : ' The sweep journal was kept; recovery may run on the next start.');
+            : ' The sweep journal was kept. Recovery may run on the next start.');
         finalized = true;
         keptLive = true;
         emit();
       } else {
-        status.message = 'The Auto Tuning profile could not be activated; restoring the pre-sweep settings…';
+        status.message = 'The Auto Tuning profile could not be activated. Restoring the pre-sweep settings...';
         emit();
       }
     }
 
     if (!keptLive && !drainUncertain) {
       status.phase = 'restoring';
-      if (!finalized) status.message = 'Restoring the pre-sweep settings…';
+      if (!finalized) status.message = 'Restoring the pre-sweep settings...';
       emit();
       try {
         await api.journal({ phase: 'restoring', stage: null, target: null, lastVerifiedMhz: status.lastVerifiedMhz });
@@ -3662,7 +3662,7 @@ export async function runAutoOc(
       status.applied = false;
       if (success) {
         status.phase = 'failed';
-        status.message = 'The Auto Tuning profile was not activated; the pre-sweep settings were restored.';
+        status.message = 'The Auto Tuning profile was not activated. The pre-sweep settings were restored.';
         finalized = true;
       }
     }
@@ -3670,7 +3670,7 @@ export async function runAutoOc(
       status.restored = false;
       status.journalCleared = false;
       status.cleanupPending = true;
-      status.restoreError = 'The Stability session did not confirm it stopped; no restore write was attempted.';
+      status.restoreError = 'The Stability session did not confirm it stopped. No restore write was attempted.';
     }
 
     status.activeIndex = -1;
@@ -3685,33 +3685,33 @@ export async function runAutoOc(
           ? 'cancelled'
           : (aborted || endedEarly || fatalError || finalValidationFailed) ? 'failed' : 'completed';
       const restoreText = status.restored
-        ? 'the pre-sweep settings were restored.'
-        : 'the pre-sweep settings could NOT be verified as restored.';
+        ? 'The pre-sweep settings were restored.'
+        : 'The pre-sweep settings could NOT be verified as restored.';
       const terminalMessage = status.keptMessage ?? (cancelledByUser
-        ? 'Cancelled; ' + restoreText
+        ? 'Cancelled. ' + restoreText
         : hostUnverified
           ? 'Not verified ('
             + (status.failure
               ? stageLabel(status.failure.stage) + ' ' + formatStageValue(status.failure.stage, status.failure.at)
                 + ': ' + (String(status.failure.detail ?? '').replace(/^Unverified:\s*/i, '') || 'the host window was inconclusive')
               : 'the host window was inconclusive')
-            + '); ' + restoreText
+            + '). ' + restoreText
           : aborted
-            ? 'Aborted (' + (status.abortReason ?? 'safety event') + '); ' + restoreText
+            ? 'Aborted (' + (status.abortReason ?? 'safety event') + '). ' + restoreText
             : endedEarly && firstStepHangMhz !== null && status.validated
             ? 'Stopped: the device stopped reporting at '
               + stageLabel('core') + ' ' + formatStageValue('core', firstStepHangMhz)
               + '. Stock core was validated for ' + AUTO_OC_FINAL_VALIDATION_SEC
-              + ' s and ' + restoreText
+              + ' s. ' + restoreText
             : endedEarly || fatalError || finalValidationFailed
               ? 'Stopped (' + (status.failure
                 ? stageLabel(status.failure.stage) + ' ' + formatStageValue(status.failure.stage, status.failure.at)
                   + ': ' + (status.failure.outcome === 'session-start'
                     ? status.failure.detail
                     : status.failure.outcome)
-                : 'the sweep could not finish') + '); ' + restoreText
-              : (status.restored ? 'Sweep complete' : 'Sweep finished but the restore failed')
-                + heldSuffix(status) + '; ' + restoreText);
+                : 'the sweep could not finish') + '). ' + restoreText
+              : (status.restored ? 'Sweep complete.' : 'Sweep finished, but the restore failed.')
+                + heldSuffix(status) + ' ' + restoreText);
       // One append for EVERY terminal phase (cancel/fail/complete) on opted-in
       // runs; a 'none' request keeps the runner-owned copy unchanged.
       status.message = appendAutoOcRecovery(terminalMessage, options.onAbort, status.revert);

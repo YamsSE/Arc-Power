@@ -206,7 +206,7 @@ export const RECOVERY_COPY: Record<RecoveryActionKind, Omit<RecoveryAction, 'kin
   },
   both: {
     label: 'Deactivate Profile & Revert Settings',
-    help: 'Clears the active profile, then restores stock tuning. Saved profile kept.',
+    help: 'Clears the active profile, then restores stock tuning. The saved profile is kept.',
     confirm: 'This clears the active profile and resets tuning to defaults.',
   },
 };
@@ -218,9 +218,9 @@ export const RECOVERY_CONFIRM_LABEL: Record<RecoveryActionKind, string> = {
 };
 
 export const RECOVERY_BUSY_LABEL: Record<RecoveryActionKind, string> = {
-  deactivate: 'Deactivating…',
-  reset: 'Resetting…',
-  both: 'Reverting…',
+  deactivate: 'Deactivating...',
+  reset: 'Resetting...',
+  both: 'Reverting...',
 };
 
 /**
