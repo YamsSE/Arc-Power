@@ -12,10 +12,10 @@
   --mono:"Cascadia Mono",Consolas,"Courier New",monospace;
   --maxw:1120px; --gutter:24px;
   --shadow:0 18px 48px rgba(0,0,0,.45);
-  --shadow-hover:0 44px 110px rgba(0,0,0,.65);
+  --shadow-hover:0 52px 130px rgba(0,0,0,.68);
 }
 [data-theme="midnight"]{--bg:#0b1020;--elev:#111a33;--inset:#16203f;--panel:#070b16;--border:#24305a;--border-strong:#33427a;--text:#e6ebf7;--muted:#93a1c4;--dim:#8f9cbd;--accent:#6fd2ff;--accent-strong:#2ea8e8;--highlight:#a9e8ff;--on-accent:#081222;}
-[data-theme="light"]{--bg:#f2f4f8;--elev:#ffffff;--inset:#e7ebf2;--panel:#e9edf3;--border:#d4dae4;--border-strong:#b6bfce;--text:#232a36;--muted:#5b6575;--dim:#586476;--accent:#0869b8;--accent-strong:#0869b8;--highlight:#054a85;--on-accent:#ffffff;--ok:#0f766e;--warn:#b45309;--danger:#dc2626;--shadow:0 18px 48px rgba(15,23,42,.16);--shadow-hover:0 36px 90px rgba(15,23,42,.3);}
+[data-theme="light"]{--bg:#f2f4f8;--elev:#ffffff;--inset:#e7ebf2;--panel:#e9edf3;--border:#d4dae4;--border-strong:#b6bfce;--text:#232a36;--muted:#5b6575;--dim:#586476;--accent:#0869b8;--accent-strong:#0869b8;--highlight:#054a85;--on-accent:#ffffff;--ok:#0f766e;--warn:#b45309;--danger:#dc2626;--shadow:0 18px 48px rgba(15,23,42,.16);--shadow-hover:0 42px 104px rgba(15,23,42,.32);}
 [data-theme="red"]{--bg:#1a0d10;--elev:#241217;--inset:#32151b;--panel:#200e14;--border:#4a2029;--border-strong:#6b2a39;--text:#f6e7ea;--muted:#c098a1;--dim:#b8919b;--accent:#ff6b6b;--accent-strong:#e34352;--highlight:#ffb0a8;--on-accent:#24080d;}
 [data-theme="yellow"]{--bg:#1a1608;--elev:#26200c;--inset:#342b0d;--panel:#211b08;--border:#55450f;--border-strong:#7b6218;--text:#f8f0d6;--muted:#c7b87c;--dim:#bdaf7a;--accent:#ffd166;--accent-strong:#e3a928;--highlight:#ffe7a3;--on-accent:#261b04;}
 
@@ -70,18 +70,30 @@ ul{margin:0;padding:0;list-style:none}
 .tabs button[aria-selected="true"]{background:var(--accent);color:var(--on-accent)}
 .shot figure{margin:0;border:1px solid var(--border);border-radius:var(--r-card);overflow:hidden;background:var(--elev);box-shadow:var(--shadow)}
 .shot img{width:100%;height:auto;aspect-ratio:16/10;object-fit:cover;object-position:top left}
-/* hover/focus pop of the hero app preview (fine pointers only); scale and origin per width keep it inside the viewport */
+/* hover/focus pop of the hero app preview (fine pointers only); scale per width/height tier, right-top origin so growth goes left/down */
 @media (hover:hover) and (pointer:fine) and (min-width:768px){
   .shot figure{position:relative;transform-origin:center top;transition:transform .38s cubic-bezier(.22,.61,.36,1),box-shadow .38s cubic-bezier(.22,.61,.36,1)}
-  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-4px) scale(1.03);box-shadow:var(--shadow-hover),0 0 0 1px color-mix(in srgb,var(--accent) 60%,transparent),0 20px 64px color-mix(in srgb,var(--accent) 28%,transparent);z-index:30}
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.25);box-shadow:var(--shadow-hover),0 0 0 1px color-mix(in srgb,var(--accent) 65%,transparent),0 24px 72px color-mix(in srgb,var(--accent) 30%,transparent);z-index:30}
 }
 @media (hover:hover) and (pointer:fine) and (min-width:1024px){
-  .shot figure{transform-origin:93% top}
-  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.32)}
+  .shot figure{transform-origin:100% top}
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.45)}
+}
+@media (hover:hover) and (pointer:fine) and (min-width:1024px) and (min-height:800px){
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.55)}
 }
 @media (hover:hover) and (pointer:fine) and (min-width:1200px){
-  .shot figure{transform-origin:83% top}
+  .shot figure{transform-origin:100% top}
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.25)}
+}
+@media (hover:hover) and (pointer:fine) and (min-width:1200px) and (min-height:762px) and (max-height:799px){
   .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.45)}
+}
+@media (hover:hover) and (pointer:fine) and (min-width:1200px) and (min-height:800px) and (max-height:899px){
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.54)}
+}
+@media (hover:hover) and (pointer:fine) and (min-width:1200px) and (min-height:900px){
+  .shot figure:hover,.shot figure:focus-visible{transform:translateY(-8px) scale(1.82)}
 }
 
 /* ---------- sections ---------- */
