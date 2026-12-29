@@ -104,7 +104,7 @@ export function formatSessionSummary(session: GameSession | null | undefined): G
   let fps = '—';
   if (mean !== null) {
     fps = `${Math.round(mean)} avg`;
-    if (min !== null && max !== null) fps += ` · ${Math.round(min)}–${Math.round(max)}`;
+    if (min !== null && max !== null) fps += ` · ${Math.round(min)}-${Math.round(max)}`;
   }
   const lowValue = finiteNumber(session?.sampledLow1Pct);
   return {

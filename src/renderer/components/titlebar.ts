@@ -104,7 +104,7 @@ async function handleUpdateClick(): Promise<void> {
           // result. Users can retry later without restarting the app; confirm
           // that the check succeeded so this doesn't look like a dead button.
           setUpdateBtn('idle');
-          toast('info', 'No newer release available', 'There is no published version newer than this build.');
+          toast('info', 'No newer release available', 'No published version is newer than this build.');
         }
       } catch {
         setUpdateBtn('error');

@@ -152,7 +152,7 @@ const EMPTY_RECORDING_STATUS: RecordingEngineState = {
   running: false,
   mode: null,
   startedAt: null,
-  error: 'Capture engine idle until recording is requested',
+  error: 'Capture engine is idle until you start recording.',
   encoders: [],
   audioInputs: [],
   audioOutputs: [],
@@ -181,7 +181,7 @@ let streamQuickStatus: StreamStatus = { state: 'disconnected', connected: false 
 let streamQuickScenes: StreamScene[] = [];
 let streamQuickSceneId: string | null = null;
 let streamQuickBusy = false;
-const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
+const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine is idle until you start recording.';
 
 function recordingQuickActionAvailable(): boolean {
   return recordingQuickStatus.available === true
@@ -693,7 +693,7 @@ async function renderTuning(): Promise<void> {
     if (selected?.deviceKey) {
       void api.deviceSelectionRequest(selected.deviceKey);
     } else {
-      toast('warn', 'GPU selection unavailable', 'This GPU has no stable identity and cannot be selected safely.');
+      toast('warn', 'GPU selection unavailable', 'This GPU has no stable identity, so it cannot be selected safely.');
     }
   });
   const tuningHeading = pageHero({
@@ -701,7 +701,7 @@ async function renderTuning(): Promise<void> {
     heroClass: 'adv-view-heading arc-page-hero',
     kicker: 'SYSTEM CONTROL',
     title: 'Tuning Controls',
-    subtitle: 'Only controls and ranges supported by this GPU are shown.',
+    subtitle: 'You only see the controls and ranges this GPU supports.',
     subtitleTitle: null,
     trailing: deviceSelect,
   });
@@ -712,7 +712,7 @@ async function renderTuning(): Promise<void> {
     return;
   }
   if (!caps || !state) {
-    view.append(tuningHeading, el('p', { class: 'page-subtitle', text: 'Loading device capabilities…' }));
+    view.append(tuningHeading, el('p', { class: 'page-subtitle', text: 'Loading device capabilities...' }));
     contentEl.append(view);
     return;
   }
@@ -798,7 +798,7 @@ async function renderTuning(): Promise<void> {
           try {
             await api.advancedModeAcceptedSet();
           } catch {
-            toast('warn', 'Advanced OC Mode', 'The confirmation could not be saved - it will be asked again.');
+            toast('warn', 'Advanced OC Mode', 'Could not save the confirmation - you will be asked again.');
           }
         }
       }
@@ -827,7 +827,7 @@ async function renderTuning(): Promise<void> {
         state: freshState,
       });
       if (appliedMode === 'advanced') {
-        toast('info', 'Advanced OC Mode enabled', 'Extended power/temperature limits are now available.');
+        toast('info', 'Advanced OC Mode enabled', 'You can now use extended power and temperature limits.');
       } else {
         toast('info', 'Advanced OC Mode disabled', 'Only Intel-standard limits are available.');
       }
@@ -891,7 +891,7 @@ async function renderTuning(): Promise<void> {
     applying = busy;
     if (tuningApplyBtn) {
       tuningApplyBtn.disabled = busy;
-      tuningApplyBtn.textContent = busy ? 'Applying…' : 'Apply';
+      tuningApplyBtn.textContent = busy ? 'Applying...' : 'Apply';
     }
   };
 
@@ -934,7 +934,7 @@ async function renderTuning(): Promise<void> {
     // Keep the established text node for the panel's verification contract;
     // the editable input is the visible control.
     const valueNode = el('span', { class: 'oc-value', text: formatValue(visibleValue(), display.units, display.decimals), 'aria-hidden': 'true' });
-    const rangeNode = el('span', { class: 'oc-range', text: `${visibleNumber(displayRange.min)} – ${visibleNumber(displayRange.max)} ${display.units}` });
+    const rangeNode = el('span', { class: 'oc-range', text: `${visibleNumber(displayRange.min)}-${visibleNumber(displayRange.max)} ${display.units}` });
     const fill = el('div', { class: 'oc-track-fill' });
     fill.style.width = `${normalizedPosition(visibleValue(), displayRange) * 100}%`;
     const slider = el('input', {
@@ -1050,18 +1050,18 @@ async function renderTuning(): Promise<void> {
       settings = buildScalarSettings(values, { hiddenNegativeControls });
     }
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Apply aborted', 'The settings payload failed validation - this is a bug.');
+      toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
       return;
     }
     // M2C-C: a non-elevated product app delegates to the elevated
     // self-worker - explain BEFORE the prompt (the workerApply pattern).
     if (live.workerApply && !live.elevated && panelIdentityMatches(deviceId, deviceKey, generation)) {
-      toast('info', 'Administrator approval needed', 'Administrator approval is needed to apply GPU settings.');
+      toast('info', 'Administrator approval needed', 'You need administrator approval to apply GPU settings.');
     }
     const decision = await ensureWaiver(deviceId, live.caps?.waiverAccepted === true, caps.deviceName || 'this GPU', live.caps?.overclockingSupported !== false, selectedDevice);
     if (!panelIdentityMatches(deviceId, deviceKey, generation)) return;
     if (decision === 'cancelled') {
-      toast('info', 'Apply cancelled', 'The warranty waiver must be accepted before overclocking.');
+      toast('info', 'Apply cancelled', 'Accept the warranty waiver before overclocking.');
       return;
     }
     {
@@ -1350,7 +1350,7 @@ function migrateLegacyRecordingQuickEncoderSelection(): void {
       recordingQuickSettings = { ...recordingQuickSettings, encoderId: originalId };
       recordingQuickDraft = cloneRecordingSettings(recordingQuickSettings);
     }
-    toast('error', 'Recording settings', `The dedicated encoder selection could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+    toast('error', 'Recording settings', `Could not save the dedicated encoder selection: ${err instanceof Error ? err.message : String(err)}`);
   }).finally(() => {
     if (recordingQuickEncoderMigrationId === normalized) recordingQuickEncoderMigrationId = null;
     if (activeTab === 'recording') renderRecording();
@@ -1475,7 +1475,7 @@ async function runRecordingQuickAction(action: 'record' | 'replay' | 'stop-video
       recordingQuickStatus = normalizeRecordingQuickStatus(await api.recordingStop('replay'));
     } else {
       await api.recordingClipSave({ headDurationMs: (recordingQuickSettings.replayLengthSec || 30) * 1000 });
-      toast('success', 'Instant Replay saved', 'The latest moments were saved to your recording folder.');
+      toast('success', 'Instant Replay saved', 'Saved the latest moments to your recording folder.');
     }
   } catch (err) {
     toast('error', 'Recording action failed', err instanceof Error ? err.message : String(err));
@@ -1520,13 +1520,13 @@ function renderRecordingQuickActions(): HTMLElement {
     ]),
     el('p', { class: 'adv-recording-panel-note', text: recordingQuickSettings
       ? `${recordingQuickSettings.replayLengthSec}-second Instant Replay window · ${recordingQuickActionAvailable() ? 'ready when started' : 'runtime unavailable'}`
-      : 'Loading recording profile…' }),
+      : 'Loading recording profile...' }),
     el('div', { class: 'adv-recording-actions' }, [
       recordingQuickButton(video ? 'Stop Recording' : 'Record', () => void runRecordingQuickAction(video ? 'stop-video' : 'record'), `btn ${video ? 'btn-recording-stop' : 'btn-primary'}`, !recordingQuickActionAvailable() || recordingQuickActionBusy || (!video && disabled)),
       recordingQuickButton(replay ? 'Stop Instant Replay' : 'Start Instant Replay', () => void runRecordingQuickAction(replay ? 'stop-replay' : 'replay'), `btn ${replay ? 'btn-recording-stop' : 'btn-secondary'}`, !recordingQuickActionAvailable() || recordingQuickActionBusy || (!replay && disabled)),
-      recordingQuickButton(instantReplaySaving ? 'Saving Instant Replay…' : 'Save Instant Replay', () => void runRecordingQuickAction('save-instant-replay'), 'btn btn-secondary', !recordingQuickStatus.available || recordingQuickActionBusy || !replay || instantReplaySaving),
+      recordingQuickButton(instantReplaySaving ? 'Saving Instant Replay...' : 'Save Instant Replay', () => void runRecordingQuickAction('save-instant-replay'), 'btn btn-secondary', !recordingQuickStatus.available || recordingQuickActionBusy || !replay || instantReplaySaving),
     ]),
-    instantReplaySaving ? el('p', { class: 'adv-recording-warning', text: 'Instant Replay is being saved…' }) : null,
+    instantReplaySaving ? el('p', { class: 'adv-recording-warning', text: 'Instant Replay is being saved...' }) : null,
     recordingQuickStatus.error && recordingQuickStatus.available
       ? el('p', { class: 'adv-recording-error', text: recordingQuickStatus.error })
       : null,
@@ -1538,7 +1538,7 @@ function renderRecordingQuickActions(): HTMLElement {
 
 function renderRecordingQuickSettings(): HTMLElement {
   const working = recordingQuickDraft ?? recordingQuickSettings;
-  if (!working) return el('p', { class: 'adv-recording-loading', text: recordingQuickError ?? 'Loading recording settings…' });
+  if (!working) return el('p', { class: 'adv-recording-loading', text: recordingQuickError ?? 'Loading recording settings...' });
   const bitrateRange = recordingBitrateRange(working.resolution);
   const fps = recordingQuickSelect(String(working.fps), recordingFpsOptions(working.fps), (value) => {
     recordingQuickPatch({ fps: clampRecordingFps(Number(value)) });
@@ -1618,7 +1618,7 @@ function renderRecordingQuickSettings(): HTMLElement {
     input.addEventListener('change', () => onChange(input.checked));
     return el('label', { class: 'adv-recording-check' }, [input, el('span', { text: label })]);
   };
-  const saveButton = recordingQuickButton(recordingQuickApplying ? 'Applying…' : 'Apply settings', () => void applyRecordingQuickSettings(), 'btn btn-primary btn-sm', recordingQuickApplying || !recordingQuickDirty);
+  const saveButton = recordingQuickButton(recordingQuickApplying ? 'Applying...' : 'Apply settings', () => void applyRecordingQuickSettings(), 'btn btn-primary btn-sm', recordingQuickApplying || !recordingQuickDirty);
   saveButton.hidden = !recordingQuickDirty && !recordingQuickApplying;
   return el('div', { class: 'adv-recording-settings-stack' }, [
     el('section', { class: 'adv-recording-panel' }, [
@@ -1638,7 +1638,7 @@ function renderRecordingQuickSettings(): HTMLElement {
       el('div', { class: 'adv-recording-panel-heading adv-recording-panel-heading-compact' }, [
         el('div', {}, [el('span', { class: 'adv-recording-eyebrow', text: 'Instant Replay window' }), el('h2', { class: 'adv-recording-panel-title', text: 'Clip window' })]),
       ]),
-      recordingQuickField('Seconds to keep', replayLength, 'Used when Save Instant Replay is pressed.'),
+      recordingQuickField('Seconds to keep', replayLength, 'Used when you press Save Instant Replay.'),
     ]),
     el('section', { class: 'adv-recording-panel' }, [
       el('div', { class: 'adv-recording-panel-heading adv-recording-panel-heading-compact' }, [
@@ -1698,7 +1698,7 @@ function renderStreamMode(): HTMLElement {
       el('span', { class: `adv-recording-status-dot${streaming ? ' is-live' : ''}`, 'aria-hidden': 'true' }),
     ]),
     el('div', { class: 'adv-stream-controls' }, [host, port, password, inputId, connect, scene, stream, mute, duck]),
-    streamQuickStatus.error ? el('p', { class: 'adv-recording-error', text: streamQuickStatus.error }) : el('p', { class: 'adv-recording-panel-note', text: 'OBS WebSocket is optional; Arc Power stays honest when OBS is unavailable.' }),
+    streamQuickStatus.error ? el('p', { class: 'adv-recording-error', text: streamQuickStatus.error }) : el('p', { class: 'adv-recording-panel-note', text: 'OBS WebSocket is optional. Arc Power tells you when OBS is unavailable.' }),
   ]);
 }
 
@@ -1729,7 +1729,7 @@ function renderRecording(): void {
     return;
   }
   if (recordingQuickLoading || !recordingQuickInitialized) {
-    view.append(el('p', { class: 'page-subtitle', text: recordingQuickError ?? 'Loading recording settings…' }));
+    view.append(el('p', { class: 'page-subtitle', text: recordingQuickError ?? 'Loading recording settings...' }));
     contentEl.append(view);
     if (!recordingQuickLoading && !recordingQuickInitialized) void loadRecordingQuick();
     return;
@@ -1988,8 +1988,8 @@ function renderGraphicsCards(view: HTMLElement): void {
       el('p', {
         class: 'card-note',
         text: state.frameLimitSource === 'rtss'
-          ? 'RTSS frame limiter active; Intel driver fallback is automatic.'
-          : 'Intel driver frame limiter active; RTSS is unavailable.',
+          ? 'RTSS frame limiter is active. Intel driver fallback is automatic.'
+          : 'Intel driver frame limiter is active. RTSS is unavailable.',
       }),
       el('div', { class: 'graphics-fps-row' }, [
         el('div', { class: 'graphics-control' }, [toggle]),
@@ -2048,7 +2048,7 @@ function renderGraphicsCards(view: HTMLElement): void {
         : {})
       : buildGraphicsSettings(graphicsDraft, graphicsState, graphicsApplied);
     if (!validateGraphicsSettings(payload)) {
-      toast('error', 'Apply aborted', 'The graphics payload failed validation - this is a bug.');
+      toast('error', 'Apply aborted', 'Graphics settings failed validation - this is a bug.');
       return;
     }
     if (Object.keys(payload).length === 0) {
@@ -2057,12 +2057,12 @@ function renderGraphicsCards(view: HTMLElement): void {
     }
     // The DEDICATED graphics path - NO OC waiver anywhere.
     if (live.workerApply && !live.elevated && panelIdentityMatches(deviceId, deviceKey, generation)) {
-      toast('info', 'Administrator approval needed', 'Administrator approval is needed to apply GPU settings.');
+      toast('info', 'Administrator approval needed', 'You need administrator approval to apply GPU settings.');
     }
     graphicsApplying = true;
     if (graphicsApplyBtn) {
       graphicsApplyBtn.disabled = true;
-      graphicsApplyBtn.textContent = 'Applying…';
+      graphicsApplyBtn.textContent = 'Applying...';
     }
     try {
       const out = await api.graphicsApply(deviceId, payload, deviceKey ?? undefined);
