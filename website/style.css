@@ -12,9 +12,10 @@
   --mono:"Cascadia Mono",Consolas,"Courier New",monospace;
   --maxw:1120px; --gutter:24px;
   --shadow:0 18px 48px rgba(0,0,0,.45);
+  --shadow-hover:0 26px 60px rgba(0,0,0,.55);
 }
 [data-theme="midnight"]{--bg:#0b1020;--elev:#111a33;--inset:#16203f;--panel:#070b16;--border:#24305a;--border-strong:#33427a;--text:#e6ebf7;--muted:#93a1c4;--dim:#8f9cbd;--accent:#6fd2ff;--accent-strong:#2ea8e8;--highlight:#a9e8ff;--on-accent:#081222;}
-[data-theme="light"]{--bg:#f2f4f8;--elev:#ffffff;--inset:#e7ebf2;--panel:#e9edf3;--border:#d4dae4;--border-strong:#b6bfce;--text:#232a36;--muted:#5b6575;--dim:#586476;--accent:#0869b8;--accent-strong:#0869b8;--highlight:#054a85;--on-accent:#ffffff;--ok:#0f766e;--warn:#b45309;--danger:#dc2626;--shadow:0 18px 48px rgba(15,23,42,.16);}
+[data-theme="light"]{--bg:#f2f4f8;--elev:#ffffff;--inset:#e7ebf2;--panel:#e9edf3;--border:#d4dae4;--border-strong:#b6bfce;--text:#232a36;--muted:#5b6575;--dim:#586476;--accent:#0869b8;--accent-strong:#0869b8;--highlight:#054a85;--on-accent:#ffffff;--ok:#0f766e;--warn:#b45309;--danger:#dc2626;--shadow:0 18px 48px rgba(15,23,42,.16);--shadow-hover:0 22px 50px rgba(15,23,42,.22);}
 [data-theme="red"]{--bg:#1a0d10;--elev:#241217;--inset:#32151b;--panel:#200e14;--border:#4a2029;--border-strong:#6b2a39;--text:#f6e7ea;--muted:#c098a1;--dim:#b8919b;--accent:#ff6b6b;--accent-strong:#e34352;--highlight:#ffb0a8;--on-accent:#24080d;}
 [data-theme="yellow"]{--bg:#1a1608;--elev:#26200c;--inset:#342b0d;--panel:#211b08;--border:#55450f;--border-strong:#7b6218;--text:#f8f0d6;--muted:#c7b87c;--dim:#bdaf7a;--accent:#ffd166;--accent-strong:#e3a928;--highlight:#ffe7a3;--on-accent:#261b04;}
 
@@ -69,6 +70,11 @@ ul{margin:0;padding:0;list-style:none}
 .tabs button[aria-selected="true"]{background:var(--accent);color:var(--on-accent)}
 .shot figure{margin:0;border:1px solid var(--border);border-radius:var(--r-card);overflow:hidden;background:var(--elev);box-shadow:var(--shadow)}
 .shot img{width:100%;height:auto;aspect-ratio:16/10;object-fit:cover;object-position:top left}
+/* subtle hover/focus enlargement of the hero app preview (fine pointers only) */
+@media (hover:hover) and (pointer:fine) and (min-width:641px){
+  .shot figure{position:relative;transform-origin:center center;transition:transform .35s cubic-bezier(.22,.61,.36,1),box-shadow .35s cubic-bezier(.22,.61,.36,1)}
+  .shot figure:hover,.shot figure:focus-visible{transform:scale(1.035) translateY(-3px);box-shadow:var(--shadow-hover),0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent),0 12px 36px color-mix(in srgb,var(--accent) 18%,transparent);z-index:2}
+}
 
 /* ---------- sections ---------- */
 .section{padding:56px 0 0}
@@ -187,4 +193,5 @@ footer{margin-top:72px;border-top:1px solid var(--border);background:var(--panel
 }
 @media (prefers-reduced-motion:reduce){
   *{transition:none !important;scroll-behavior:auto !important}
+  .shot figure:hover,.shot figure:focus-visible{transform:none !important}
 }
