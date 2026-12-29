@@ -795,7 +795,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
     const selectedDevice = live.devices.find((device) => device.id === deviceId) ?? null;
     const settings = buildFanSettings(editor.mode, editor.points, editor.fixedPct);
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Apply aborted', 'The settings payload failed validation. This is a bug.');
+      toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
       return;
     }
     // M17 (B50-class): on OC-locked devices there is no waiver to accept -

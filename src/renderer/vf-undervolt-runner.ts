@@ -1833,9 +1833,9 @@ export async function runVfUndervolt(
     status.limitFound = stoppedByLimit;
     const failedCandidate = stoppedByLimit ? candidates[passing.length] : null;
     status.winnerNote = stoppedByLimit
-      ? 'Deepest tested: ' + passing.length + ' candidates; limit found at −'
+      ? 'Deepest tested: ' + passing.length + ' candidates. Limit found at -'
         + (failedCandidate?.targetMv ?? '') + ' mV.'
-      : 'Deepest tested: ' + passing.length + ' candidates; the walk bound was reached.';
+      : 'Deepest tested: ' + passing.length + ' candidates. The walk bound was reached.';
     for (let index = candidateRow; index < baselineRows + VF_UNDERVOLT_MAX_CANDIDATES; index += 1) {
       if (status.rows[index]?.state === 'pending') {
         rowState(index, { state: 'skipped', detail: 'No further rung below the anchor.' });
@@ -2859,8 +2859,8 @@ export async function runVfUndervolt(
         : 'failed';
       if (cancelled) {
         status.message = status.restored
-          ? 'Cancelled; the pre-sweep settings were restored.'
-          : 'Cancelled; the pre-sweep settings could not be verified as restored - use Reset in the recovery card.';
+          ? 'Cancelled. The pre-sweep settings were restored.'
+          : 'Cancelled. The pre-sweep settings could not be verified as restored - use Reset in the recovery card.';
       }
       else if (!status.message || status.message === 'Restoring the pre-sweep settings...') {
         status.message = status.fatal ?? 'Undervolt stopped; the pre-sweep settings were restored.';

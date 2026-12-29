@@ -160,7 +160,7 @@ const CONTROL_ORDER = ['gpuFreqOffsetMhz', 'vramFreqOffsetGts', 'gpuVoltOffsetV'
 
 // M2C-C first-apply elevation explanation: shown right before the UAC prompt
 // (a short toast - the prompt itself is the OS's, this explains why).
-export const ELEVATION_TOAST_TEXT = 'Administrator approval is needed to apply GPU settings.';
+export const ELEVATION_TOAST_TEXT = 'You need administrator approval to apply GPU settings.';
 export const ELEVATION_CANCELED_TEXT = 'Apply requires administrator approval.';
 
 // ---------------------------------------------------------------------------
@@ -479,7 +479,7 @@ function controlRangeText(key: string, range: RangeInfo, deviceName: string): st
     const precision = Math.min(6, Math.max(3, display.decimals));
     return value.toFixed(precision).replace(/\.?0+$/, '');
   };
-  return `${number(visible.min)}-${number(visible.max)} ${display.units} · step ${number(visible.step)}`;
+  return `${number(visible.min)} to ${number(visible.max)} ${display.units} · step ${number(visible.step)}`;
 }
 
 function resetPageState(state: DeviceState, caps: Capabilities) {
@@ -2758,7 +2758,7 @@ export const tuningPage: Page = {
               return;
             }
             if (decision === 'cancelled') {
-              toast('info', 'Apply cancelled', 'The warranty waiver must be accepted before overclocking.');
+              toast('info', 'Apply cancelled', 'Accept the warranty waiver before overclocking.');
               return;
             }
             {
@@ -3337,7 +3337,7 @@ export const tuningPage: Page = {
           try {
             await api.advancedModeAcceptedSet();
           } catch {
-            toast('warn', 'Advanced OC Mode', 'The confirmation could not be saved - it will be asked again.');
+            toast('warn', 'Advanced OC Mode', 'Could not save the confirmation - you will be asked again.');
           }
         }
       }
@@ -3359,7 +3359,7 @@ export const tuningPage: Page = {
           || currentDevice?.deviceKey !== deviceKey) return;
         ctx.store.set({ ocMode: setResult.ocMode ?? freshCaps.ocMode ?? mode, caps: freshCaps, state: freshState });
         if (mode === 'advanced') {
-          toast('info', 'Advanced OC Mode enabled', 'Extended power/temperature limits are now available.');
+          toast('info', 'Advanced OC Mode enabled', 'You can now use extended power and temperature limits.');
         } else {
           toast('info', 'Advanced OC Mode disabled', 'Only Intel-standard limits are available.');
         }
@@ -3456,7 +3456,7 @@ export const tuningPage: Page = {
           if (!capture) return;
           const { settings, gpu: currentGpu } = capture;
           if (!validateSettingsPayload(settings)) {
-            toast('error', 'Could not save profile', 'The settings payload failed validation - this is a bug.');
+            toast('error', 'Could not save profile', 'Settings failed validation - this is a bug.');
             return;
           }
           try {
@@ -3721,7 +3721,7 @@ export const tuningPage: Page = {
         headingCopyClass: 'tuning-section-heading-copy',
         chevronClass: 'tuning-section-chevron',
         title: { text: 'Tuning Controls', className: 'card-title tuning-section-title', wrapText: true },
-        trailing: { text: 'Only controls and ranges supported by this GPU are shown.', className: 'tuning-control-description' },
+        trailing: { text: 'You only see the controls and ranges this GPU supports.', className: 'tuning-control-description' },
         describedBy: autoOcNote && !autoOcNote.hidden ? AUTO_OC_ENTRY_NOTE_ID : null,
         onToggle: () => {
           tuningControlsCollapsedState = !tuningControlsCollapsedState;
@@ -3959,7 +3959,7 @@ export const tuningPage: Page = {
         settings, 'bounded', vfCurveNativeApplyDraft !== null,
       );
       if (!validateSettingsPayload(settings)) {
-        toast('error', 'Apply aborted', 'The settings payload failed validation - this is a bug.');
+        toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
         return;
       }
       const requestedKeys = Object.keys(settings)
@@ -4014,7 +4014,7 @@ export const tuningPage: Page = {
         // reindexed id) must not receive this write's result.
         if (!applyContextIsCurrent() || !targetStillFocused(ctx.store.get(), deviceId, requestedDeviceKey ?? '')) return;
         if (decision === 'cancelled') {
-          toast('info', 'Apply cancelled', 'The warranty waiver must be accepted before overclocking.');
+          toast('info', 'Apply cancelled', 'Accept the warranty waiver before overclocking.');
           return;
         }
         // M4-A: an in-page acceptance patches the store caps IMMEDIATELY (not

@@ -1936,7 +1936,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
             },
           }));
           modeContent.append(
-            el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it; click to edit fan speed or temperature. Drag points or use Add/Remove and presets.' }),
+            el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it. Click a point to edit fan speed or temperature.' }),
             stage,
             el('div', { class: 'fan-axis' }, [
               el('span', { text: `${domain.minT} °C` }),
@@ -2317,7 +2317,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (!capture) return;
     const { settings, gpu: currentGpu } = capture;
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Could not save profile', 'The settings failed validation - this is a bug.');
+      toast('error', 'Could not save profile', 'Settings failed validation - this is a bug.');
       return;
     }
     try {
@@ -2340,7 +2340,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (!capture) return;
     const settings = capture.settings;
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Could not save profile', 'The settings failed validation - this is a bug.');
+      toast('error', 'Could not save profile', 'Settings failed validation - this is a bug.');
       return;
     }
     try {
@@ -2426,7 +2426,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // administrator access; retain the workerApply path for development and
       // legacy non-elevated sessions.
       if (ctx.store.get().workerApply && !ctx.store.get().elevated) {
-        toast('info', 'Administrator approval needed', 'Administrator approval is needed to apply GPU settings.');
+        toast('info', 'Administrator approval needed', 'You need administrator approval to apply GPU settings.');
       }
 
       let appliedResponse: Awaited<ReturnType<typeof api.applySettings>> | null = null;
