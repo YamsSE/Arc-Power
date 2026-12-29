@@ -21,11 +21,11 @@ import {
 
 const MOCK_LABEL = 'MOCK \u2014 headless Edge preview fixture backend (not WebView2/native proof)';
 const EXPECTED_OS_TEXT = 'PCIe 4.0 x8';
-const EXPECTED_OS_TOOLTIP = 'Current: PCIe 4.0 x8. Last system-info snapshot; the link may downtrain at idle and is not polled live.';
+const EXPECTED_OS_TOOLTIP = 'Current: PCIe 4.0 x8. From the last system-info snapshot. The link may downtrain at idle and is not polled live.';
 const EXPECTED_X16_TEXT = 'PCIe 4.0 x16';
-const EXPECTED_X16_TOOLTIP = 'Current: PCIe 4.0 x16. Last system-info snapshot; the link may downtrain at idle and is not polled live.';
+const EXPECTED_X16_TOOLTIP = 'Current: PCIe 4.0 x16. From the last system-info snapshot. The link may downtrain at idle and is not polled live.';
 const EXPECTED_DRIVER_TEXT = 'PCIe 3.0 x8';
-const EXPECTED_DRIVER_TOOLTIP = 'Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot; not polled live.';
+const EXPECTED_DRIVER_TOOLTIP = 'Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot. It is not polled live.';
 const EXPECTED_UNKNOWN_TEXT = 'PCIe -';
 // Gen1 is allowed in this existing unknown reason, not in the visible pill label.
 const EXPECTED_UNKNOWN_TOOLTIP = 'The reported PCIe link is an unconfirmed Gen1 x1 and was not shown.';
