@@ -31,10 +31,10 @@ export function autoOcPassMark(state: string, health: AutoOcPassHealth = {}): Au
     return { state: 'neutral', glyph: '—', title: 'Waiting for a verdict' };
   }
   if (normalized === 'skipped') {
-    return { state: 'neutral', glyph: '—', title: 'Skipped — no step was needed' };
+    return { state: 'neutral', glyph: '—', title: 'Skipped - no step was needed' };
   }
   if (normalized === 'applied') {
-    return { state: 'neutral', glyph: '—', title: 'Applied — awaiting the validation window' };
+    return { state: 'neutral', glyph: '—', title: 'Applied - waiting for the validation window' };
   }
   const temperature = Number(health.tempC);
   const unhealthy = Number(health.wheaCount ?? 0) > 0
@@ -43,13 +43,13 @@ export function autoOcPassMark(state: string, health: AutoOcPassHealth = {}): Au
     || Number(health.thresholdBreaches ?? 0) > 0
     || (Number.isFinite(temperature) && temperature > AUTO_OC_ABORT_TEMP_C);
   if (normalized === 'passed' && !unhealthy) {
-    return { state: 'pass', glyph: '✓', title: 'Passed — clean health' };
+    return { state: 'pass', glyph: '✓', title: 'Passed - clean health' };
   }
   if (normalized === 'passed' && unhealthy) {
-    return { state: 'fail', glyph: '✗', title: 'Failed — hardware health event' };
+    return { state: 'fail', glyph: '✗', title: 'Failed - hardware health event' };
   }
   if (normalized === 'failed' || normalized === 'held') {
-    return { state: 'fail', glyph: '✗', title: 'Failed — step backed out' };
+    return { state: 'fail', glyph: '✗', title: 'Failed - step backed out' };
   }
   return { state: 'neutral', glyph: '—', title: 'Waiting for a verdict' };
 }

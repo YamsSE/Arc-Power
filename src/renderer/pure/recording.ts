@@ -19,13 +19,13 @@ export const RECORDING_MOCK_UNAVAILABLE_DETAIL = 'Recordings need the native rec
 export const RECORDING_MOCK_MEDIA_MESSAGE = 'Media playback is unavailable in mock mode';
 
 export const RECORDING_BITRATE_RANGES = {
-  default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000–8,000 Kbps' },
-  '480p': { min: 1500, max: 2500, step: 100, default: 2000, label: '1,500–2,500 Kbps' },
-  '720p': { min: 2500, max: 5000, step: 100, default: 3500, label: '2,500–5,000 Kbps' },
-  '900p': { min: 3500, max: 7000, step: 100, default: 5000, label: '3,500–7,000 Kbps' },
-  '1080p': { min: 4000, max: 8000, step: 100, default: 6000, label: '4,000–8,000 Kbps' },
-  '1440p': { min: 8000, max: 12000, step: 100, default: 10000, label: '8,000–12,000 Kbps' },
-  '4k': { min: 15000, max: 50000, step: 500, default: 20000, label: '15,000–25,000+ Kbps' },
+  default: { min: 4000, max: 8000, step: 100, default: 8000, label: '4,000-8,000 Kbps' },
+  '480p': { min: 1500, max: 2500, step: 100, default: 2000, label: '1,500-2,500 Kbps' },
+  '720p': { min: 2500, max: 5000, step: 100, default: 3500, label: '2,500-5,000 Kbps' },
+  '900p': { min: 3500, max: 7000, step: 100, default: 5000, label: '3,500-7,000 Kbps' },
+  '1080p': { min: 4000, max: 8000, step: 100, default: 6000, label: '4,000-8,000 Kbps' },
+  '1440p': { min: 8000, max: 12000, step: 100, default: 10000, label: '8,000-12,000 Kbps' },
+  '4k': { min: 15000, max: 50000, step: 500, default: 20000, label: '15,000-25,000+ Kbps' },
 } as const;
 
 export function recordingBitrateRange(resolution: string) {

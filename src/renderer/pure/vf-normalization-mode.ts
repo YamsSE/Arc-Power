@@ -19,12 +19,12 @@ export const VF_NORMALIZATION_ADAPTIVE_SUBTITLE = 'Minor downward normalization'
 
 export function vfNormalizationHelpText(mode: VfNormalizationMode): string {
   if (mode === 'adaptive') {
-    return 'Adaptive: on edited points the effective frequency may be up to 10 MHz below the requested frequency \u2014 for an overclock request of +50 MHz the effective may be +40 MHz, and for an underclock request of -50 MHz it may be -60 MHz. It is never above the requested frequency, and untouched points are unchanged.';
+    return 'Adaptive: on edited points the effective frequency may be up to 10 MHz below the requested frequency. For an overclock request of +50 MHz the effective may be +40 MHz, and for an underclock request of -50 MHz it may be -60 MHz. It is never above the requested frequency, and untouched points are unchanged.';
   }
   if (mode === 'strict') {
     return 'Strict: every point must match the requested frequency and relative voltage exactly.';
   }
-  return 'Bounded (default): the driver may normalize a point by up to 10 MHz or 1 mV; the verified effective curve is then adopted as your clean draft.';
+  return 'Bounded (default): the driver may normalize a point by up to 10 MHz or 1 mV. The verified effective curve is then adopted as your clean draft.';
 }
 
 export function shouldPassVfAdaptiveNormalization(

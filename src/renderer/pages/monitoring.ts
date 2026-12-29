@@ -313,7 +313,7 @@ function metricNode(
   if (seriesId && mon) {
     // One compact "12 - 98 %" line instead of two labelled readouts; the unit
     // stays live because it reads the same unit node the value line updates.
-    const rangeLine = el('span', { class: 'telemetry-graph-range-line', text: '—' });
+    const rangeLine = el('span', { class: 'telemetry-graph-range-line', text: '-' });
     mon.rangeNodes.set(seriesId, { line: rangeLine, unit: unitNode });
     graph.append(el('div', { class: 'telemetry-graph-range', 'aria-label': `${label} graph range` }, [rangeLine]));
   }
@@ -649,7 +649,7 @@ export const monitoringPage: Page = {
     const heroLabel = el('span', { class: 'arc-hero-label', text: monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY' });
     const heroValue = el('span', { class: 'arc-hero-value', text: monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics' });
     const monitoringSubtitle = monView === 'overlay'
-      ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
+      ? 'Enable the in-game HUD, then pick the stats, colors, size, position, and hotkey.'
       : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
     // UI package 2: the Overlay sub-view no longer renders a second hero;
     // its live HUD status pill mounts into this hero-side slot instead.
@@ -696,7 +696,7 @@ export const monitoringPage: Page = {
       heroLabel.textContent = monView === 'overlay' ? 'IN-GAME HUD' : 'LIVE TELEMETRY';
       heroValue.textContent = monView === 'overlay' ? 'Display and appearance' : 'System and GPU metrics';
       const monitoringSubtitleText = monView === 'overlay'
-        ? 'The in-game HUD - enable it, pick the stats, colors, size, position and hotkey.'
+        ? 'Enable the in-game HUD, then pick the stats, colors, size, position, and hotkey.'
         : `Live values and ${TELEMETRY_HISTORY_WINDOW_LABEL} rolling graphs from the GPU.`;
       pageSubtitle.textContent = monitoringSubtitleText;
       pageSubtitle.title = monitoringSubtitleText;
@@ -915,11 +915,11 @@ function renderTrackingPanel(state: AppState): HTMLElement {
         setMonitorLogToFile(next);
         logButton.textContent = next ? 'Stop logging' : 'Start logging';
         badge.textContent = next ? 'Logging' : 'Ready';
-        if (next) toast('success', 'Logging to file started', effectiveMonitorLogPath());
-        else toast('info', 'Logging to file stopped', effectiveMonitorLogPath());
+        if (next) toast('success', 'Started logging to file.', effectiveMonitorLogPath());
+        else toast('info', 'Stopped logging to file.', effectiveMonitorLogPath());
       } catch (err) {
         logButton.textContent = 'Logging unavailable';
-        toast('error', 'Log to file could not be changed', err instanceof Error ? err.message : String(err));
+        toast('error', 'Could not change the log to file setting.', err instanceof Error ? err.message : String(err));
       } finally {
         logButton.disabled = false;
       }
@@ -951,7 +951,7 @@ function renderTrackingPanel(state: AppState): HTMLElement {
         refreshLogPath();
         toast('info', 'Log folder changed', effectiveMonitorLogPath());
       } catch (err) {
-        toast('error', 'Log folder could not be changed', err instanceof Error ? err.message : String(err));
+        toast('error', 'Could not change the log folder.', err instanceof Error ? err.message : String(err));
       } finally {
         changeButton.disabled = false;
       }
@@ -960,7 +960,7 @@ function renderTrackingPanel(state: AppState): HTMLElement {
   const list = el('div', { class: 'telemetry-tracking-list' }, groupNodes);
   return el('aside', { class: 'card arc-surface-card telemetry-tracking-card', dataset: { logCard: 'true' } }, [
     el('div', { class: 'telemetry-tracking-heading' }, [
-      el('div', {}, [el('h2', { class: 'card-title', text: 'Log to file' }), el('p', { class: 'card-note', text: 'Choose the metrics written to the telemetry log.' })]),
+      el('div', {}, [el('h2', { class: 'card-title', text: 'Log to file' }), el('p', { class: 'card-note', text: 'Pick the metrics written to the telemetry log.' })]),
       badge,
     ]),
     logButton,
@@ -993,14 +993,14 @@ function stabilityThresholdFallbackText(
   limits: { powerW?: number; currentTempC?: number } | null | undefined,
 ): string {
   return (fallbacks ?? []).map((metric) => {
-    if (metric === 'powerW') return `Fallback power threshold ${limits?.powerW ?? '—'} W`;
-    if (metric === 'currentTempC') return `Fallback GPU temperature threshold ${limits?.currentTempC ?? '—'} °C`;
+    if (metric === 'powerW') return `Fallback power threshold ${limits?.powerW ?? '-'} W`;
+    if (metric === 'currentTempC') return `Fallback GPU temperature threshold ${limits?.currentTempC ?? '-'} °C`;
     return `Fallback ${metric} threshold`;
   }).join(' · ');
 }
 
 function stressMetricText(value: number | null | undefined): string {
-  return Number.isFinite(value) ? Math.round(Number(value)).toLocaleString('en-US') : '—';
+  return Number.isFinite(value) ? Math.round(Number(value)).toLocaleString('en-US') : '-';
 }
 
 /**
@@ -1030,7 +1030,7 @@ export function stabilityPassedWheaDetail(whea: Partial<NonNullable<StabilityRun
     const coverageCopy = warning || whea.coverage?.continuous === false
       ? 'WHEA: not sampled for part of the run'
       : 'WHEA: sampling coverage unknown';
-    return [baselineCopy, coverageCopy + (details ? ` (${details})` : '')].filter(Boolean).join(' — ');
+    return [baselineCopy, coverageCopy + (details ? ` (${details})` : '')].filter(Boolean).join(' - ');
   }
   return baselineCopy ?? 'WHEA: no errors during the run';
 }
@@ -1043,23 +1043,23 @@ function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): stri
   const reason = run?.abortReason ?? null;
   // Reason copy only: the revert sentence is rendered ONCE, by the adjacent
   // data-stability-revert row (which carries the error severity).
-  if (reason === 'gpu-temperature') return `Aborted — GPU ${stressMetricText(run?.abortDetails?.temperatureC)} °C`;
+  if (reason === 'gpu-temperature') return `Aborted - GPU ${stressMetricText(run?.abortDetails?.temperatureC)} °C`;
   if (reason === 'whea') {
     // The run delta, never the monitor's lifetime total.
     const delta = Number(run?.abortDetails?.wheaDelta ?? stabilityWheaDelta(run));
-    return `Aborted — WHEA error (${stressMetricText(Number.isFinite(delta) ? delta : stabilityWheaDelta(run))} during the run)`;
+    return `Aborted - WHEA error (${stressMetricText(Number.isFinite(delta) ? delta : stabilityWheaDelta(run))} during the run)`;
   }
   if (reason === 'tdr') {
     const count = Number(run?.tdrCount ?? 0);
-    return `Aborted — GPU hang/TDR (${count > 0 ? `${count} event${count === 1 ? '' : 's'}` : 'device removed'})`;
+    return `Aborted - GPU hang/TDR (${count > 0 ? `${count} event${count === 1 ? '' : 's'}` : 'device removed'})`;
   }
   if (reason === 'artifact-error') {
     const errors = Number(run?.artifactErrorCount ?? 0);
     const checks = Number(run?.artifactChecks ?? 0);
     const mismatch = `${errors} mismatch${errors === 1 ? '' : 'es'}`;
-    return `Aborted — Artifact readback ${mismatch}${checks > 0 ? ` of ${checks} check${checks === 1 ? '' : 's'}` : ''}`;
+    return `Aborted - Artifact readback ${mismatch}${checks > 0 ? ` of ${checks} check${checks === 1 ? '' : 's'}` : ''}`;
   }
-  if (reason === 'workload-error') return 'Aborted — Stress workload error';
+  if (reason === 'workload-error') return 'Aborted - Stress workload error';
   if (reason === 'workload-hung') return STABILITY_ABORT_REASON_COPY['workload-hung'];
   if (reason === 'workload-stalled') return STABILITY_ABORT_REASON_COPY['workload-stalled'];
   if (reason === 'tdr-policy-unsafe') return STABILITY_ABORT_REASON_COPY['tdr-policy-unsafe'];
@@ -1068,17 +1068,17 @@ function stabilityAbortVerdict(run: StabilityRunStatus | null | undefined): stri
 }
 
 function stressVramText(bytes: number | null | undefined): string {
-  return Number.isFinite(bytes) ? (Number(bytes) / 1e9).toFixed(1) : '—';
+  return Number.isFinite(bytes) ? (Number(bytes) / 1e9).toFixed(1) : '-';
 }
 
 function stressVramAllocationText(bytes: number | null | undefined, roundDown: boolean): string {
-  if (!Number.isFinite(bytes)) return '—';
+  if (!Number.isFinite(bytes)) return '-';
   const gigabytes = Number(bytes) / 1e9;
   return (roundDown ? Math.floor(gigabytes * 10) / 10 : gigabytes).toFixed(1);
 }
 
 function stressVramTargetText(bytes: number | null | undefined): string {
-  if (!Number.isFinite(bytes)) return '—';
+  if (!Number.isFinite(bytes)) return '-';
   const gigabytes = Number(bytes) / 1e9;
   return Number.isInteger(gigabytes) ? String(gigabytes) : gigabytes.toFixed(1);
 }
@@ -1101,7 +1101,7 @@ function renderStabilityStressDialog(): HTMLElement {
   }, [
     el('span', { class: 'sd-label', text: label }),
     el('span', { class: 'sd-value is-empty', dataset: { stabilityStressValue: key } }, [
-      el('b', { class: 'sd-num', text: '—' }),
+      el('b', { class: 'sd-num', text: '-' }),
       el('small', { class: 'sd-unit', text: unit }),
       key === 'vramUsedBytes' ? el('small', { class: 'sd-cap', dataset: { stabilityStressCap: 'true' }, hidden: true }) : null,
     ]),
@@ -1326,11 +1326,11 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
   if (detailNode) {
     const detail = displayOutcome === 'ready' ? 'WHEA: not started'
       : displayOutcome === 'running' ? 'WHEA: monitoring'
-        : displayOutcome === 'unknown' ? 'This run is no longer tracked by the host'
+        : displayOutcome === 'unknown' ? 'The host no longer tracks this run.'
         : displayOutcome === 'failed' ? `WHEA reported ${wheaCount} new error${wheaCount === 1 ? '' : 's'} during the run`
           : displayOutcome === 'aborted' || displayOutcome === 'cancelled' ? ''
             : displayOutcome === 'passed' ? stabilityPassedWheaDetail(whea, run?.wheaWarning)
-              : displayOutcome === 'warning' ? run?.reason ?? 'Stability checks reported an issue'
+              : displayOutcome === 'warning' ? run?.reason ?? 'Stability checks found an issue.'
                 : run?.reason ?? (displayOutcome === 'no-workload' ? 'No GPU workload was detected' : 'Stability test unavailable');
     const thresholdDetail = stabilityThresholdText(run?.thresholds);
     const fallbackDetail = stabilityThresholdFallbackText(run?.thresholdFallbacks, run?.thresholdLimits);
@@ -1367,17 +1367,17 @@ function updateStabilityStressDialog(root: HTMLElement, state: AppState): void {
     const text = !warn ? ''
       : tdrPolicy.rebootPending ? TDR_RESTART_NOTE
         : tdrPolicy.state === 'unknown'
-          ? (tdrPolicy.detail || 'The TDR policy could not be assessed; long-run tuning stays blocked.')
-          : (tdrPolicy.detail || 'TDR policy is unsafe: Windows may reset the GPU driver during a long run.');
+          ? (tdrPolicy.detail || 'Could not assess the TDR policy. Long-run tuning stays blocked.')
+          : (tdrPolicy.detail || 'TDR policy is unsafe. Windows may reset the GPU driver during a long run.');
     tdrPolicyNode.hidden = text.length === 0;
     tdrPolicyNode.textContent = text;
   }
   if (note) {
-    const telemetryNote = `Telemetry unavailable — utilization not sampled${run?.telemetryReason ? ` (${run.telemetryReason})` : ''}`;
+    const telemetryNote = `Telemetry unavailable - utilization not sampled${run?.telemetryReason ? ` (${run.telemetryReason})` : ''}`;
     const noteText = !run ? 'Samples are captured only while a test is running.'
       : telemetryUnavailable ? telemetryNote
       : displayOutcome === 'passed' ? `Final sample after ${stressDurationText(elapsed)} of sustained load.`
-        : displayOutcome === 'aborted' ? 'Load was released and the fan returned to automatic control.'
+        : displayOutcome === 'aborted' ? 'Load was released. The fan returned to automatic control.'
         : '';
     note.hidden = !noteText || (Boolean(active) && !telemetryUnavailable);
     note.textContent = noteText;
@@ -1737,7 +1737,7 @@ function renderMonitoringView(container: HTMLElement, ctx: PageContext): void {
     headingCopyClass: 'telemetry-section-heading-copy',
     chevronClass: 'telemetry-section-chevron',
     title: { text: 'Metrics', className: 'card-title' },
-    trailing: { text: 'Choose a section to expand its complete live readout.', className: 'card-note' },
+    trailing: { text: 'Pick a section to expand its full live readout.', className: 'card-note' },
     onToggle: () => {
       metricsCollapsed = !metricsCollapsed;
       setCollapsibleSectionCollapsed(panels, metricsToggle, 'Metrics', metricsCollapsed, {
@@ -1802,7 +1802,7 @@ function redrawAll(force = false): void {
         const unit = nodes.unit.textContent ?? '';
         nodes.line.textContent = range
           ? `${graphRangeValue(id, range.min)} - ${graphRangeValue(id, range.max)}${unit ? ` ${unit}` : ''}`
-          : '—';
+          : '-';
       }
       updateMetricGraphOverlay(id, range);
     }

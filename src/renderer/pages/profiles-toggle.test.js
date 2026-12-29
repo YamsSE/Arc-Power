@@ -168,7 +168,7 @@ test('busy state is per row plus one page-level write guard', () => {
   assert.match(rowRegion, /let rowBusy = false;/);
   assert.match(rowRegion, /if \(rowBusy\) return;/);
   assert.match(rowRegion, /rowBusy = true;/);
-  assert.match(toggleRegion, /copy\.textContent = wantActive \? 'Applying…' : 'Deactivating…';/);
+  assert.match(toggleRegion, /copy\.textContent = wantActive \? 'Applying\.\.\.' : 'Deactivating\.\.\.';/);
   assert.match(toggleRegion, /control\.setAttribute\('aria-busy', 'true'\);/);
 });
 

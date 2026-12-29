@@ -429,7 +429,7 @@ pub fn voltage_not_restored_clause(per: &Value) -> Option<String> {
             && !rollback_attempted && baseline_proven_clear);
     let requested_mv = requested_mv as i64;
     if strong {
-        return Some(format!("Voltage offset is currently 0 mV (stock); the profile's {requested_mv} mV was not restored. The driver did not accept the write. Refresh, then apply again."));
+        return Some(format!("The voltage offset is 0 mV (stock); the profile's {requested_mv} mV was not restored. The driver did not accept the write. Refresh, then apply again."));
     }
     if per.get("stateMayHaveChanged").and_then(Value::as_bool) == Some(true) {
         return Some(format!("The voltage offset may now be 0 mV instead of the profile's {requested_mv} mV. Refresh before another apply."));
@@ -959,7 +959,7 @@ fn a380_profile_power_route(
     let caps_is_a380 = super::device_limits::is_a380_pci(caps_pci);
     if !target_is_a380 && !caps_is_a380 { return Ok(None); }
     let identity = || A380PowerRefusal::new(A380PowerRefusalKind::Identity,
-        "The A380 profile target does not match the fresh capability identity; no settings were written");
+        "The A380 profile target does not match the fresh capability identity. No settings were written");
     if !target_is_a380 || !caps_is_a380
         || target.device_key != target.physical_target.get("deviceKey").and_then(Value::as_str).unwrap_or("")
         || caps.get("deviceKey").and_then(Value::as_str) != Some(target.device_key.as_str())
@@ -968,18 +968,18 @@ fn a380_profile_power_route(
     }
     let physical = identity_from_row(&target.physical_target).map_err(|error| {
         A380PowerRefusal::new(A380PowerRefusalKind::Identity,
-            format!("The A380 profile target is invalid: {error}; no settings were written"))
+            format!("The A380 profile target is invalid: {error}. No settings were written"))
     })?;
     if physical.vendor != 0x8086 || physical.device != 0x56a5 {
         return Err(identity());
     }
     let Some(range) = caps.get("driverRanges").and_then(|ranges| ranges.get("powerLimitW")) else {
         return Err(A380PowerRefusal::new(A380PowerRefusalKind::Witness,
-            "A380 profile requires a raw same-device DriverStore power witness; no settings were written"));
+            "A380 profile requires a raw same-device DriverStore power witness. No settings were written"));
     };
     let Some(requested) = value.as_f64().filter(|value| value.is_finite()) else {
         return Err(A380PowerRefusal::new(A380PowerRefusalKind::Ceiling,
-            "A380 profile power limit is not finite; no settings were written"));
+            "A380 profile power limit is not finite. No settings were written"));
     };
     let stored_mode = app_settings.get("ocModes").and_then(|modes| modes.get(&target.device_key))
         .and_then(Value::as_str).or_else(|| app_settings.get("ocMode").and_then(Value::as_str))
@@ -2874,7 +2874,7 @@ mod tests {
     /// JS side. Packaged builds are Electron-free, so the native `detail` is
     /// the only boot surface in the product; it must say exactly what the
     /// renderer toast says. Change one, change both.
-    const NOT_RESTORED_STRONG: &str = "Voltage offset is currently 0 mV (stock); the profile's -100 mV was not restored. The driver did not accept the write. Refresh, then apply again.";
+    const NOT_RESTORED_STRONG: &str = "The voltage offset is 0 mV (stock); the profile's -100 mV was not restored. The driver did not accept the write. Refresh, then apply again.";
 
     #[test]
     fn the_native_boot_detail_carries_the_identical_not_restored_clause() {

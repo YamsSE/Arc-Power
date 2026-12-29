@@ -68,7 +68,7 @@ export function showRecordingShareDialog(options: RecordingShareDialogOptions): 
   });
   const previewSlot = el('div', { class: 'recording-share-preview' });
   const progressBar = el('progress', { class: 'recording-share-export-progress', max: 100, value: 0, 'aria-label': 'Clip export progress' }) as HTMLProgressElement;
-  const progressLabel = el('span', { class: 'recording-share-export-progress-label', text: 'Preparing export…' });
+  const progressLabel = el('span', { class: 'recording-share-export-progress-label', text: 'Preparing export...' });
   const loadingState = el('div', { class: 'recording-share-loading', role: 'status', 'aria-live': 'polite' }, [
     el('span', { class: 'recording-share-spinner', 'aria-hidden': 'true' }),
     el('strong', { text: 'Creating your clip' }),
@@ -107,7 +107,7 @@ export function showRecordingShareDialog(options: RecordingShareDialogOptions): 
     setProgress: (value, state = 'running') => {
       const percent = Math.max(0, Math.min(100, Number.isFinite(value) ? Math.round(value) : 0));
       progressBar.value = percent;
-      progressLabel.textContent = state === 'queued' ? 'Waiting for the export worker…' : `Creating clip · ${percent}%`;
+      progressLabel.textContent = state === 'queued' ? 'Waiting for the export worker...' : `Creating clip · ${percent}%`;
     },
     setReady: (previewUrl, fileName) => {
       isLoading = false;

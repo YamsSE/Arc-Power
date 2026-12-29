@@ -240,7 +240,7 @@
           "endpoint": true
         },
         "format": "PCIe 4.0 x8",
-        "tooltip": "Current: PCIe 4.0 x8. Last system-info snapshot; the link may downtrain at idle and is not polled live.",
+        "tooltip": "Current: PCIe 4.0 x8. From the last system-info snapshot. The link may downtrain at idle and is not polled live.",
         "unknownFragment": null
       }
     },
@@ -287,7 +287,7 @@
           "endpoint": false
         },
         "format": "PCIe 4.0 x8",
-        "tooltip": "Current: PCIe 4.0 x8 reported by parent (ancestor link may differ from the GPU endpoint). Last system-info snapshot; the link may downtrain at idle and is not polled live.",
+        "tooltip": "Current: PCIe 4.0 x8 reported by parent (ancestor link may differ from the GPU endpoint). From the last system-info snapshot. The link may downtrain at idle and is not polled live.",
         "tooltipFragment": "reported by parent (ancestor link may differ from the GPU endpoint)",
         "unknownFragment": null
       }

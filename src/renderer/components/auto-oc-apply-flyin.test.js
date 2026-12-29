@@ -79,8 +79,8 @@ test('VF safer action identifies stock and custom before-test curves without cha
       vramTracked: false, vramStepMhz: null, vramFloorMhz: null, winnerMeanMhz: 3200 };
     const safe = find(view.panel, 'auto-oc-flyin-apply-safe');
     for (const [curve, label, note] of [
-      [stock, 'Apply safer step (stock)', /stock curve: no intermediate rung was accepted/i],
-      [custom, 'Apply safer step (before-test curve)', /before-test curve: no intermediate rung was accepted/i],
+      [stock, 'Apply safer step (stock)', /stock curve\. No intermediate rung was accepted/i],
+      [custom, 'Apply safer step (before-test curve)', /before-test curve\. No intermediate rung was accepted/i],
       [other, 'Apply safer step', null],
     ]) {
       const comparison = buildComparison(snapshot, { ...status, stepBackCurve: curve });

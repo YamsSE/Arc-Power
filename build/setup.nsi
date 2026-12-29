@@ -110,9 +110,9 @@ UninstallIcon "${SETUP_ROOT}\installerIcon.ico"
 !define MUI_ABORTWARNING
 
 !define MUI_WELCOMEPAGE_TITLE "Welcome to Arc Power"
-!define MUI_WELCOMEPAGE_TEXT "A focused control panel for Intel Arc graphics. Tune, monitor and manage your GPU from one clean workspace.$\r$\n$\r$\nSelect Next to continue with the installation."
+!define MUI_WELCOMEPAGE_TEXT "Tune, monitor and manage your Intel Arc GPU in one place.$\r$\n$\r$\nSelect Next to continue the installation."
 
-!define MUI_DIRECTORYPAGE_TEXT_TOP "Arc Power will be installed in the following folder. Select Browse to choose another folder."
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Arc Power will be installed in the following folder. Select Browse to choose a different folder."
 
 ; MUI2 has no font define; SetFont is the supported lever. It must run before
 ; the MUI defines are expanded. Segoe UI is the Windows 7+ system UI font.
@@ -312,7 +312,7 @@ Page custom finishPageCreate finishPageLeave
 ; the leave handler refuses to continue until it is ticked.
 ; ---------------------------------------------------------------------------
 Function ocClausePageCreate
-  !insertmacro MUI_HEADER_TEXT_PAGE "Overclocking risk notice" "Please read before continuing"
+  !insertmacro MUI_HEADER_TEXT_PAGE "Overclocking risk notice" "Read this before you continue"
   nsDialogs::Create 1018
   Pop $ocClauseDialog
   ${If} $ocClauseDialog == error
@@ -324,7 +324,7 @@ Function ocClausePageCreate
   nsDialogs::CreateControl "Button" "0x50010003" "0" 0 8u 100% 16u "I understand and accept the overclocking risk"
   Pop $ocAcknowledgedCheckbox
   ${NSD_SetState} $ocAcknowledgedCheckbox 0
-  ${NSD_CreateLabel} 0 32u 100% 220u "Arc Power changes GPU power limits, temperatures, core/VRAM clocks, voltages and fan curves beyond the Intel-standard envelope. Overclocking or overvolting may:$\r$\n  - void your warranty;$\r$\n  - reduce the lifetime of your GPU, PSU or other components;$\r$\n  - cause instability, crashes, data loss or display corruption;$\r$\n  - overheat or damage hardware when used carelessly.$\r$\n$\r$\nYou use Arc Power at your own risk. The developer provides no warranty and accepts no liability for any damage resulting from its use.$\r$\n$\r$\nThis notice is shown once per install; the settings you apply with the tool are always your own responsibility."
+  ${NSD_CreateLabel} 0 32u 100% 220u "Arc Power can change GPU power limits, temperatures, core/VRAM clocks, voltages and fan curves beyond the Intel-standard envelope. Overclocking or overvolting may:$\r$\n  - void your warranty;$\r$\n  - shorten the life of your GPU, PSU or other components;$\r$\n  - cause instability, crashes, data loss or display corruption;$\r$\n  - overheat or damage hardware if used carelessly.$\r$\n$\r$\nYou use Arc Power at your own risk. The developer provides no warranty and accepts no liability for any damage resulting from its use.$\r$\n$\r$\nThis notice is shown once per install. The settings you apply with the tool are always your own responsibility."
   Pop $0
   nsDialogs::Show
 FunctionEnd
@@ -332,7 +332,7 @@ FunctionEnd
 Function ocClausePageLeave
   ${NSD_GetState} $ocAcknowledgedCheckbox $ocAcknowledged
   ${If} $ocAcknowledged == 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "You must acknowledge the overclocking risk notice before you can install Arc Power."
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Accept the overclocking risk notice before you install Arc Power."
     Abort
   ${EndIf}
 FunctionEnd
@@ -341,19 +341,19 @@ FunctionEnd
 ; Rebuilt finish page: desktop shortcut and launch, both default checked.
 ; ---------------------------------------------------------------------------
 Function finishPageCreate
-  !insertmacro MUI_HEADER_TEXT_PAGE "Completing Arc Power Setup" "Arc Power was installed successfully"
+  !insertmacro MUI_HEADER_TEXT_PAGE "Completing Arc Power Setup" "Arc Power is installed"
   nsDialogs::Create 1018
   Pop $finishDialog
   ${If} $finishDialog == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 40u "Arc Power is installed. Choose the finishing actions below."
+  ${NSD_CreateLabel} 0 0 100% 40u "Arc Power is installed. Choose what to do next."
   Pop $0
   ${If} $legacyNotice != ""
     ${NSD_CreateLabel} 0 24u 100% 30u $legacyNotice
     Pop $0
   ${ElseIf} $legacyRegistrationRemoved == 1
-    ${NSD_CreateLabel} 0 24u 100% 30u "An older Arc Power uninstall registration was removed. Its files outside this installation folder were left in place and can be deleted manually."
+    ${NSD_CreateLabel} 0 24u 100% 30u "Arc Power removed an older uninstall registration. Files outside this installation folder were left in place and can be deleted manually."
     Pop $0
   ${EndIf}
   nsDialogs::CreateControl "Button" "0x50010003" "0" 0 60u 100% 16u "Create a desktop shortcut"
@@ -1524,7 +1524,7 @@ Function arcPowerLegacyDetect
   ${Else}
     ${If} $legacyCandDisplayName != ""
     ${OrIf} $legacyCandDirRaw != ""
-      StrCpy $legacyNotice "An older Arc Power install at $legacyCandDirRaw could not be validated and was left unchanged."
+      StrCpy $legacyNotice "Arc Power could not validate an older install at $legacyCandDirRaw and left it unchanged."
     ${EndIf}
   ${EndIf}
   Pop $9
@@ -1758,7 +1758,7 @@ Function arcPowerLegacyRepoint
       StrCmp $5 $legacyValidExe 0 arc_power_repoint_lnk_next
         Delete "$2"
         CreateShortCut "$2" "$INSTDIR\Arc Power.exe" "" "$INSTDIR\Arc Power.exe" 0 "" "" "Arc Power"
-        DetailPrint "Repointed shortcut $2 to $INSTDIR\Arc Power.exe."
+        DetailPrint "Updated shortcut $2 to point to $INSTDIR\Arc Power.exe."
       arc_power_repoint_lnk_next:
         FindNext $0 $1
         Goto arc_power_repoint_lnk_loop
@@ -1788,7 +1788,7 @@ Function arcPowerLegacyRepoint
         StrCpy $2 '"$INSTDIR\Arc Power.exe"'
         StrCpy $2 "$2$legacyTokenRest"
         WriteRegStr HKCU "${RUN_KEY}" $9 $2
-        DetailPrint "Repointed startup entry $9 to $INSTDIR\Arc Power.exe."
+        DetailPrint "Updated startup entry $9 to point to $INSTDIR\Arc Power.exe."
       arc_power_repoint_run_next:
     ${EndIf}
     IntOp $8 $8 + 1
@@ -1864,9 +1864,9 @@ Function arcPowerLegacyRepoint
       Pop $5
       ${If} $4 == "0"
       ${AndIf} $5 == "0"
-        DetailPrint "Repointed scheduled task $9 to $INSTDIR\Arc Power.exe."
+        DetailPrint "Updated scheduled task $9 to point to $INSTDIR\Arc Power.exe."
       ${Else}
-        DetailPrint "Scheduled task $9 still points at the removed legacy install; repoint it manually."
+        DetailPrint "Scheduled task $9 still points at the removed legacy install. Repoint it manually."
       ${EndIf}
     ${EndIf}
     IntOp $8 $8 + 1
@@ -1904,14 +1904,14 @@ Function arcPowerLegacyMigrate
   Push $9
   Call arcPowerLegacyStopOld
   ${If} $legacyStopOk != 1
-    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir is still running and could not be stopped, so its files were left unchanged. The new installation is in $INSTDIR."
+    StrCpy $legacyNotice "The older Arc Power install at $legacyValidDir is still running and could not be stopped. Its files were left unchanged. The new installation is in $INSTDIR."
     Goto arc_power_migrate_done
   ${EndIf}
   Call arcPowerLegacyValidateCandidate
   ${If} $legacyValidFlag != 1
   ${OrIf} $legacyCandDir != $legacyValidDir
   ${OrIf} $legacyCandExe != $legacyValidExe
-    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir could not be revalidated after installation, so its files were left unchanged."
+    StrCpy $legacyNotice "Arc Power could not revalidate the older install at $legacyValidDir after installation. Its files were left unchanged."
     Goto arc_power_migrate_done
   ${EndIf}
   StrCpy $legacyScanFound 0
@@ -1919,7 +1919,7 @@ Function arcPowerLegacyMigrate
   Push $legacyValidDir
   Call arcPowerLegacyScanReparse
   ${If} $legacyScanFound != 0
-    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir contains a reparse point, so it was left unchanged and can be removed manually after checking $legacyValidDir."
+    StrCpy $legacyNotice "The older Arc Power install at $legacyValidDir contains a reparse point, so Arc Power left it unchanged. Remove it manually after checking $legacyValidDir."
     Goto arc_power_migrate_done
   ${EndIf}
   SetShellVarContext current
@@ -1936,13 +1936,13 @@ Function arcPowerLegacyMigrate
   Goto arc_power_migrate_cleanup
   arc_power_migrate_forbidden:
     SetShellVarContext all
-    StrCpy $legacyNotice "An older Arc Power install at $legacyValidDir failed its final safety check, so it was left unchanged."
+    StrCpy $legacyNotice "The older Arc Power install at $legacyValidDir failed its final safety check and was left unchanged."
     Goto arc_power_migrate_done
   arc_power_migrate_cleanup:
   ClearErrors
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   ${If} ${Errors}
-    StrCpy $legacyNotice "The older Arc Power registration at $legacyValidDir could not be removed, so its files were left unchanged."
+    StrCpy $legacyNotice "Arc Power could not remove the older registration at $legacyValidDir. Its files were left unchanged."
     Goto arc_power_migrate_done
   ${EndIf}
   Push 0
@@ -1952,11 +1952,11 @@ Function arcPowerLegacyMigrate
   IfFileExists "$legacyValidExe" arc_power_migrate_exe_left
   Goto arc_power_migrate_repoint
   arc_power_migrate_exe_left:
-    StrCpy $legacyNotice "An older Arc Power executable could not be removed at $legacyValidExe and was left in place; remove $legacyValidDir manually after closing Arc Power."
+    StrCpy $legacyNotice "Arc Power could not remove the older executable at $legacyValidExe. It was left in place. Remove $legacyValidDir manually after closing Arc Power."
   arc_power_migrate_repoint:
   Call arcPowerLegacyRepoint
   ${If} $legacyNotice == ""
-    DetailPrint "Migrated the older Arc Power install at $legacyValidDir to $INSTDIR."
+    DetailPrint "Arc Power migrated the older install at $legacyValidDir to $INSTDIR."
   ${EndIf}
   arc_power_migrate_done:
   ${If} $legacyNotice != ""
@@ -2009,7 +2009,7 @@ Section "Install"
   StrCpy $legacyProbePath "$INSTDIR\Arc Power.exe"
   Call arcPowerLegacyProbeExe
   StrCmpS $legacyProbeVersion "${VERSION}" install_version_verified
-    MessageBox MB_ICONSTOP "The installed Arc Power executable did not verify (expected version ${VERSION}). Setup will close without migrating any older installation."
+    MessageBox MB_ICONSTOP "The installed Arc Power executable did not match the expected version ${VERSION}. Setup will close without migrating any older installation."
     Abort
   install_version_verified:
 
@@ -2119,7 +2119,7 @@ Function un.uninstallOptionsPageCreate
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 48u "Arc Power will be removed from this computer. Your settings and profiles are kept unless you choose to remove them below."
+  ${NSD_CreateLabel} 0 0 100% 48u "Arc Power will be removed from this computer. Your settings and profiles stay unless you choose to remove them below."
   Pop $1
   nsDialogs::CreateControl "Button" "0x50010003" "0" 0 56u 100% 18u "Also remove my settings and profiles"
   Pop $unRemoveDataCheckbox
@@ -2292,7 +2292,7 @@ Function un.RemoveProfileChildren
   Call un.ProfileCleanupDecision
   ${If} $R0 == 1
     IfSilent un_profile_cleanup_kept
-    MessageBox MB_OK|MB_ICONINFORMATION "Arc Power kept your settings and profiles because removal could not be confirmed as safe. Nothing was removed. If your recordings folder is inside the Arc Power settings folder, move it somewhere else, then run the uninstaller again."
+    MessageBox MB_OK|MB_ICONINFORMATION "Arc Power kept your settings and profiles because it could not confirm removal was safe. Nothing was removed. If your recordings folder is inside the Arc Power settings folder, move it elsewhere, then run the uninstaller again."
     un_profile_cleanup_kept:
     Goto un_profile_restore_pushes
   ${EndIf}

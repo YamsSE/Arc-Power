@@ -34,13 +34,13 @@ export const arcSleepPage: Page = {
     let settings = { ...defaults };
     let revision = 0;
     let snapshotRevision = 0;
-    const saveState = el('span', { class: 'chip', text: 'Loading…', dataset: { arcSleepSaveState: '' }, role: 'status' });
-    const status = el('p', { class: 'arc-sleep-status', text: 'Loading runtime status…', dataset: { arcSleepStatus: '' }, role: 'status' });
-    const rtss = el('strong', { text: 'Checking…' });
-    const base = el('strong', { text: '—' });
-    const effective = el('strong', { text: '—' });
-    const diagnostics = el('p', { class: 'arc-sleep-diagnostics', text: 'Waiting for live GPU readings…', dataset: { arcSleepDiagnostics: '' }, role: 'status' });
-    const baseCapStatus = el('p', { class: 'arc-sleep-panel-note', text: 'Checking FPS limiter support…', dataset: { arcSleepBaseCapStatus: '' }, role: 'status' });
+    const saveState = el('span', { class: 'chip', text: 'Loading...', dataset: { arcSleepSaveState: '' }, role: 'status' });
+    const status = el('p', { class: 'arc-sleep-status', text: 'Loading runtime status...', dataset: { arcSleepStatus: '' }, role: 'status' });
+    const rtss = el('strong', { text: 'Checking...' });
+    const base = el('strong', { text: '-' });
+    const effective = el('strong', { text: '-' });
+    const diagnostics = el('p', { class: 'arc-sleep-diagnostics', text: 'Waiting for live GPU readings...', dataset: { arcSleepDiagnostics: '' }, role: 'status' });
+    const baseCapStatus = el('p', { class: 'arc-sleep-panel-note', text: 'Checking FPS limiter support...', dataset: { arcSleepBaseCapStatus: '' }, role: 'status' });
     const toggle = (label: string): HTMLInputElement => el('input', { type: 'checkbox', class: 'arc-sleep-toggle', role: 'switch', 'aria-label': label });
     const number = (label: string, min: number, max: number, value: number): HTMLInputElement => el('input', { type: 'number', class: 'arc-sleep-number', min, max, step: 1, value, 'aria-label': label });
     const idle = toggle('Enable Idle Cap');
@@ -106,7 +106,7 @@ export const arcSleepPage: Page = {
           ? 'RTSS is preferred when available. The fallback uses the selected Intel GPU driver and needs a supported physical adapter.'
           : 'RTSS is preferred when available. The selected synthetic or OS GPU cannot use the Intel driver fallback.' }));
       } else {
-        footer.append(el('p', { class: 'card-note', text: 'Arc Sleep prefers RTSS. If RTSS is unavailable, IGCL applies the cap to the selected GPU’s adapter-wide 3D profile, which can affect other games on that adapter. The Base FPS Cap is shared with Graphics.' }));
+        footer.append(el('p', { class: 'card-note', text: 'Arc Sleep prefers RTSS. If RTSS is unavailable, IGCL applies the cap to the selected GPU\'s adapter-wide 3D profile. This can affect other games on that adapter. The Base FPS Cap is shared with Graphics.' }));
       }
     };
     let baseCapGeneration = 0;
@@ -115,8 +115,8 @@ export const arcSleepPage: Page = {
     let currentDeviceSignature = deviceSignature(selectedState);
     baseCapPanel = buildBaseCapPanel(selectedDevice(selectedState), currentDeviceSignature);
     const panels = el('div', { class: 'arc-sleep-panels' }, [
-      panel('arcSleepIdleCap', 'Idle Cap', 'Save power during input inactivity.', idle, [field('Inactive for', delay, 'sec'), field('Cap at', idleFps, 'FPS')], 'Uses Windows keyboard and mouse input inactivity across your session. It does not detect character or camera movement. Input resumes your normal cap. Idle Cap takes priority over Load Adaptive.'),
-      panel('arcSleepLoadAdaptive', 'Load Adaptive', 'Adjust the frame cap to your GPU workload.', adaptive, [field('Minimum', min, 'FPS'), field('Maximum', max, 'FPS'), field('Target GPU load', target, '%')], 'Uses fresh utilization from the selected GPU. The cap holds near your target, adjusts gradually nearby and faster as load moves farther away, and releases if telemetry is unavailable for five seconds.'),
+      panel('arcSleepIdleCap', 'Idle Cap', 'Save power during input inactivity.', idle, [field('Inactive for', delay, 'sec'), field('Cap at', idleFps, 'FPS')], 'Uses Windows keyboard and mouse input inactivity across your session. It does not detect character or camera movement. Keyboard or mouse input resumes your normal cap. Idle Cap takes priority over Load Adaptive.'),
+      panel('arcSleepLoadAdaptive', 'Load Adaptive', 'Adjust the frame cap to your GPU workload.', adaptive, [field('Minimum', min, 'FPS'), field('Maximum', max, 'FPS'), field('Target GPU load', target, '%')], 'Uses fresh utilization from the selected GPU. The cap holds near your target, adjusts gradually nearby and faster farther away, and releases if telemetry is unavailable for five seconds.'),
       baseCapPanel,
     ]);
     let runtimeCollapsed = readCardCollapsed('arcSleepRuntime');
@@ -192,7 +192,7 @@ export const arcSleepPage: Page = {
       enabled.classList.remove('arc-sleep-toggle');
       enabled.classList.add('arc-sleep-base-toggle');
       const value = el('input', { type: 'range', class: 'graphics-slider', min: 30, max: 300, step: 1, value: 60, disabled: true, 'aria-label': 'Base FPS Cap value' });
-      const valueText = el('span', { class: 'graphics-fps-value', text: '— FPS', 'aria-live': 'polite' });
+      const valueText = el('span', { class: 'graphics-fps-value', text: '- FPS', 'aria-live': 'polite' });
       const apply = el('button', { class: 'btn btn-primary btn-sm', text: 'Apply Base Cap', disabled: true });
       const retry = el('button', { class: 'btn btn-secondary btn-sm', text: 'Retry check', hidden: true });
       let range = { min: 30, max: 300, step: 1, default: 60 };
@@ -219,9 +219,9 @@ export const arcSleepPage: Page = {
         const next = { enabled: enabled.checked, value: clampFrameLimitValue(Number(value.value), range) };
         applyingBaseCap = true;
         updateBaseCapUi();
-        baseCapStatus.textContent = 'Applying Base FPS Cap…';
+        baseCapStatus.textContent = 'Applying Base FPS Cap...';
         const pendingMessageTimer = window.setTimeout(() => {
-          if (isCurrent() && applyingBaseCap) baseCapStatus.textContent = 'Still applying Base FPS Cap…';
+          if (isCurrent() && applyingBaseCap) baseCapStatus.textContent = 'Still applying Base FPS Cap...';
         }, IPC_TIMEOUT_MS);
         void api.graphicsApply(deviceId, { frameLimit: next }, selected.deviceKey ?? undefined).then(async result => {
           window.clearTimeout(pendingMessageTimer);
@@ -290,7 +290,7 @@ export const arcSleepPage: Page = {
         headingCopyClass: 'arc-sleep-cap-title arc-sleep-cap-heading-copy',
         chevronClass: 'arc-sleep-cap-chevron',
         title: { text: 'Base FPS Cap', className: 'card-title' },
-        trailing: { text: 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the effective cap when its policies are active.', className: 'card-note' },
+        trailing: { text: 'Set the normal frame cap shared with Graphics. Arc Sleep temporarily adjusts the active cap while its policies are active.', className: 'card-note' },
         onToggle: () => {
           const next = !collapsed;
           collapsed = next;
@@ -314,14 +314,14 @@ export const arcSleepPage: Page = {
         baseCapStatus.textContent = !selected ? 'Select a supported GPU to configure the base FPS cap. Arc Sleep remains available without one.' : 'The selected synthetic or OS GPU does not support the Graphics base FPS cap.';
         return panel;
       }
-      baseCapStatus.textContent = 'Checking FPS limiter support…';
+      baseCapStatus.textContent = 'Checking FPS limiter support...';
       enabled.disabled = true;
       apply.hidden = true;
       const loadGraphicsState = async (): Promise<void> => {
         retry.hidden = true;
         retry.disabled = true;
         enabled.disabled = true;
-        baseCapStatus.textContent = 'Checking FPS limiter support…';
+        baseCapStatus.textContent = 'Checking FPS limiter support...';
         try {
           const graphicsState = await withTimeout(api.arcSleepBaseCapGet(selected.id, selected.deviceKey ?? undefined), 'FPS limiter check');
           if (!isCurrent()) return;
@@ -341,10 +341,10 @@ export const arcSleepPage: Page = {
           value.step = String(range.step);
           value.value = String(original.value);
           baseCapStatus.textContent = graphicsState.frameLimitSource === 'rtss'
-            ? 'Uses RTSS when available, with the selected GPU’s IGCL limiter as fallback.'
+            ? 'Uses RTSS when available, with the selected GPU\'s IGCL limiter as fallback.'
             : graphicsState.frameLimitLiveChange === true
-              ? 'Uses the selected GPU’s adapter-wide IGCL frame limit. This driver reports live changes, so Arc Sleep can adjust it while a game runs.'
-              : 'Uses the selected GPU’s adapter-wide IGCL frame limit. This driver does not report LIVE_CHANGE; the saved cap may apply to newly started games, while Arc Sleep dynamic changes stay inactive.';
+              ? 'Uses the selected GPU\'s adapter-wide IGCL frame limit. This driver reports live changes, so Arc Sleep can adjust it while a game runs.'
+              : 'Uses the selected GPU\'s adapter-wide IGCL frame limit. This driver does not report LIVE_CHANGE. The saved cap may apply to newly started games, while Arc Sleep dynamic changes stay inactive.';
           updateBaseCapUi();
         } catch (error) {
           if (!isCurrent()) return;
@@ -378,7 +378,7 @@ export const arcSleepPage: Page = {
         : state.effectiveCapFps == null && state.policy == null && state.baseCapFps == null && state.currentFrameLimitFps == null
           ? 'Off'
           : !state.frameLimitEffectiveNow ? 'Not live' : cap(state.effectiveCapFps);
-      const labels: Record<ArcSleepSnapshot['status'], string> = { disabled: 'Arc Sleep is disabled.', ready: 'Ready for input inactivity or GPU load changes.', idle: 'Idle Cap is active.', adaptive: 'Load Adaptive is active.', 'rtss-unavailable': 'The RTSS frame limiter is unavailable.', 'limiter-unavailable': 'RTSS and the selected GPU driver frame limiter are unavailable.', 'igcl-static-only': 'IGCL can store a Base FPS Cap, but this driver does not report live changes for running games.', 'elevation-required': 'Arc Power needs administrator access to change the IGCL frame limit automatically.', 'external-change': 'The frame limit changed externally. Arc Sleep released control.', 'recovery-pending': 'Restoring the previous frame limit…', error: 'Arc Sleep encountered an error.' };
+      const labels: Record<ArcSleepSnapshot['status'], string> = { disabled: 'Arc Sleep is disabled.', ready: 'Ready for input inactivity or GPU load changes.', idle: 'Idle Cap is active.', adaptive: 'Load Adaptive is active.', 'rtss-unavailable': 'The RTSS frame limiter is unavailable.', 'limiter-unavailable': 'RTSS and the selected GPU driver frame limiter are unavailable.', 'igcl-static-only': 'IGCL can store a Base FPS Cap, but this driver does not report live changes for running games.', 'elevation-required': 'Arc Power needs administrator access to change the IGCL frame limit automatically.', 'external-change': 'The frame limit changed externally. Arc Sleep released control.', 'recovery-pending': 'Restoring the previous frame limit...', error: 'Arc Sleep encountered an error.' };
       status.textContent = state?.status === 'adaptive' && state.effectiveCapFps == null ? 'Load Adaptive is waiting for fresh telemetry from the selected GPU.' : state?.message || (state ? labels[state.status] : failure ? `${failure}. Check the FPS limiter and reopen Arc Sleep to retry.` : 'Runtime status is temporarily unavailable.');
       const live = state?.diagnostics;
       if (controlPaused) {
@@ -386,7 +386,7 @@ export const arcSleepPage: Page = {
           ? 'Automatic FPS adjustment is paused to preserve a frame limit changed outside Arc Power. Apply the Base FPS Cap to resume control.'
           : 'Automatic FPS adjustment is paused until the previous frame limit can be safely restored.';
       } else if (!state || !live) {
-        diagnostics.textContent = state ? 'Live FPS adjustment diagnostics are unavailable in this runtime.' : 'Live GPU and RTSS readings are temporarily unavailable.';
+        diagnostics.textContent = state ? 'Live FPS adjustment diagnostics are not available in this runtime.' : 'Live GPU and RTSS readings are temporarily unavailable.';
       } else {
         const readings = [live.gpuUtilPct == null ? 'GPU utilization unavailable' : `GPU ${live.gpuUtilPct.toFixed(1)}%`];
         if (live.reportedFps != null) readings.push(`RTSS ${Math.round(live.reportedFps)} FPS`);
@@ -413,7 +413,7 @@ export const arcSleepPage: Page = {
           'gpu-unconfirmed': 'RTSS reports FPS, but the game could not be confirmed on the selected GPU; using sustained-load fallback steps.',
           ready: live.fastAdjustmentApplied ? 'Fast adjustment applied using confirmed live game FPS during severe load.' : 'Foreground game FPS is confirmed on the selected GPU; fast adjustment is available during severe load.',
         };
-        diagnostics.textContent = `${readings.join(' · ')} — ${guidance[live.fpsStatus]}`;
+        diagnostics.textContent = `${readings.join(' · ')} - ${guidance[live.fpsStatus]}`;
       }
     };
     const save = (): void => {
@@ -424,7 +424,7 @@ export const arcSleepPage: Page = {
       latestAcceptedSettings = { ...next };
       paintSettings();
       const edit = ++revision;
-      saveState.textContent = 'Saving…';
+      saveState.textContent = 'Saving...';
       // Keep the actual request in the serialized queue even if this visit's UI wait expires.
       const request = saveQueue.then(() => api.profilesSettingsSave({ arcSleep: next }));
       const settled = request.then(
@@ -489,7 +489,7 @@ export const arcSleepPage: Page = {
           if (await loadSettings() && alive() && revision === 0) saveState.textContent = 'Settings refreshed after pending save.';
         });
       } else {
-        if (previousSavePending) saveState.textContent = 'Previous save pending; loading saved settings…';
+        if (previousSavePending) saveState.textContent = 'Previous save pending; loading saved settings...';
         if (!await loadSettings()) return;
         saveState.textContent = previousSavePending ? 'Previous save pending; it may still apply.' : 'Saved';
         controls.forEach(input => { input.disabled = false; });

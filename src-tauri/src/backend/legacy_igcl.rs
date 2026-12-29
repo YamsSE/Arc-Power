@@ -72,26 +72,26 @@ pub(crate) fn apply_a380_exception_power(
         return json!({
             "ok": false, "errorCode": "out-of-range", "stage": "preflight",
             "readBackEqual": false,
-            "message": format!("A380 V1 power request must be finite and at most {POLICY_MAX_W} W; no settings were written."),
+            "message": format!("A380 V1 power request must be finite and at most {POLICY_MAX_W} W. No settings were written."),
         });
     }
     let before_image = match backend.get_power_limit_w(index) {
         Ok(value) if value.is_finite() => value,
         Ok(_) => return json!({
             "ok": false, "errorCode": "readback-unverified", "stage": "before-image",
-            "readBackEqual": false, "message": "The A380 power before-image was not finite; no settings were written.",
+            "readBackEqual": false, "message": "The A380 power before-image was not finite. No settings were written.",
         }),
         Err(result) => return json!({
             "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
             "stage": "before-image", "readBackEqual": false,
-            "message": format!("The A380 power before-image could not be read (IGCL result 0x{result:08x}); no settings were written."),
+            "message": format!("The A380 power before-image could not be read (IGCL result 0x{result:08x}). No settings were written."),
         }),
     };
     if let Err(result) = backend.set_power_limit_mw(index, watts * 1000.0) {
         return json!({
             "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
             "stage": "write", "readBackEqual": false, "stateMayHaveChanged": true,
-            "message": format!("The A380 V1 power setter failed after a {before_image} W before-image (IGCL result 0x{result:08x}); driver state may have changed. Refresh before another apply."),
+            "message": format!("The A380 V1 power setter failed after a {before_image} W before-image (IGCL result 0x{result:08x}). Driver state may have changed. Refresh before another apply."),
         });
     }
     match backend.get_power_limit_w(index) {
@@ -101,12 +101,12 @@ pub(crate) fn apply_a380_exception_power(
         Ok(read_back) => json!({
             "ok": false, "errorCode": "readback-unverified", "stage": "readback",
             "readBackEqual": false, "readBackValue": read_back, "stateMayHaveChanged": true,
-            "message": format!("The A380 V1 power setter accepted {watts} W, but the same-target read-back returned {read_back} W; driver state may have changed. Refresh before another apply."),
+            "message": format!("The A380 V1 power setter accepted {watts} W, but the same-target read-back returned {read_back} W. Driver state may have changed. Refresh before another apply."),
         }),
         Err(result) => json!({
             "ok": false, "errorCode": igcl_error_code(result).unwrap_or("io-failed"),
             "stage": "readback", "readBackEqual": false, "stateMayHaveChanged": true,
-            "message": format!("The A380 V1 power setter accepted {watts} W, but same-target read-back failed (IGCL result 0x{result:08x}); driver state may have changed. Refresh before another apply."),
+            "message": format!("The A380 V1 power setter accepted {watts} W, but same-target read-back failed (IGCL result 0x{result:08x}). Driver state may have changed. Refresh before another apply."),
         }),
     }
 }
@@ -145,7 +145,7 @@ pub fn apply_extended_temp(
                 "readBackSource": "driver-sentinel", "readBackSentinel": read_back,
                 "stateMayHaveChanged": true,
                 "message": format!(
-                    "extended temperature limit {} °C was accepted by the setter, but the bundled driver read-back reports {read_back} °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                    "extended temperature limit {} °C was accepted by the setter, but the bundled driver read-back reports {read_back} °C (its stock sentinel), so the limit could not be verified. It may or may not be applied. Refresh after the driver settles, then re-check this setting.",
                     target),
             });
             // A zero/negative sentinel is "unavailable", not a current limit.
@@ -159,7 +159,7 @@ pub fn apply_extended_temp(
             "readBackUnavailable": true, "verification": "unverified",
             "readBackSource": "driver-read-failed", "stateMayHaveChanged": true,
             "message": format!(
-                "extended temperature limit {} °C was accepted by the setter, but the driver read-back failed (0x{result:08x}), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+                "extended temperature limit {} °C was accepted by the setter, but the driver read-back failed (0x{result:08x}), so the limit could not be verified. It may or may not be applied. Refresh after the driver settles, then re-check this setting.",
                 target),
         }),
     }

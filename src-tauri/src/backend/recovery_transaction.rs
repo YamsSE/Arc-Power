@@ -2806,7 +2806,7 @@ mod tests {
         let text = ev.to_string().to_lowercase(); for bad in ["percontrol","lastattempt","lastreported","retest","lkg","stockverdict"] { assert!(!text.contains(bad), "{bad}"); }
         let mut warned = FakeHardware::a770(tuned_state()); warned.patch_state = Some(json!({"powerLimitW":100.0,"fanMode":"curve"}));
         let (journal, log) = FakeJournal::new(PendingJournal::None); let json = run_with(&warned, &journal, &empty_settings(), &FakeGates::new(log), &a770_request()).to_json(); let ev = &json["recoveryEvidence"];
-        assert_eq!(ev["partialResetWarning"], json!({"state":"possible","reason":"recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto); the GPU may be partly reset","evidence":{"readSeqs":[4],"writeAttempted":true,"stockVerdict":"not-stock"}}));
+        assert_eq!(ev["partialResetWarning"], json!({"state":"possible","reason":"recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto). The GPU may be partly reset","evidence":{"readSeqs":[4],"writeAttempted":true,"stockVerdict":"not-stock"}}));
         assert_eq!((ev["reads"].as_array().unwrap().len(),ev["reads"][3]["seq"].clone(),ev["reads"][3]["phase"].clone(),ev["reads"][4]["phase"].clone(),ev["driverReset"].clone(),ev["waiver"].clone()), (5,json!(4),json!("fan-patch"),json!("final-reply"),json!({"outcome":"reset"}),json!({"outcome":"discarded"})));
         let mut unreadable = FakeHardware::new(tuned_state()); unreadable.evidence_error = Some("evidence read failed".into());
         let (journal, log) = FakeJournal::new(PendingJournal::None); let reply = run_with(&unreadable, &journal, &empty_settings(), &FakeGates::new(log), &request(RecoveryKind::Reset, None));

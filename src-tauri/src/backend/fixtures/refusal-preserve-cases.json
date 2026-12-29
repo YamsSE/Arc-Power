@@ -46,7 +46,7 @@
       "input": {
         "ok": false,
         "errorCode": "readback-unverified",
-        "message": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles.",
+        "message": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied. Refresh after the driver settles, then re-check this setting.",
         "readBackEqual": false,
         "readBackUnavailable": true,
         "verification": "unverified",
@@ -55,7 +55,7 @@
         "readBackValue": 90,
         "stateMayHaveChanged": true
       },
-      "expectMessage": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied; refresh after the driver settles."
+      "expectMessage": "extended temperature limit 95 °C was accepted by the setter, but the bundled driver read-back reports 90 °C (its stock sentinel), so the limit could not be verified. It may or may not be applied. Refresh after the driver settles, then re-check this setting."
     },
     {
       "name": "canonical_waiver_not_set",

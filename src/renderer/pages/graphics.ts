@@ -98,7 +98,7 @@ import {
 import type { DisplayCapability, DisplaySettings, DisplayState, FrameGenOverride, FlipMode, GraphicsSettings, GraphicsState, LowLatency } from '../types.ts';
 
 export const APPLY_BTN_TEXT = 'Apply';
-export const APPLY_BTN_BUSY_TEXT = 'Applying…';
+export const APPLY_BTN_BUSY_TEXT = 'Applying...';
 // M2C-C first-apply elevation explanation (the Tuning pattern): shown right
 // before the UAC prompt (a short toast - the prompt itself is the OS's,
 // this explains why).
@@ -110,23 +110,23 @@ export const ELEVATION_CANCELED_TEXT = 'Apply requires administrator approval.';
 // never duplicate - the option lists/labels/titles/notes are the single
 // source both surfaces render from).
 export const CARD_NOTES: Record<string, string> = {
-  enduranceGaming: 'Battery-aware game tuning for supported Intel integrated or mobile graphics. Auto lets the driver manage the mode while on battery.',
-  enduranceGamingMode: 'Choose the battery target used by Endurance Gaming: 60 FPS, 40 FPS, or 30 FPS.',
-  sharedMemoryOverride: 'Changes how much system memory the integrated or mobile GPU/NPU may share. Restart Windows after applying.',
-  frameGenOverride: "Sets the driver's XeSS frame-generation override for games that use XeSS Frame Generation (the game may need a restart for the change to apply).",
-  flipMode: 'Choose how frames are synchronized with your display.',
-  frameLimit: 'A driver-level frame-rate cap. The limiter works independently of Arc Power.',
+  enduranceGaming: 'Battery-aware game tuning for supported Intel integrated or mobile graphics. Auto lets the driver pick the mode on battery.',
+  enduranceGamingMode: 'Choose the Endurance Gaming battery target: 60 FPS, 40 FPS, or 30 FPS.',
+  sharedMemoryOverride: 'Sets how much system memory the integrated or mobile GPU/NPU may share. Restart Windows after applying.',
+  frameGenOverride: "Sets the driver's XeSS frame-generation override for games that use XeSS Frame Generation. The game may need a restart to apply the change.",
+  flipMode: 'Choose how frames sync with your display.',
+  frameLimit: 'Caps the frame rate at the driver level. Works independently of Arc Power.',
   lowLatency: 'The driver\'s XeLL-based low-latency mode.',
-  prebuiltShaderDownload: 'Automatically download and cache precompiled shaders for smoother game startup and fewer shader-compilation hitches.',
+  prebuiltShaderDownload: 'Automatically downloads and caches precompiled shaders. This gives smoother game startup and fewer shader-compilation hitches.',
 };
 
 // Display-view notes for the driver-backed IGS-style controls.
-const DISPLAY_SCALING_NOTE = 'Changes may briefly flash the display.';
-const DISPLAY_SCALING_METHOD_NOTE = 'Custom mode exposes horizontal and vertical scaling.';
+const DISPLAY_SCALING_NOTE = 'Applying changes may briefly flash the display.';
+const DISPLAY_SCALING_METHOD_NOTE = 'Custom mode lets you set horizontal and vertical scaling.';
 const DISPLAY_GLOBAL_VRR_NOTE = 'Choose when variable refresh rate is used.';
 const DISPLAY_VRR_NOTE = 'Choose whether variable refresh rate is enabled.';
 const DISPLAY_SLIDERS_NOTE = 'IGS-style display color controls.';
-const DISPLAY_MANAGED_COLOR_NOTE = 'Values shown are Arc Power settings, starting from defaults. Applying replaces the corresponding IGS color adjustments; changes made in IGS are not read here.';
+const DISPLAY_MANAGED_COLOR_NOTE = 'These values are Arc Power settings, starting from defaults. Applying replaces the matching IGS color adjustments. Changes made in IGS are not read here.';
 const DISPLAY_WIRE_READONLY_NOTE = 'The driver did not report writable color-format data.';
 
 export const CARD_TITLES: Record<string, string> = {
@@ -796,7 +796,7 @@ export const graphicsPage: Page = {
     const deviceSelect = buildDeviceSelect(ctx.store, (id) => void ctx.selectDevice?.(id));
     const graphicsSubtitle = graphicsView === 'display'
       ? 'Display settings and capabilities reported by the graphics driver.'
-      : 'Driver-level graphics settings (the same state the Intel Graphics Software app manages). Changes apply on demand - nothing is applied until you press Apply.';
+      : 'Driver-level graphics settings - the same state the Intel Graphics Software app manages. Nothing is applied until you press Apply.';
     const title = pageHero({
       kicker: graphicsView === 'display' ? 'DISPLAY CONTROL' : 'GRAPHICS CONTROL',
       title: graphicsView === 'display' ? 'Display' : 'Graphics',
@@ -841,7 +841,7 @@ export const graphicsPage: Page = {
       el('div', { class: 'graphics-view-toolbar arc-page-toolbar' }, [viewToggle, displayPickerHost]),
       viewContainer,
     );
-    viewContainer.append(el('p', { class: 'page-subtitle', text: 'Loading graphics capabilities…' }));
+    viewContainer.append(el('p', { class: 'page-subtitle', text: 'Loading graphics capabilities...' }));
 
     // M10b: the view switch re-renders ONLY the sub-view container - every
     // (re)build re-registers the node maps (chip/select/slider/...) so the
@@ -875,7 +875,7 @@ export const graphicsPage: Page = {
       const subtitle = container.querySelector<HTMLElement>('.page-subtitle');
       const subtitleText = graphicsView === 'display'
         ? 'Display settings and capabilities reported by the graphics driver.'
-        : 'Driver-level graphics settings (the same state the Intel Graphics Software app manages). Changes apply on demand - nothing is applied until you press Apply.';
+        : 'Driver-level graphics settings - the same state the Intel Graphics Software app manages. Nothing is applied until you press Apply.';
       if (subtitle) {
         subtitle.textContent = subtitleText;
         subtitle.title = subtitleText;
@@ -922,7 +922,7 @@ async function renderSettingsView(view: HTMLElement, ctx: PageContext, generatio
       && (liveSelected?.deviceKey ?? live.caps?.deviceKey ?? null) === deviceKey;
   };
   clear(view);
-  view.append(el('p', { class: 'page-subtitle', text: 'Loading graphics capabilities…' }));
+  view.append(el('p', { class: 'page-subtitle', text: 'Loading graphics capabilities...' }));
   let state: GraphicsState;
   try {
     state = await api.graphicsGet(deviceId, deviceKey ?? undefined);
@@ -1342,7 +1342,7 @@ function renderCards(view: HTMLElement, ctx: PageContext): void {
       el('p', {
         class: 'card-note',
         text: state.frameLimitSource === 'rtss'
-          ? 'Uses the RTSS frame limiter when RTSS is available; falls back to the Intel driver limiter otherwise.'
+          ? 'Uses the RTSS frame limiter when available. Falls back to the Intel driver limiter otherwise.'
           : CARD_NOTES.frameLimit,
       }),
       el('div', { class: 'graphics-fps-row' }, [
@@ -1559,7 +1559,7 @@ async function renderDisplayView(view: HTMLElement, ctx: PageContext, generation
       && view.isConnected;
   };
   clear(view);
-  view.append(el('p', { class: 'page-subtitle', text: 'Loading display information…' }));
+  view.append(el('p', { class: 'page-subtitle', text: 'Loading display information...' }));
   let state: DisplayState | null = null;
   try {
     const resolved = await resolveDisplayState(s.devices, s.deviceId, (deviceId, deviceKey) => api.displayGet(deviceId, deviceKey));
@@ -2015,12 +2015,12 @@ function arcSyncRangeDisabledReason(display: DisplayState['displays'][number] | 
   // write contract at all - the mock and delegated hosts. Say so instead of
   // blaming the driver runtime.
   if (arcSync.writable === undefined) {
-    return 'This host does not report an Arc Sync write contract; the custom range needs the native elevated display path.';
+    return 'This host does not report an Arc Sync write contract. A custom range needs the native elevated display path.';
   }
   if (arcSync.writable !== true) return 'The Arc Sync profile setter is not available in this driver runtime.';
   const bounds = arcSync.rangeBounds;
   if (!bounds || !Number.isFinite(bounds.minHz) || !Number.isFinite(bounds.maxHz) || !(bounds.maxHz > bounds.minHz)) {
-    return 'The display did not report a complete refresh window, so no custom range can be admitted.';
+    return 'The display did not report a complete refresh window. No custom range can be admitted.';
   }
   // The draft wins: enabling VRR and setting the range in one Apply keeps the
   // range editable in between.
@@ -2208,7 +2208,7 @@ function buildDisplayModeRow(title: string, value: string, reason: string): HTML
   let mode = value.toLowerCase();
   const basic = el('button', { class: 'display-mode-btn', type: 'button', text: 'Basic' });
   const advanced = el('button', { class: 'display-mode-btn', type: 'button', text: 'Advanced' });
-  const advancedNote = el('p', { class: 'card-note display-mode-advanced-note', hidden: mode !== 'advanced', text: 'Advanced per-channel controls are not available through the current display control surface.' });
+  const advancedNote = el('p', { class: 'card-note display-mode-advanced-note', hidden: mode !== 'advanced', text: 'The current display control surface does not offer advanced per-channel controls.' });
   const sync = (): void => {
     basic.classList.toggle('active', mode === 'basic');
     advanced.classList.toggle('active', mode === 'advanced');
@@ -2383,7 +2383,7 @@ async function apply(ctx: PageContext, only?: string | string[]) {
       .map((key) => [key, (draft as Record<string, unknown>)[key]])) as GraphicsSettings
     : buildGraphicsSettings(draft, graphicsState, applied);
   if (!validateGraphicsSettings(payload)) {
-    toast('error', 'Apply aborted', 'The graphics payload failed validation - this is a bug.');
+    toast('error', 'Apply aborted', 'The graphics payload failed validation. This is a bug.');
     return;
   }
   if (Object.keys(payload).length === 0) {
@@ -2573,7 +2573,7 @@ async function applyDisplay(ctx: PageContext, only: string) {
     payload.replaceExistingColorSettings = true;
   }
   if (!validateDisplaySettings(payload, display)) {
-    toast('error', 'Apply aborted', 'The display payload failed validation - this is a bug.');
+    toast('error', 'Apply aborted', 'The display payload failed validation. This is a bug.');
     return;
   }
   if (Object.keys(payload).length === 0) return;
@@ -2654,7 +2654,7 @@ async function applyDisplay(ctx: PageContext, only: string) {
           (displayApplied as Record<string, unknown>)[key] = (payload as Record<string, unknown>)[key];
         }
         if (!per.internal && per.verification === 'readback-unavailable') {
-          toast('info', 'Color settings sent', per.message ?? 'The driver accepted the settings, but does not provide a live read-back.');
+          toast('info', 'Color settings sent', per.message ?? 'The driver accepted the settings. It does not provide a live read-back.');
         } else if (!per.internal && per.igsPreferredSelectionApplied) {
           toast('success', `${CONTROL_LABELS[key] ?? key} applied`, per.message ?? 'The driver will use GPU Scaling when the output requires scaling.');
         } else if (!per.internal && (per.deferred || per.preferredOnly || per.preferenceAlreadyApplied)) {
@@ -2675,7 +2675,7 @@ async function applyDisplay(ctx: PageContext, only: string) {
     if (Object.prototype.hasOwnProperty.call(payload, 'arcSyncRange')
       && out.perControl.arcSyncRange === undefined) {
       toast('error', 'Arc Sync range not applied',
-        'The display apply response did not report an Arc Sync range result, so the custom refresh window was not written.');
+        'The display apply response did not report an Arc Sync range result. The custom refresh window was not written.');
     }
     // Scaling Mode and Scaling Method are one IGS three-way control in the
     // UI, but the native payload uses the raw coupled fields. Keep both chip

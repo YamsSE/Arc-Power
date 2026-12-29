@@ -35,14 +35,14 @@ export const TDR_REVERT_WRITTEN = 'Revert written.';
  *  and an outside edit both need the same restart, so the note never claims a
  *  specific value or direction. */
 export const TDR_RESTART_NOTE =
-  'Restart Windows — this boot keeps its boot-time TDR policy.';
+  'Restart Windows - this boot keeps its boot-time TDR policy.';
 
 /**
  * Shown when the host publishes no verdict at all (Electron/mock dev broker).
  * This is a note, never a "safe" claim: the gate cannot confirm the timeout.
  */
 export const TDR_DEV_UNKNOWN_NOTE =
-  'TDR policy unknown (dev build) — safe timeout unconfirmed.';
+  'TDR policy unknown (dev build) - safe timeout unconfirmed.';
 
 export const TDR_UNSAFE_HEADLINE = 'TDR policy unsafe';
 export const TDR_UNKNOWN_HEADLINE = 'TDR policy unknown';

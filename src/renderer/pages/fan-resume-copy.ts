@@ -13,7 +13,7 @@
 
 /** The note shown while a fan-resume status read is in flight. */
 export function fanResumeLoadingNote(): string {
-  return 'Checking saved fan settings…';
+  return 'Checking saved fan settings...';
 }
 
 /** The honest note for a status read that failed for an unknown reason. */
@@ -23,7 +23,7 @@ export function fanResumeUnavailableNote(): string {
 
 /** The user-facing sentence for an uncached/again-needed fan capability probe. */
 const FAN_SUPPORT_RECHECK =
-  "Arc Power needs to re-check this GPU's fan support. Restart Arc Power, then try again.";
+  "Arc Power needs to re-check this GPU's fan support. Restart Arc Power and try again.";
 
 /**
  * Translate a fan-resume failure into user-facing copy.

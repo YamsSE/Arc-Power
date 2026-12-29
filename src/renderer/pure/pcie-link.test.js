@@ -9,7 +9,7 @@ import {
 
 const link = (currentSpeed, currentWidth, maxSpeed, maxWidth) => ({ currentSpeed, currentWidth, maxSpeed, maxWidth });
 const WIDTHS = [1, 2, 4, 8, 12, 16, 32];
-const SNAPSHOT_CAVEAT = '. Last system-info snapshot; the link may downtrain at idle and is not polled live.';
+const SNAPSHOT_CAVEAT = '. From the last system-info snapshot. The link may downtrain at idle and is not polled live.';
 const FORBIDDEN_TOOLTIP_TEXT = /max|maximum|capability|bandwidth|GB\/s|theoretical/i;
 function assertCurrentOnlyTooltip(actual, expected, message) {
   assert.equal(actual, expected, message);
@@ -417,7 +417,7 @@ test('driver status reply with current 3x8 formats pill text and honest tooltip'
   const link = pcieDriverLinkFromReply(normalized);
   assert.equal(formatPcieDriverLink(link), 'PCIe 3.0 x8');
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(link),
-    'Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot; not polled live.');
+    'Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot. It is not polled live.');
   assert.doesNotMatch(formatPcieDriverLink(link), /x4|maximum|capability/i, 'the maximum is never inline');
   // Gen6 driver current uses the same generation/width grammar.
   const gen6 = pcieDriverLinkFromReply(normalizePcieDriverReply(driverReply({
@@ -425,25 +425,25 @@ test('driver status reply with current 3x8 formats pill text and honest tooltip'
   }), driverRequest));
   assert.equal(formatPcieDriverLink(gen6), 'PCIe 6.0 x16');
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(gen6),
-    'Intel driver reports PCIe 6.0 x16 (link status: unknown). One-shot snapshot; not polled live.');
+    'Intel driver reports PCIe 6.0 x16 (link status: unknown). One-shot snapshot. It is not polled live.');
   // an ok/good reply uses the same inline grammar with its status stated.
   const ok = pcieDriverLinkFromReply(normalizePcieDriverReply(driverReply({
     kind: 'ok', status: 'good', current: { gen: 4, width: 8 }, max: { gen: 4, width: 16 },
   }), driverRequest));
   assert.equal(formatPcieDriverLink(ok), 'PCIe 4.0 x8');
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(ok),
-    'Intel driver reports PCIe 4.0 x8 (link status: good). One-shot snapshot; not polled live.');
+    'Intel driver reports PCIe 4.0 x8 (link status: good). One-shot snapshot. It is not polled live.');
   // a mock source is labelled as mock.
   const mock = pcieDriverLinkFromReply(normalizePcieDriverReply(driverReply({ source: 'mock' }), driverRequest));
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(mock),
-    'Mock Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot; not polled live.');
+    'Mock Intel driver reports PCIe 3.0 x8 (link status: unknown). One-shot snapshot. It is not polled live.');
   // status labels map honestly.
   const issues = pcieDriverLinkFromReply(normalizePcieDriverReply(driverReply({ status: 'stability-issues' }), driverRequest));
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(issues),
-    'Intel driver reports PCIe 3.0 x8 (link status: stability issues). One-shot snapshot; not polled live.');
+    'Intel driver reports PCIe 3.0 x8 (link status: stability issues). One-shot snapshot. It is not polled live.');
   const quality = pcieDriverLinkFromReply(normalizePcieDriverReply(driverReply({ status: 'quality-issues' }), driverRequest));
   assertCurrentOnlyTooltip(pcieDriverLinkTooltip(quality),
-    'Intel driver reports PCIe 3.0 x8 (link status: quality issues). One-shot snapshot; not polled live.');
+    'Intel driver reports PCIe 3.0 x8 (link status: quality issues). One-shot snapshot. It is not polled live.');
 });
 
 test('driver reply without current stays unknown; untrusted replies fail closed', () => {

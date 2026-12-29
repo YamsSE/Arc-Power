@@ -150,7 +150,7 @@ type IntelDashboardApi = {
 const intelDashboardApi = api as typeof api & IntelDashboardApi;
 
 export function intelDriverNoticeAction(downloaded: boolean): string {
-  return downloaded ? 'Install new Driver now' : 'New Driver Version Available';
+  return downloaded ? 'Install new driver now' : 'New driver version available';
 }
 
 export async function confirmIntelDriverInstallTransition(
@@ -212,7 +212,7 @@ function renderIntelDriverAction(key: string): void {
                 entry.downloaded = status.downloaded;
                 renderIntelDriverAction(key);
               }).catch(() => undefined);
-              toast('error', 'Intel driver installer failed', 'Could not launch the interactive installer. Your PC has not been changed. Please try again.');
+              toast('error', 'Intel driver installer failed', 'Could not launch the interactive installer. Your PC was not changed. Try again.');
               renderIntelDriverAction(key);
             });
           },
@@ -478,7 +478,7 @@ function updatePulsePath(lane: DashboardPulseLane, id: DashboardPulseId, label: 
   if (emptyNode) {
     const showEmpty = summary.state === 'no-data';
     emptyNode.hidden = !showEmpty;
-    if (showEmpty) emptyNode.textContent = summary.total === 0 ? 'Waiting for samples\u2026' : 'No data';
+    if (showEmpty) emptyNode.textContent = summary.total === 0 ? 'Waiting for samples...' : 'No data';
   }
   const bands = lane.gapBandNodes.get(id) ?? [];
   const runs = summary.hasInternalGap ? internalSparklineGapRuns(points) : [];
@@ -1138,7 +1138,7 @@ function lastSessionEmptyNote(text: string): HTMLElement {
 }
 
 function renderLastSessionBody(session: GameSession | null, catalog: GameCatalogEntry[]): HTMLElement {
-  if (!session) return lastSessionEmptyNote('No completed sessions yet. Play a catalogued game while telemetry is running.');
+  if (!session) return lastSessionEmptyNote('No completed sessions yet. Play a catalogued game with telemetry running.');
   const game = resolveSessionGame(session, catalog);
   const artwork = gameArtworkModel(game.banner, game.artwork, game.displayName);
   const summary = formatSessionSummary(session);
@@ -1174,7 +1174,7 @@ function renderLastSessionBody(session: GameSession | null, catalog: GameCatalog
 }
 
 function renderDashboardLastSessionCard(): HTMLElement {
-  const body = el('div', { class: 'dashboard-last-session-body' }, [lastSessionEmptyNote('Loading last session…')]);
+  const body = el('div', { class: 'dashboard-last-session-body' }, [lastSessionEmptyNote('Loading last session...')]);
   const refresh = el('button', {
     class: 'btn btn-ghost btn-sm dashboard-last-session-refresh',
     type: 'button',
@@ -1306,7 +1306,7 @@ export const dashboardPage: Page = {
       pageHero({
         kicker: 'SYSTEM OVERVIEW',
         title: 'Dashboard',
-        subtitle: 'Hardware inventory and live telemetry for every installed graphics adapter.',
+        subtitle: 'Your hardware inventory and live telemetry for every installed graphics adapter.',
         heroClass: 'arc-page-hero dashboard-hud-header',
         copyClass: 'arc-page-hero-copy dashboard-hud-header-copy',
         titleClass: 'page-title dashboard-hud-title',
@@ -1428,12 +1428,12 @@ export const dashboardPage: Page = {
                     ? [el('div', { class: 'kv', 'data-label': 'Shared GPU Memory' }, [el('span', { text: `${formatGpuMemoryGb(sharedMemoryBytesOf(null, s.osGpu))} GB` })])]
                     : []),
                 ]),
-                el('p', { class: 'card-note', text: 'Non supported GPU - overclocking requires an Intel Arc GPU; this state is permanent on non-Intel machines.' }),
+                el('p', { class: 'card-note', text: 'Unsupported GPU - overclocking requires an Intel Arc GPU. This state is permanent on non-Intel machines.' }),
               ]),
             ]
           : device
             ? [dashboardGpuCard(device, 0, gpuOrder.count, s, activeDashboardKey === null || dashboardDeviceKey(device) === activeDashboardKey)]
-            : [el('section', { class: 'card device-card' }, [el('div', { class: 'card-body', text: s.bootError ?? 'Searching for a graphics device…' })])]),
+            : [el('section', { class: 'card device-card' }, [el('div', { class: 'card-body', text: s.bootError ?? 'Searching for a graphics device...' })])]),
 
         ...dashboardDevices.slice(1).map((gpu, index) => dashboardGpuCard(gpu, index + 1, gpuOrder.count, s, activeDashboardKey === null || dashboardDeviceKey(gpu) === activeDashboardKey)),
 

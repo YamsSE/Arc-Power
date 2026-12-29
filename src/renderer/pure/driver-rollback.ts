@@ -128,7 +128,7 @@ export function rollbackErrorCopy(version: string, err: unknown): string {
     ? String((err as { name?: unknown }).name ?? '')
     : '';
   if (message.includes('not available in the official catalog')) {
-    return `Intel driver ${version} isn't available in Intel's current catalog. It may have been removed or isn't offered for this device — check Intel's download page, then try again.`;
+    return `Intel driver ${version} isn't available in Intel's current catalog. It may have been removed or isn't offered for this device - check Intel's download page and try again.`;
   }
   const transport = err instanceof TypeError
     || name === 'AbortError'

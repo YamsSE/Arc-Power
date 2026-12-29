@@ -56,11 +56,11 @@ test('profile transfer constants are the decided product sentences', () => {
   assert.equal(PROFILE_TRANSFER_IMPORT_TITLE, 'Import tuning profiles from a JSON file using the Windows open dialog');
   assert.equal(PROFILE_TRANSFER_EXPORT_LABEL, 'Export');
   assert.equal(PROFILE_TRANSFER_IMPORT_LABEL, 'Import');
-  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL, 'Exporting\u2026');
-  assert.equal(PROFILE_TRANSFER_IMPORTING_LABEL, 'Importing\u2026');
-  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL.includes('...'), false);
-  assert.equal(PROFILE_TRANSFER_IMPORTING_LABEL.includes('...'), false);
-  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL.codePointAt('Exporting'.length), 0x2026);
+  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL, 'Exporting...');
+  assert.equal(PROFILE_TRANSFER_IMPORTING_LABEL, 'Importing...');
+  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL.includes('...'), true);
+  assert.equal(PROFILE_TRANSFER_IMPORTING_LABEL.includes('...'), true);
+  assert.equal(PROFILE_TRANSFER_EXPORTING_LABEL.codePointAt('Exporting'.length), 0x2e);
 });
 
 test('profile transfer mode is native only when the backend is not mock and both file methods exist', () => {
@@ -83,10 +83,10 @@ test('profile transfer button state idles both buttons and marks both busy for t
   assert.equal(idle.importButton.busy, false);
 
   const exporting = profileTransferButtonState('export');
-  assert.equal(exporting.exportButton.label, 'Exporting\u2026');
+  assert.equal(exporting.exportButton.label, 'Exporting...');
   assert.equal(exporting.importButton.label, 'Import');
-  assert.equal(exporting.exportButton.label.includes('...'), false);
-  assert.equal(exporting.exportButton.label.codePointAt('Exporting'.length), 0x2026);
+  assert.equal(exporting.exportButton.label.includes('...'), true);
+  assert.equal(exporting.exportButton.label.codePointAt('Exporting'.length), 0x2e);
   assert.equal(exporting.exportButton.ariaDisabled, true);
   assert.equal(exporting.importButton.ariaDisabled, true);
   assert.equal(exporting.exportButton.busy, true);
@@ -94,9 +94,9 @@ test('profile transfer button state idles both buttons and marks both busy for t
 
   const importing = profileTransferButtonState('import');
   assert.equal(importing.exportButton.label, 'Export');
-  assert.equal(importing.importButton.label, 'Importing\u2026');
-  assert.equal(importing.importButton.label.includes('...'), false);
-  assert.equal(importing.importButton.label.codePointAt('Importing'.length), 0x2026);
+  assert.equal(importing.importButton.label, 'Importing...');
+  assert.equal(importing.importButton.label.includes('...'), true);
+  assert.equal(importing.importButton.label.codePointAt('Importing'.length), 0x2e);
   assert.equal(importing.exportButton.ariaDisabled, true);
   assert.equal(importing.importButton.ariaDisabled, true);
   assert.equal(importing.exportButton.busy, true);

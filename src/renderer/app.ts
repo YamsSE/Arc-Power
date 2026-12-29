@@ -135,7 +135,7 @@ api.onRenderProcessRestarted?.((payload) => {
       : payload?.recovery && payload.recovery.startsWith('failed:')
         ? ' The pre-sweep restore could not be verified; it will be retried.'
         : '';
-    toast('warn', 'Renderer restarted', process + ' stopped responding and the window was rebuilt.' + recovery);
+    toast('warn', 'Renderer restarted', process + ' stopped responding. The window was rebuilt.' + recovery);
     return;
   }
   if (run.runId === lastInterruptedRunId) return;
@@ -180,7 +180,7 @@ api.onRenderProcessRestarted?.((payload) => {
 });
 let sidebarUpdateButton: HTMLButtonElement | null = null;
 
-const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
+const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine is idle until you start recording.';
 const INITIAL_RECORDING_STATUS: RecordingEngineState = {
   available: false,
   running: false,
@@ -604,7 +604,7 @@ function installSidebarResize(): void {
   const handle = el('div', {
     class: 'sidebar-resize-handle', role: 'separator', tabindex: 0, 'aria-label': 'Resize sidebar',
     'aria-orientation': 'vertical', 'aria-valuemin': SIDEBAR_MIN_WIDTH, 'aria-valuemax': SIDEBAR_MAX_WIDTH,
-    title: 'Drag to resize the sidebar. Use the arrow keys for precise sizing.',
+    title: 'Drag to resize the sidebar. Use the arrow keys for finer steps.',
   }) as HTMLDivElement;
   body.insertBefore(handle, shell);
   applySidebarWidth(body, readSidebarWidth());
@@ -1033,8 +1033,8 @@ async function applyStartupRgbProfile(devices: Array<{ id: number; pciDeviceId?:
   const fail = (): void => {
     store.set({ rgbStartupResult: { status: 'failed', profileName: profile.name, effect: isEffect, at: Date.now() } });
     toast('warn', 'Startup RGB profile not applied', isEffect
-      ? `“${profile.name}” could not be started at startup. Open the RGB page to apply it manually.`
-      : `“${profile.name}” could not be sent to the card at startup. Open the RGB page to apply it manually.`);
+      ? `Could not start "${profile.name}" at startup. Open the RGB page to apply it manually.`
+      : `Could not send "${profile.name}" to the card at startup. Open the RGB page to apply it manually.`);
   };
   let ready = false;
   try {
@@ -1359,8 +1359,8 @@ async function boot() {
           ? 'your last verified tuning'
           : null;
       toast('warn', 'Tuning restored at startup',
-        'The previous session ended unexpectedly; '
-        + (target ? 'tuning was reset to ' + target : 'the saved tuning was restored')
+        'The previous session ended unexpectedly. '
+        + (target ? 'Tuning was reset to ' + target : 'The saved tuning was restored')
         + (recovery.detail ? ' (' + recovery.detail + ')' : '') + '. '
         + 'Open Tuning to reapply a profile or reset the controls.',
         openTuning);

@@ -162,7 +162,7 @@ export function createDeferredResultOperations(deps: {
   }
 
   async function assertNoActiveProfile(key: string): Promise<void> {
-    if (await activeProfileIdFor(key) !== null) throw new Error('A profile is active on this GPU; deactivate it before applying.');
+    if (await activeProfileIdFor(key) !== null) throw new Error('A profile is active on this GPU. Deactivate it before applying.');
   }
 
   /** Save the live target and prove its activation (one retry). */
@@ -380,14 +380,14 @@ export function createDeferredResultOperations(deps: {
     journal?: AutoOcJournal | null;
   }): Promise<{ ok: boolean; message: string }> {
     if (typeof api.recoveryTransaction !== 'function') {
-      return { ok: false, message: 'Stock recovery is unavailable because exclusive access cannot be verified. No recovery writes were made; the journal remains set.' };
+      return { ok: false, message: 'Stock recovery is unavailable because exclusive access cannot be verified. No recovery writes were made. The journal remains set.' };
     }
     const request = stockRecoveryRequest({
       expectedTarget: target.expectedTarget,
       journal: target.journal ?? null,
     });
     if (!request) {
-      return { ok: false, message: 'Stock recovery needs a verified GPU target and an exact pending journal record; no recovery write was made.' };
+      return { ok: false, message: 'Stock recovery needs a verified GPU target and an exact pending journal record. No recovery write was made.' };
     }
     let reply;
     try {
@@ -427,7 +427,7 @@ export function createDeferredResultOperations(deps: {
     // at the next boot. A captured curve is deliberately NOT written over the
     // new profile: activation owns the curve. That note never keeps the journal.
     const curveWarning: string | null = mode === 'core' && snapshot.baseline.vfCurve && snapshot.baseline.vfCurve.length >= 2
-      ? 'The pre-run VF curve was left unchanged: the activated profile owns the VF curve.'
+      ? 'The pre-run VF curve was left unchanged - the activated profile owns the VF curve.'
       : null;
     const journalCleared = await clearJournalWithRetry(() => api.autoOcJournalClear());
     return { transaction, journalCleared, curveWarning };

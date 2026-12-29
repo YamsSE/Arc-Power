@@ -207,7 +207,7 @@
     "running": false,
     "mode": null,
     "startedAt": null,
-    "error": "Capture engine idle until recording is requested",
+    "error": "Capture engine is idle until you start recording.",
     "encoders": [],
     "audioInputs": [],
     "audioOutputs": [],

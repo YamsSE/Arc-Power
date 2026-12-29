@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub const ALCHEMIST_NEGATIVE_VOLT_OFFSET_MIN_V: f64 = -0.200;
 pub const OC_MODE_STOCK: &str = "stock";
 pub const OC_MODE_ADVANCED: &str = "advanced";
-pub const OC_MODE_REFUSAL_MSG: &str = "This value is beyond the standard Intel limit and Advanced OC Mode is off. Enable Advanced OC Mode to apply extended power/temperature limits. Nothing was changed.";
+pub const OC_MODE_REFUSAL_MSG: &str = "This value is above the standard Intel limit and Advanced OC Mode is off. Turn on Advanced OC Mode to apply extended power and temperature limits. Nothing was changed.";
 pub const OC_CEILING_REFUSAL_MSG: &str = "This value is above the maximum the GPU can accept. Nothing was changed.";
 pub const EXTENDED_UNAVAILABLE_MSG: &str = "extended power/temp limit requires the bundled 2023 IGCL runtime - it failed to load on this driver";
 
@@ -131,38 +131,38 @@ pub(crate) fn a380_power_exception_route(
     use A380PowerRefusalKind::{Ceiling, Identity, Unsupported, Waiver, Witness};
     if !super::device_limits::is_a380_pci(pci_device_id) { return Ok(A380PowerRoute::NotApplicable); }
     if !requested_w.is_finite() {
-        return Err(A380PowerRefusal::new(Unsupported, "A380 power limit must be finite; no settings were written"));
+        return Err(A380PowerRefusal::new(Unsupported, "A380 power limit must be finite. No settings were written"));
     }
     let range = raw_range.ok_or_else(|| A380PowerRefusal::new(Witness,
-        "A380 V1 power exception requires a raw same-device DriverStore witness; no settings were written"))?;
+        "A380 V1 power exception requires a raw same-device DriverStore witness. No settings were written"))?;
     let (min, max, step) = power_witness_values(range).ok_or_else(|| A380PowerRefusal::new(Witness,
-        "A380 V1 power exception requires valid raw DriverStore W min/max/step values; no settings were written"))?;
+        "A380 V1 power exception requires valid raw DriverStore W min/max/step values. No settings were written"))?;
     if requested_w <= max { return Ok(A380PowerRoute::DriverStore); }
     if stored_mode != OC_MODE_ADVANCED {
         return Err(A380PowerRefusal::new(Waiver,
-            "Advanced OC Mode is required for A380 power above the raw V2 ceiling; no settings were written"));
+            "Advanced OC Mode is required for A380 power above the raw V2 ceiling. No settings were written"));
     }
     if !waiver_accepted {
         return Err(A380PowerRefusal::new(Waiver,
-            "The A380 overclocking waiver is required for V1 power above the raw V2 ceiling; no settings were written"));
+            "The A380 overclocking waiver is required for V1 power above the raw V2 ceiling. No settings were written"));
     }
     if unique_identity == Some(false) {
         return Err(A380PowerRefusal::new(Identity,
-            "The A380 physical GPU identity is missing or ambiguous; no settings were written"));
+            "The A380 physical GPU identity is missing or ambiguous. No settings were written"));
     }
     let ceiling = a380_v1_power_ceiling(range).ok_or_else(|| A380PowerRefusal::new(Witness,
-        "The A380 raw power grid has no point within the 75 W V1 policy ceiling; no settings were written"))?;
+        "The A380 raw power grid has no point within the 75 W V1 policy ceiling. No settings were written"))?;
     let grid = (requested_w - min) / step;
     let nearest = grid.round();
     let grid_tolerance = f64::EPSILON * 64.0 * grid.abs().max(1.0);
     if !grid.is_finite() || (grid - nearest).abs() > grid_tolerance {
         return Err(A380PowerRefusal::new(Ceiling,
-            "The requested A380 power limit is not on the raw DriverStore min/step grid; no settings were written"));
+            "The requested A380 power limit is not on the raw DriverStore min/step grid. No settings were written"));
     }
     let watts_tolerance = f64::EPSILON * 64.0 * requested_w.abs().max(1.0);
     if requested_w > ceiling + watts_tolerance {
         return Err(A380PowerRefusal::new(Ceiling,
-            format!("The requested A380 power limit exceeds the validated V1 policy ceiling of {ceiling} W; no settings were written")));
+            format!("The requested A380 power limit exceeds the validated V1 policy ceiling of {ceiling} W. No settings were written")));
     }
     Ok(A380PowerRoute::LegacyV1 { ceiling_w: ceiling })
 }

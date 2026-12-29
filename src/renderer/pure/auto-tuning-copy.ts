@@ -17,11 +17,11 @@ const SHORT_STAGE_WINDOWS = AUTO_OC_PL_SOAK_SEC === AUTO_OC_VOLT_SOAK_SEC
 
 export const TUNING_FINISHED_CAVEAT = 'Windows ' + SHORT_STAGE_WINDOWS + ' · '
   + AUTO_OC_CORE_SOAK_SEC + ' s core · ' + AUTO_OC_VRAM_SOAK_SEC + ' s VRAM · '
-  + AUTO_OC_FINAL_VALIDATION_SEC + ' s final; not a game-stability guarantee';
+  + AUTO_OC_FINAL_VALIDATION_SEC + ' s final. Not a game-stability guarantee';
 
 /** The Undervolt walk: one 24 s candidate window, then the 60 s validation. */
 export const UNDERVOLT_FINISHED_CAVEAT = 'Windows ' + VF_UNDERVOLT_WINDOW_SEC + ' s per candidate · '
-  + VF_UNDERVOLT_VALIDATION_SEC + ' s validation; not a game-stability guarantee';
+  + VF_UNDERVOLT_VALIDATION_SEC + ' s validation. Not a game-stability guarantee';
 
 function signedMv(value: number | null | undefined): string | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;

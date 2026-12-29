@@ -135,19 +135,19 @@ export function bootApplyState(input: BootApplyInput): { reason: BootApplyReason
   if (input.blocked) {
     return {
       reason: 'blocked',
-      note: `Applies ${names} whenever Arc Power starts. This copy cannot start with Windows from its current folder, so it applies on your next manual launch.`,
+      note: `Applies ${names} whenever Arc Power starts. This copy cannot start with Windows from its current folder, so it applies only when you launch Arc Power yourself.`,
     };
   }
   if (!input.applyOnBoot) {
     return {
       reason: 'unregistered',
-      note: 'Applies nothing yet: Windows has no working Arc Power start-up task. Turn on Start with Windows in Settings to create the shared start-up task.',
+      note: 'Applies nothing yet - Windows has no working Arc Power start-up task. Turn on Start with Windows in Settings to create it.',
     };
   }
   if (input.elevated === false) {
     return {
       reason: 'elevation',
-      note: `Applies ${names} when Windows starts Arc Power. Arc Power is not running with administrator rights, so this launch cannot apply the profile; open Arc Power from the Start menu and approve the prompt to apply it now.`,
+      note: `Applies ${names} when Windows starts Arc Power. Arc Power is not running with administrator rights, so this launch cannot apply the profile. Open Arc Power from the Start menu and approve the prompt to apply it now.`,
     };
   }
   return { reason: 'ready', note: `Applies ${names} when Arc Power starts.` };

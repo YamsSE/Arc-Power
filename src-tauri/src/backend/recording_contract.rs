@@ -91,8 +91,8 @@ pub fn recording_rate_control_quality_max(rate_control: &str, encoder_id: Option
 
 pub fn recording_bitrate_range(resolution: &str) -> Value {
     let (min,max,step,default,label)=match resolution {
-        "480p"=>(1500,2500,100,2000,"1,500–2,500 Kbps"),"720p"=>(2500,5000,100,3500,"2,500–5,000 Kbps"),"900p"=>(3500,7000,100,5000,"3,500–7,000 Kbps"),
-        "1080p"=>(4000,8000,100,6000,"4,000–8,000 Kbps"),"1440p"=>(8000,12000,100,10000,"8,000–12,000 Kbps"),"4k"=>(15000,50000,500,20000,"15,000–25,000+ Kbps"),_ =>(4000,8000,100,8000,"4,000–8,000 Kbps")};
+        "480p"=>(1500,2500,100,2000,"1,500-2,500 Kbps"),"720p"=>(2500,5000,100,3500,"2,500-5,000 Kbps"),"900p"=>(3500,7000,100,5000,"3,500-7,000 Kbps"),
+        "1080p"=>(4000,8000,100,6000,"4,000-8,000 Kbps"),"1440p"=>(8000,12000,100,10000,"8,000-12,000 Kbps"),"4k"=>(15000,50000,500,20000,"15,000-25,000+ Kbps"),_ =>(4000,8000,100,8000,"4,000-8,000 Kbps")};
     json!({"min":min,"max":max,"step":step,"default":default,"label":label})
 }
 pub fn clamp_recording_bitrate(value: Option<&Value>, resolution: &str) -> f64 {

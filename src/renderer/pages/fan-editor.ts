@@ -196,7 +196,7 @@ export function renderFanEditor(container: HTMLElement, ctx: PageContext): void 
   clear(container);
 
   if (!caps || !state) {
-    container.append(el('p', { class: 'page-subtitle', text: 'Loading fan state…' }));
+    container.append(el('p', { class: 'page-subtitle', text: 'Loading fan state...' }));
     return;
   }
   if (s.deviceId === null) {
@@ -266,7 +266,7 @@ export function renderFanResumeCard(ctx: PageContext): FanResumeCard | null {
   const key = ctx.store.get().devices.find((device) => device.id === selectedDeviceId)?.deviceKey;
   if (!key) return null;
   const input = el('input', { type: 'checkbox', class: 'arc-sleep-toggle', role: 'switch', 'aria-label': 'Reapply fan settings after sleep', disabled: true });
-  const message = el('p', { class: 'card-note', text: 'Reapplies the last fan mode saved with Apply after Windows sleep or hibernate. Auto restores driver stock; Manual restores your curve. Arc Power must stay in the tray.' });
+  const message = el('p', { class: 'card-note', text: 'Restores the last fan mode saved with Apply after Windows sleep or hibernate. Auto restores driver stock; Manual restores your curve. Arc Power must stay in the tray.' });
   const card = el('div', { class: 'fan-resume-inline' }, [
     el('div', { class: 'arc-sleep-panel-heading' }, [
       el('div', {}, [el('h2', { class: 'card-title', text: 'Arc Hibernation Fix' }), el('p', { class: 'card-note', text: 'Reapply fan settings after sleep' })]), input,
@@ -513,7 +513,7 @@ function renderReadOnly(container: HTMLElement, ctx: PageContext, points: CurveP
         ]),
         fanAxis(),
       ]),
-      el('p', { class: 'card-note', text: 'Fan editing is unavailable because control could not be confirmed. The fan remains under driver or GPU utility management.' }),
+      el('p', { class: 'card-note', text: 'Fan editing is unavailable: control could not be confirmed. The fan remains under driver or GPU utility management.' }),
     ]),
   );
 }
@@ -708,7 +708,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
       const maxReached = editor.points.length >= maxPoints;
 
       editorInner.append(
-        el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it; click a point to edit fan speed or temperature.' }),
+        el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it. Click a point to edit fan speed or temperature.' }),
         stage,
         el('div', { class: 'fan-axis' }, [
           el('span', { text: `${domain.minT} °C` }),
@@ -795,7 +795,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
     const selectedDevice = live.devices.find((device) => device.id === deviceId) ?? null;
     const settings = buildFanSettings(editor.mode, editor.points, editor.fixedPct);
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Apply aborted', 'The settings payload failed validation - this is a bug.');
+      toast('error', 'Apply aborted', 'The settings payload failed validation. This is a bug.');
       return;
     }
     // M17 (B50-class): on OC-locked devices there is no waiver to accept -
@@ -804,7 +804,7 @@ function renderEditor(container: HTMLElement, ctx: PageContext, editor: EditorSt
     const waiverRequired = caps.overclockingSupported !== false;
     const decision = await ensureWaiver(deviceId, caps.waiverAccepted, caps.deviceName || 'this GPU', waiverRequired, selectedDevice);
     if (decision === 'cancelled') {
-      toast('info', 'Apply cancelled', 'The warranty waiver must be accepted before changing fan settings.');
+      toast('info', 'Apply cancelled', 'Accept the warranty waiver before changing fan settings.');
       return;
     }
     // M4-A: an in-page acceptance patches the store caps IMMEDIATELY (not

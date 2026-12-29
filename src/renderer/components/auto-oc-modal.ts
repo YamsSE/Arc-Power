@@ -675,11 +675,11 @@ export function showAutoOcModal(
     if (operation !== null) {
       if (undervoltRun && !undervoltCancelled) {
         undervoltCancelled = true;
-        lastMessage = 'Cancelling after the current step…';
+        lastMessage = 'Cancelling after the current step...';
         paint();
       } else if (running && !cancelled) {
         cancelled = true;
-        lastMessage = 'Cancelling after the current step…';
+        lastMessage = 'Cancelling after the current step...';
         paint();
       }
       return;
@@ -911,7 +911,7 @@ export function showAutoOcModal(
     pending.outcome = 'applying';
     pending.error = null;
     pendingErrorKind = 'none';
-    pendingStatusLine = 'Applying…';
+    pendingStatusLine = 'Applying...';
     pendingRetryAvailable = false;
     pendingCleanupPending = false;
     updatePendingFlyin();
@@ -919,7 +919,7 @@ export function showAutoOcModal(
     try {
       const { transaction, journalCleared, curveWarning } = await resultOps.applyResult(
         snapshot, pending.comparison.mode, target, selected, kind, undervoltStatus, () => {
-          pendingStatusLine = 'Restoring the pre-test settings…';
+          pendingStatusLine = 'Restoring the pre-test settings...';
           updatePendingFlyin();
         });
       if (transaction.kind !== 'success') {
@@ -931,8 +931,8 @@ export function showAutoOcModal(
           pending.error = transaction.message + (transaction.restored ? ' ' + APPLY_FAILED_RESTORED_MESSAGE : ' The pre-test settings were not automatically restored.')
             + (isVfCleanupLatched(snapshot.deviceKey) ? ' VF cleanup is pending; no automatic recovery is available.' : '');
           if (transaction.profileActive) pending.error += transaction.profileUnknown
-            ? ' Active profile state is unknown; automatic restore was not attempted.'
-            : ' A profile is active; automatic restore was not attempted.';
+            ? ' Active profile state is unknown. Automatic restore was not attempted.'
+            : ' A profile is active. Automatic restore was not attempted.';
           pendingErrorKind = transaction.restored ? 'apply-failed' : 'restore-failed';
           pendingStatusLine = transaction.restored ? 'Not applied.' : 'Restore not verified.';
         } else {
@@ -967,7 +967,7 @@ export function showAutoOcModal(
           if (status) status.applied = false;
           pendingCleanupPending = true;
           pending.outcome = 'error';
-          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery. The journal remains set until the host clears it.';
           pendingErrorKind = 'save-failed';
           pendingProfileActive = true;
           pendingStatusLine = 'Cleanup pending.';
@@ -981,13 +981,13 @@ export function showAutoOcModal(
         if (curveWarning) toast('info', title, curveWarning);
         // The one-step-safer tuple was never re-tested: only the exact tuple
         // the run validated may be called verified.
-        else if (kind === 'safe') toast('success', title, 'Safer settings applied; profile saved. The safer step was not re-tested.');
-        else toast('success', title, 'Verified settings active; profile saved.');
+        else if (kind === 'safe') toast('success', title, 'Safer settings applied and profile saved. The safer step was not re-tested.');
+        else toast('success', title, 'Verified settings active and profile saved.');
       } else {
         if (!journalCleared) {
           pendingCleanupPending = true;
           pending.outcome = 'error';
-          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery; the journal remains set until the host clears it.';
+          pending.error = 'The settings are applied, but the recovery journal could not be cleared. Retry clearing the journal, or use Reset to Defaults to run the host recovery. The journal remains set until the host clears it.';
           pendingErrorKind = 'save-failed';
           pendingProfileActive = true;
           pendingStatusLine = 'Cleanup pending.';
@@ -999,8 +999,8 @@ export function showAutoOcModal(
         void refresh();
         toast('success', kind === 'safe' ? 'Safe Auto Tune applied' : 'Auto Tuning applied',
           kind === 'safe'
-            ? 'Safer curve applied; profile saved. The safer step was not re-tested.'
-            : 'Verified curve active; profile saved.');
+            ? 'Safer curve applied and profile saved. The safer step was not re-tested.'
+            : 'Verified curve active and profile saved.');
       }
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
@@ -1010,7 +1010,7 @@ export function showAutoOcModal(
         // verdict. Never restore over a potentially active profile.
         pendingProfileActive = true;
         pendingRetryAvailable = false;
-        pending.error = message + ' The active profile and pre-test settings could not be verified; automatic restore was not attempted.';
+        pending.error = message + ' The active profile and pre-test settings could not be verified. Automatic restore was not attempted.';
         pendingErrorKind = 'restore-failed';
         pendingStatusLine = 'Restore not verified.';
       } else {
@@ -1039,13 +1039,13 @@ export function showAutoOcModal(
     pending.outcome = 'applying';
     pending.error = null;
     pendingErrorKind = 'none';
-    pendingStatusLine = 'Clearing the recovery journal…';
+    pendingStatusLine = 'Clearing the recovery journal...';
     updatePendingFlyin();
     try {
       const cleared = await resultOps.retryJournalClear();
       if (!cleared) {
         pending.outcome = 'error';
-        pending.error = 'The recovery journal could not be cleared. The settings are applied; the journal remains set until the host clears it.';
+        pending.error = 'The recovery journal could not be cleared. The settings are applied. The journal remains set until the host clears it.';
         pendingErrorKind = 'save-failed';
         pendingStatusLine = 'Cleanup pending.';
         updatePendingFlyin();
@@ -1110,7 +1110,7 @@ export function showAutoOcModal(
       pendingReset = { ...base, busy: true, message: null };
       pending.error = null;
       pendingErrorKind = 'none';
-      pendingStatusLine = 'Running the host recovery…';
+      pendingStatusLine = 'Running the host recovery...';
       updatePendingFlyin();
       let reply: RecoveryTransactionReply | null = null;
       try {
@@ -1355,7 +1355,7 @@ export function showAutoOcModal(
     return el('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm auto-oc-recheck',
-      text: capsRecheckBusy ? 'Re-checking…' : 'Re-check GPU',
+      text: capsRecheckBusy ? 'Re-checking...' : 'Re-check GPU',
       disabled: capsRecheckBusy || running || undervoltRun || recoveryBusy || operation !== null || undefined,
       'aria-busy': capsRecheckBusy ? 'true' : undefined,
       onClick: () => void recheckGpu(),
@@ -1422,7 +1422,7 @@ export function showAutoOcModal(
     if (recoveryOwnsModal()) {
       return {
         ok: false,
-        reason: 'Recovery is running on this GPU; the Undervolt test is unavailable until it finishes.',
+        reason: 'Recovery is running on this GPU. The Undervolt test is unavailable until it finishes.',
         target: expectedTarget,
       };
     }
@@ -1711,7 +1711,7 @@ export function showAutoOcModal(
       // its own restore verdict.
       timer = setTimeout(() => reject(new Error(
         'GPU write unanswered in ' + GPU_WRITE_DEADLINE_MS / 1000
-        + ' s; the driver may be wedged.')), GPU_WRITE_DEADLINE_MS);
+        + ' s. The driver may be wedged.')), GPU_WRITE_DEADLINE_MS);
     });
     try {
       return await Promise.race([applyPatch(patch, binding, runnerLease), deadline]);
@@ -1761,7 +1761,7 @@ export function showAutoOcModal(
         const liveCurve = Array.isArray(fresh?.vfCurve) ? fresh!.vfCurve! : null;
         const stockCurve = Array.isArray(fresh?.vfCurveDefault) ? fresh!.vfCurveDefault! : null;
         if (!liveCurve || !stockCurve) {
-          throw new Error('The VF curve could not be read before the retest; nothing was written.');
+          throw new Error('The VF curve could not be read before the retest. Nothing was written.');
         }
         const outcome = await applyVerifiedCurveWrite({
           requested: curve.map((point) => ({ ...point })),
@@ -2121,8 +2121,8 @@ export function showAutoOcModal(
       class: 'auto-oc-modal-note auto-oc-tdr-abort-policy',
       dataset: { tdrAbortPolicy: 'true' },
       text: scanMode === 'vf'
-        ? 'A failed validation restores the stock curve — or ends failed if unverified.'
-        : 'A failed validation restores pre-sweep settings — or ends failed if unverified.',
+        ? 'A failed validation restores the stock curve, or ends failed if unverified.'
+        : 'A failed validation restores pre-sweep settings, or ends failed if unverified.',
     }));
     if (tdrState.error) {
       panel.append(summarizedParagraph(tdrState.error, { class: 'auto-oc-refusal', role: 'status' }));
@@ -2236,7 +2236,7 @@ export function showAutoOcModal(
     cancelled = false;
     status = null;
     lastProfile = null;
-    lastMessage = preview ? 'Preview: simulating the staged sweep (no GPU writes).' : 'Starting the staged sweep…';
+    lastMessage = preview ? 'Preview: simulating the staged sweep (no GPU writes).' : 'Starting the staged sweep...';
     paint();
     let runPlan = plan;
     // The fresh read the run's baseline comes from; the snapshot clones it.
@@ -2450,13 +2450,13 @@ export function showAutoOcModal(
         + (final.restoreError ? ' (' + final.restoreError + ')' : '')
         + (final.activationMessage ? ' (' + final.activationMessage + ')' : '');
       if (preview) toast('info', 'Preview finished', 'No GPU writes were made.');
-      else if (final.resultReady) toast('info', 'Auto Tuning complete', 'Tested settings are live; review the result to apply or dismiss.');
+      else if (final.resultReady) toast('info', 'Auto Tuning complete', 'Tested settings are live. Review the result to apply or dismiss.');
       else if (final.applied) {
         // A kept tuple whose journal could not be cleared is not a clean
         // success: the next boot may restore the pre-sweep settings, and the
         // inline alert carries the warning instead.
         if (final.cleanupPending !== true) {
-          toast('success', 'Auto Tuning applied', 'Verified settings active; profile saved.');
+          toast('success', 'Auto Tuning applied', 'Verified settings active and profile saved.');
         }
         if (device) {
           try {
@@ -2482,7 +2482,7 @@ export function showAutoOcModal(
       // The restore verdict wins over the phase: a completed sweep whose
       // restore could not be verified must never claim "restored".
       else if (!final.restored) toast('error', 'Auto Tuning restore failed', terminalToast);
-      else if (final.phase === 'completed') toast('info', 'Auto Tuning complete', 'No tuned settings were kept; the pre-sweep settings were restored.');
+      else if (final.phase === 'completed') toast('info', 'Auto Tuning complete', 'No tuned settings were kept. The pre-sweep settings were restored.');
       else if (final.phase === 'cancelled') toast('info', 'Auto Tuning cancelled', 'The pre-sweep settings were restored.');
       else toast('error', 'Auto Tuning stopped', terminalToast);
     } catch (caught) {
@@ -2672,13 +2672,13 @@ export function showAutoOcModal(
       if (undervoltStatus.fatal) {
         const cleanupBody = undervoltStatus.vfDiagnostic?.setterCount === 0
           ? 'No custom curve was written. Recover stock, then retry.'
-          : 'Custom curve not applied as requested — see diagnostics for write counts. Recover stock, then retry.';
+          : 'Custom curve not applied as requested - see diagnostics for write counts. Recover stock, then retry.';
         const copyBtn = el('button', {
           type: 'button', class: 'btn btn-ghost btn-sm', text: 'Copy diagnostics',
           onClick: () => {
             void (async () => {
               try {
-                await api.clipboardCopyText('Undervolt stopped — cleanup pending\n'
+                await api.clipboardCopyText('Undervolt stopped - cleanup pending\n'
                   + (undervoltStatus?.fatal ?? '') + '\n'
                   + JSON.stringify(undervoltStatus?.vfDiagnostic ?? null)
                   + (undervoltStatus ? '\n' + formatVfUndervoltClockDiagnostics(undervoltStatus) : ''));
@@ -2689,7 +2689,7 @@ export function showAutoOcModal(
           },
         });
         body.append(el('div', { class: 'auto-oc-cleanup-alert', role: 'alert' }, [
-          el('p', { class: 'auto-oc-refusal', text: 'Undervolt stopped — cleanup pending. ' + cleanupBody }),
+          el('p', { class: 'auto-oc-refusal', text: 'Undervolt stopped - cleanup pending. ' + cleanupBody }),
           copyBtn,
         ]));
       } else {
@@ -2758,7 +2758,7 @@ export function showAutoOcModal(
           ? '\nStock restore not verified.' : '';
         const abortText = failedRow
           ? 'Aborted at step ' + (failedIndex + 1) + '/' + totalSteps + ' (' + failedRow.label
-            + '): VF cleanup pending — verified stock recovery required.' + restoreLine
+            + '): VF cleanup pending - verified stock recovery required.' + restoreLine
           : 'Aborted: ' + undervoltStatus.fatal;
         body.append(summarizedParagraph(abortText, { class: 'auto-oc-refusal', role: 'status' }));
       } else {
@@ -2782,7 +2782,7 @@ export function showAutoOcModal(
         type: 'button', class: 'btn btn-primary btn-sm auto-oc-run auto-oc-uv-run',
         text: preview ? 'Run preview' : 'Run test',
         title: admission.ok
-          ? 'Walk the VF rungs downward and validate the best voltage reduction'
+          ? 'Test each lower VF step and validate the best voltage reduction'
           : (admission.reason ?? 'Auto Tuning is not admitted on this GPU.'),
         disabled: !admission.ok,
         dataset: { admitted: admission.ok ? 'true' : 'false' },
@@ -2849,7 +2849,7 @@ export function showAutoOcModal(
       anchorIndex: anchor,
       winner: winnerCurve, winnerMeanMhz: baselineMeanMhz, voltageDeltaMv: derivedDeltaMv, voltageMeasured: false,
       boundReached: true, limitFound: false,
-      winnerNote: 'Deepest tested: ' + AUTO_UV_TARGETS_MV.length + ' candidates; the walk bound was reached.',
+      winnerNote: 'Deepest tested: ' + AUTO_UV_TARGETS_MV.length + ' candidates. The walk bound was reached.',
       profileSaved: false, profileActivated: false, activationStatus: null, activationMessage: null,
       journalCleared: false, restored: false, fatal: null,
       resultReady: winnerCurve !== null,
@@ -2863,7 +2863,7 @@ export function showAutoOcModal(
       stepBackCurve,
       winnerTargetMv: winner?.targetMv ?? null,
       claim: tuningFinishedUndervolt(includeVram ? tunedVram : null, derivedDeltaMv),
-      message: 'Preview only — simulated, no GPU writes.',
+      message: 'Preview only - simulated, no GPU writes.',
     };
     if (!capture || !winnerCurve || !device) return null;
     previewUvRun += 1;
@@ -2915,7 +2915,7 @@ export function showAutoOcModal(
     const rechecked = undervoltAdmission();
     if (!refreshed || !rechecked.ok || !sameApplyTarget(rechecked.target, admittedTarget)) {
       lastMessage = rechecked.reason
-        ?? 'GPU changed during TDR confirmation; nothing written.';
+        ?? 'GPU changed during TDR confirmation. Nothing was written.';
       toast('error', 'VF Auto Tuning blocked', lastMessage);
       paint();
       releaseOperation(uvToken);
@@ -2941,7 +2941,7 @@ export function showAutoOcModal(
     runnerActions.reset();
     undervoltCancelled = false;
     undervoltStatus = null;
-    lastMessage = 'Starting the VF Undervolt…';
+    lastMessage = 'Starting the VF Undervolt...';
     paint();
     const runId = 'vf-undervolt-' + Date.now().toString(36);
     const startedAt = new Date().toISOString();
@@ -3154,7 +3154,7 @@ export function showAutoOcModal(
         // latch retained). Rejecting here keeps the runner unverified and
         // the journal intact instead of clearing on a matching read-back.
         if (isVfCleanupLatched(control?.deviceKey ?? (deviceKey.length > 0 ? deviceKey : null))) {
-          throw new Error('the driver did not accept the STOCK VF reset: VF cleanup pending — verified stock recovery required'
+          throw new Error('the driver did not accept the STOCK VF reset: VF cleanup pending - verified stock recovery required'
             + (control.message ? ': ' + control.message : '.'));
         }
         if (response?.result?.ok !== true || control?.ok !== true) {
@@ -3231,7 +3231,7 @@ export function showAutoOcModal(
         // Inline only — deliberately no toast (and never the success branch).
       } else if (final.fatal) toast('error', 'VF Undervolt aborted', final.fatal, undefined, formatVfUndervoltClockDiagnostics(final));
       else if (final.phase === 'cancelled') toast('info', 'VF Undervolt cancelled', 'The pre-sweep tuple was restored.');
-      else if (final.resultReady) toast('info', 'VF Undervolt complete', 'Tested settings are live; review the result to apply or dismiss.');
+      else if (final.resultReady) toast('info', 'VF Undervolt complete', 'Tested settings are live. Review the result to apply or dismiss.');
       // A kept tuple whose journal could not be cleared is not a clean
       // success; the inline alert carries the warning instead.
       else if (final.cleanupPending !== true) toast('success', 'VF Undervolt complete', final.claim);
@@ -3281,10 +3281,10 @@ export function showAutoOcModal(
     if (cleanupPending) checks.push({ label: 'VF cleanup latch - Blocked: recover verified stock first', state: 'not-ready' });
     const blockingCount = checks.filter(autoOcRowBlocks).length;
     body.append(preflightSection(checks, vfRefusal, 'VF preflight checks', 'Not needed for preview', cleanupPending
-      ? 'Preflight blocked - ' + blockingCount + ' check' + (blockingCount === 1 ? '' : 's') + ' needs attention'
+      ? 'Preflight blocked - ' + blockingCount + ' check' + (blockingCount === 1 ? ' needs attention' : 's need attention')
       : undefined, recheckButton(), nonRowBlockers()));
     if (cleanupPending) {
-      body.append(el('p', { class: 'auto-oc-modal-note', role: 'status', text: 'Open Tuning → VF curve → “Stage stock recovery”, apply stock, then return.' }));
+      body.append(el('p', { class: 'auto-oc-modal-note', role: 'status', text: 'Open Tuning → VF curve → "Stage stock recovery", apply stock, then return.' }));
     }
     body.append(vramControl());
     const recovery = recoverySection('vf');
@@ -3430,7 +3430,7 @@ export function showAutoOcModal(
       || (recoverySupported() && expectedTarget !== null);
     // Preview is visible but inert: a recovery card writes settings.
     const disabled = running || undervoltRun || recoveryBusy || loading || preview || !transactionReady;
-    const previewTitle = 'Preview only — no GPU writes';
+    const previewTitle = 'Preview only - no GPU writes';
     const help = kind === 'deactivate'
       ? action.help
       : !recoverySupported()
@@ -3628,7 +3628,7 @@ export function showAutoOcModal(
         preview, refusal: admissionRefusal(), gateEnabled: gate?.enabled === true, hasTarget: expectedTarget !== null,
       });
       const rows: HTMLElement[] = [
-        el('p', { text: 'Auto Tuning stopped — settings restored. No run in progress.' }),
+        el('p', { text: 'Auto Tuning stopped - settings restored. No run in progress.' }),
       ];
       rows.push(el('p', {
         class: 'auto-oc-modal-note auto-oc-retest-absent',
@@ -3648,7 +3648,7 @@ export function showAutoOcModal(
     const detail = 'The interrupted ' + modeLabel + ' run (' + interrupted.runId + ')'
       + ' could not be verified as restored'
       + (interrupted.error ? ': ' + interrupted.error : '.')
-      + ' Auto Tuning remains blocked; recovery safety is unverified.'
+      + ' Auto Tuning remains blocked. Recovery safety is unverified.'
       + ' No re-test is offered until the restore is verified.'
       + ' Re-check the GPU, or use Reset to restore driver defaults.';
     return el('div', {
@@ -3696,7 +3696,7 @@ export function showAutoOcModal(
     clear(actions);
 
     if (loading) {
-      body.append(el('p', { class: 'auto-oc-modal-note', text: 'Reading the Auto Tuning preflight…' }));
+      body.append(el('p', { class: 'auto-oc-modal-note', text: 'Reading the Auto Tuning preflight...' }));
       actions.append(closeButtonRow());
       focusFirst();
       return;
@@ -3778,7 +3778,7 @@ export function showAutoOcModal(
         ) }),
         el('p', { class: 'auto-oc-modal-note', text: TUNING_FINISHED_CAVEAT }),
         ...(status.vramExcluded
-          ? [el('p', { class: 'auto-oc-modal-note', text: 'VRAM overclock excluded — VRAM left unchanged.' })]
+          ? [el('p', { class: 'auto-oc-modal-note', text: 'VRAM overclock excluded - VRAM left unchanged.' })]
           : []),
       ]));
     } else if (status) {
@@ -3800,8 +3800,8 @@ export function showAutoOcModal(
     if (running) {
       actions.append(el('button', {
         type: 'button', class: 'btn btn-danger btn-sm auto-oc-cancel',
-        text: cancelled ? 'Cancelling…' : 'Cancel and restore',
-        onClick: () => { cancelled = true; lastMessage = 'Cancelling after the current step…'; paint(); },
+        text: cancelled ? 'Cancelling...' : 'Cancel and restore',
+        onClick: () => { cancelled = true; lastMessage = 'Cancelling after the current step...'; paint(); },
       }));
     } else {
       // A blocking preflight disables the button in every mode. The mock's
@@ -3832,7 +3832,7 @@ export function showAutoOcModal(
 
   /** One line: what the run saved and whether the settings came back. */
   function resultLine(run: AutoOcStatus | null, simulation: boolean): string {
-    if (simulation) return 'Preview only — simulated, no GPU writes.';
+    if (simulation) return 'Preview only - simulated, no GPU writes.';
     if (!run) return '';
     // A deferred run kept the tuned tuple live on purpose: it never restored,
     // so the "restore NOT verified" phrasing below would be a false alarm.
@@ -3850,7 +3850,7 @@ export function showAutoOcModal(
             + (run.vramValidated
               ? ' confirmed'
               : run.stages.find((stage) => stage.stage === 'vram')?.state === 'held'
-                ? ' (stock — no step confirmed)'
+                ? ' (stock - no step confirmed)'
                 : '')
           : '');
     }

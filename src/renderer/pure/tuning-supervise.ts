@@ -374,18 +374,18 @@ export function tuningSoakCoverage(
   const rateText = bytesPerSecText(stress.bytesPerSec);
   let why: string | null = null;
   if (!checksOk && !throughputOk) {
-    why = 'it recorded ' + checksText + ' (under the ' + TUNING_SOAK_MIN_ARTIFACT_CHECKS
+    why = 'the window recorded ' + checksText + ' (under the ' + TUNING_SOAK_MIN_ARTIFACT_CHECKS
       + '-check / ' + TUNING_SOAK_MIN_CHECKS_PER_SEC + ' checks/s floor) and ' + rateText
       + ' (under the ' + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor)';
   } else if (!checksOk) {
-    why = 'it recorded ' + checksText + ', under the ' + TUNING_SOAK_MIN_ARTIFACT_CHECKS
+    why = 'the window recorded ' + checksText + ', under the ' + TUNING_SOAK_MIN_ARTIFACT_CHECKS
       + '-check / ' + TUNING_SOAK_MIN_CHECKS_PER_SEC + ' checks/s floor';
   } else if (stress.bytesPerSec === null) {
     why = 'the host published no throughput evidence (' + checksText + ')';
   } else if (!stress.measured) {
     why = 'the window was too short to measure throughput (' + checksText + ')';
   } else if (!throughputOk) {
-    why = 'it recorded ' + checksText + ' but only ' + rateText + ', under the '
+    why = 'the window recorded ' + checksText + ' but only ' + rateText + ', under the '
       + (AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC / 1e9) + ' GB/s floor';
   }
   return {
@@ -627,7 +627,7 @@ export function advanceTuningSupervise(
       appliedUnvalidated: true,
       ...evidence,
       detail: 'The host no longer tracks this stability test run, so its outcome is UNKNOWN.'
-        + ' The tuning is applied but NOT validated — reset it or check the controls before the next apply.',
+        + ' The tuning is applied but NOT validated - reset it or check the controls before the next apply.',
     };
   }
   if (status.state !== 'completed' && status.state !== 'aborted') {
@@ -664,8 +664,8 @@ export function advanceTuningSupervise(
         resetPrompt: true,
         outcomeUnknown: true,
         ...evidence,
-        detail: 'The host did not confirm that this stability test run belongs to this GPU,'
-          + ' so this tuning is not validated.',
+        detail: 'The host did not confirm that this stability test run belongs to this GPU.'
+          + ' This tuning is not validated.',
       };
     }
     // A host pass is necessary, not sufficient: the window must also have
@@ -683,7 +683,7 @@ export function advanceTuningSupervise(
           resetPrompt: false,
           ...evidence,
           detail: 'The host reported a pass, but ' + why
-            + ', so this tuning is not validated. Waiting for the host revert…',
+            + ', so this tuning is not validated. Waiting for the host revert...',
         };
       }
       if (revert?.reverted === true || revert?.revertState === 'reverted') {
@@ -713,7 +713,7 @@ export function advanceTuningSupervise(
         ...evidence,
         detail: 'The host reported a pass, but ' + why
           + ', so this tuning is NOT validated.'
-          + ' The tuning is applied but NOT validated — reset it or check the controls before the next apply.',
+          + ' The tuning is applied but NOT validated - reset it or check the controls before the next apply.',
       };
     }
     return {
@@ -768,7 +768,7 @@ export function advanceTuningSupervise(
         + ', but the host reported no revert for it. The tuning is still applied and '
         + 'unvalidated - reset it manually before the next apply.'
       : stressVerdictText(outcome, abortReason, reason, status.abortDetails)
-        + ', and the host reported no revert — the tuning may still be applied.',
+        + ', and the host reported no revert - the tuning may still be applied.',
   };
 }
 
@@ -957,7 +957,7 @@ export function tuningSuperviseView(
         return {
           visible: true,
           title: 'Stability test',
-          message: 'Starting the stability test… ' + stabilityTestSummary(TUNING_SOAK_PARAMS),
+          message: 'Starting the stability test... ' + stabilityTestSummary(TUNING_SOAK_PARAMS),
           tone: 'info',
           progress: null,
           actions: [{ id: 'cancel', label: 'Cancel', tone: 'ghost' }],
@@ -968,7 +968,7 @@ export function tuningSuperviseView(
         return {
           visible: true,
           title: 'Stability test',
-          message: 'Reverting the tuning now…',
+          message: 'Reverting the tuning now...',
           tone: 'info',
           progress: null,
           actions: [],
@@ -989,8 +989,8 @@ export function tuningSuperviseView(
             + (remaining < state.durationSec
               ? ' (test: ' + stabilityTestSummary({ ...TUNING_SOAK_PARAMS, durationSec: state.durationSec }) + ')'
               : '')
-            + ' — Revert now'
-          : 'Finishing the stability test — Revert now',
+            + '. Revert now to undo.'
+          : 'Finishing the stability test. Revert now to undo.',
         tone: 'info',
         progress: state.durationSec > 0
           ? Math.min(1, Math.max(0, elapsedSec / state.durationSec))
@@ -1133,32 +1133,32 @@ function stressVerdictText(
   switch (outcome) {
     case 'aborted': {
       const copy = stabilityAbortReasonCopy(abortReason, abortDetails);
-      const prefix = 'Aborted — ';
-      if (copy.startsWith(prefix)) return 'The stability test aborted — ' + copy.slice(prefix.length);
+      const prefix = 'Aborted - ';
+      if (copy.startsWith(prefix)) return 'The stability test aborted - ' + copy.slice(prefix.length);
       return workloadReason === null
         ? 'The stability test aborted'
-        : 'The stability test aborted — ' + workloadReason;
+        : 'The stability test aborted - ' + workloadReason;
     }
     case 'cancelled': return 'The stability test was cancelled';
     case 'no-workload':
       return workloadReason === null
         ? 'No GPU workload was detected during the stability test'
-        : 'No GPU workload was detected during the stability test — ' + workloadReason;
+        : 'No GPU workload was detected during the stability test - ' + workloadReason;
     case 'unavailable':
       return workloadReason === null
         ? 'The stability test could not measure this GPU'
-        : 'The stability test could not measure this GPU — ' + workloadReason;
+        : 'The stability test could not measure this GPU - ' + workloadReason;
     case 'warning': return 'The stability test finished with threshold warnings';
     case 'failed':
       return workloadReason === null
         ? 'The stability test failed'
-        : 'The stability test failed — ' + workloadReason;
+        : 'The stability test failed - ' + workloadReason;
     case 'completed': return 'The stability test finished without a pass verdict';
     case 'passed': return 'The stability test passed';
     default:
       return workloadReason === null
         ? 'The stability test ended without a verdict'
-        : 'The stability test ended without a verdict — ' + workloadReason;
+        : 'The stability test ended without a verdict - ' + workloadReason;
   }
 }
 
