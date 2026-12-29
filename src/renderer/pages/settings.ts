@@ -371,7 +371,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         save: (value) => api.profilesSettingsSave({ advancedOverlayHotkeyLetter: value }) },
       { key: 'scale', label: 'Post-process scale', short: 'Scaling', description: 'Start or stop selected-window scaling from any window.', off: 'None', modifier: true,
         save: (value) => api.postprocessSharpeningHotkeySet(value).then(() => undefined) },
-      { key: 'toggle', label: 'Start / stop recording', short: 'Record', description: 'Begin or finish video capture. Instant Replay continues independently.', off: '', modifier: false,
+      { key: 'toggle', label: 'Start / stop recording', short: 'Record', description: 'Start or stop video capture. Instant Replay continues independently.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { toggle: value } }) },
       { key: 'saveClip', label: 'Save Instant Replay', short: 'Replay', description: 'Export the configured Instant Replay window.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { saveClip: value } }) },
@@ -426,7 +426,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Hotkeys' })]),
         el('span', { class: 'recording-panel-badge', text: 'Global' }),
       ]),
-      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to swap it, or NONE to turn it off.' }),
+      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to change it, or NONE to turn it off.' }),
       ...hotkeyRows.map(hotkeyRow),
     ]);
     const hiddenTabs = readHiddenTabs();

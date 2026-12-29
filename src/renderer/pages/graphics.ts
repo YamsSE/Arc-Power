@@ -102,7 +102,7 @@ export const APPLY_BTN_BUSY_TEXT = 'Applying...';
 // M2C-C first-apply elevation explanation (the Tuning pattern): shown right
 // before the UAC prompt (a short toast - the prompt itself is the OS's,
 // this explains why).
-export const ELEVATION_TOAST_TEXT = 'Administrator approval is needed to apply GPU settings.';
+export const ELEVATION_TOAST_TEXT = 'You need administrator approval to apply GPU settings.';
 export const ELEVATION_CANCELED_TEXT = 'Apply requires administrator approval.';
 
 // The driver notes (one per card).
@@ -2383,7 +2383,7 @@ async function apply(ctx: PageContext, only?: string | string[]) {
       .map((key) => [key, (draft as Record<string, unknown>)[key]])) as GraphicsSettings
     : buildGraphicsSettings(draft, graphicsState, applied);
   if (!validateGraphicsSettings(payload)) {
-    toast('error', 'Apply aborted', 'The graphics payload failed validation. This is a bug.');
+    toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
     return;
   }
   if (Object.keys(payload).length === 0) {
@@ -2573,7 +2573,7 @@ async function applyDisplay(ctx: PageContext, only: string) {
     payload.replaceExistingColorSettings = true;
   }
   if (!validateDisplaySettings(payload, display)) {
-    toast('error', 'Apply aborted', 'The display payload failed validation. This is a bug.');
+    toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
     return;
   }
   if (Object.keys(payload).length === 0) return;

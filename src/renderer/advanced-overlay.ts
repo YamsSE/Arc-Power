@@ -934,7 +934,7 @@ async function renderTuning(): Promise<void> {
     // Keep the established text node for the panel's verification contract;
     // the editable input is the visible control.
     const valueNode = el('span', { class: 'oc-value', text: formatValue(visibleValue(), display.units, display.decimals), 'aria-hidden': 'true' });
-    const rangeNode = el('span', { class: 'oc-range', text: `${visibleNumber(displayRange.min)}-${visibleNumber(displayRange.max)} ${display.units}` });
+    const rangeNode = el('span', { class: 'oc-range', text: `${visibleNumber(displayRange.min)} to ${visibleNumber(displayRange.max)} ${display.units}` });
     const fill = el('div', { class: 'oc-track-fill' });
     fill.style.width = `${normalizedPosition(visibleValue(), displayRange) * 100}%`;
     const slider = el('input', {
@@ -2048,7 +2048,7 @@ function renderGraphicsCards(view: HTMLElement): void {
         : {})
       : buildGraphicsSettings(graphicsDraft, graphicsState, graphicsApplied);
     if (!validateGraphicsSettings(payload)) {
-      toast('error', 'Apply aborted', 'Graphics settings failed validation - this is a bug.');
+      toast('error', 'Apply aborted', 'Settings failed validation - this is a bug.');
       return;
     }
     if (Object.keys(payload).length === 0) {
