@@ -9,6 +9,7 @@ import { showRecordingClipDeleteConfirm } from '../components/recording-delete-d
 import { showRecordingShareDialog, type RecordingShareDialogHandle } from '../components/recording-share-dialog.ts';
 import { buildRecordingPlayerTransport, formatTime } from '../components/recording-player-transport.ts';
 import { showRecordingHotkeyDialog } from '../components/recording-hotkey-dialog.ts';
+import { formatAccelerator, HOTKEY_OFF_LABEL, isHotkeyOff } from '../pure/accelerator.ts';
 import { buildDropdown, type DropdownElement } from '../components/dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from '../components/collapsible-section.ts';
 import { RECORDING_FPS_MAX, RECORDING_FPS_MIN, RECORDING_FPS_PRESETS, RECORDING_MOCK_MEDIA_MESSAGE, RECORDING_MOCK_UNAVAILABLE_DETAIL, RECORDING_MOCK_UNAVAILABLE_TITLE, RECORDING_RESOLUTION_OPTIONS, clampRecordingFps, cloneRecordingSettings, isMockHost, mergeRecordingSettings, parseRecordingEncoderSelection, recordingBFramesOptions, recordingBitrateRange, recordingCaptureTargetControlKey, recordingCaptureTargetFromKey, recordingCaptureTargetOptionGroups, recordingEncoderCodecIsAv1, recordingEncoderIsIntelQsv, recordingEncoderSelectOptions, recordingGpuEncoderRows, recordingKeyframeIntervalSecOptions, recordingMessage, recordingPhysicalSelectionForId, recordingResolutionLabel, recordingSelectedEncoderLabel, recordingTargetUsageOptions } from '../pure/recording.ts';
@@ -1063,9 +1064,9 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       class: 'recording-hotkey',
       type: 'button',
       dataset: { recordingHotkey: key },
-      title: current ? `Change ${label} hotkey` : `Set ${label} hotkey`,
-      'aria-label': `${label} hotkey${current ? `: ${current}` : ': not set'}`,
-      text: current,
+      title: isHotkeyOff(current) ? `Set ${label} hotkey` : `Change ${label} hotkey`,
+      'aria-label': `${label} hotkey: ${formatAccelerator(current)}`,
+      text: formatAccelerator(current),
       onClick: () => {
         void showRecordingHotkeyDialog(label, current).then((next) => {
           if (next === null) {
@@ -1083,7 +1084,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       el('div', { class: 'recording-hotkey-status' }, [
         conflict ? el('span', { class: 'text-warn recording-hotkey-warning', text: `Not registered (${conflict} is in use)` }) : null,
         picker,
-        button('NONE', () => stagePatch({ hotkeys: { [key]: '' } as Partial<RecordingSettings['hotkeys']> }), 'btn btn-secondary recording-hotkey-none'),
+        button(HOTKEY_OFF_LABEL, () => stagePatch({ hotkeys: { [key]: '' } as Partial<RecordingSettings['hotkeys']> }), 'btn btn-secondary recording-hotkey-none'),
       ]),
     ]);
   };
@@ -1128,7 +1129,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       el('div', { class: 'recording-merged-subgroup-heading' }, [
         el('h3', { text: 'Hotkeys' }),
       ]),
-      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to change it, or NONE to turn it off.' }),
+      el('p', { class: 'recording-panel-note', text: `Works from any window. Click a key to change it, or ${HOTKEY_OFF_LABEL} to turn it off.` }),
       make('toggle', 'Start / stop recording', 'Start or stop video capture. Instant Replay continues independently.'),
       make('saveClip', 'Save Instant Replay', 'Export the configured Instant Replay window.'),
       make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
@@ -1178,7 +1179,7 @@ function renderFirstCaptureSetup(): HTMLElement | null {
       quickSetupItem('Save to', compactPath(working.location)),
       quickSetupItem('Video', `${captureProfileLabel(working)}`),
       quickSetupItem('Audio', audio),
-      quickSetupItem('Hotkeys', `${working.hotkeys.toggle || 'Off'} / ${working.hotkeys.saveClip || 'Off'} / ${working.hotkeys.screenshot || 'Off'}`),
+      quickSetupItem('Hotkeys', `${formatAccelerator(working.hotkeys.toggle)} / ${formatAccelerator(working.hotkeys.saveClip)} / ${formatAccelerator(working.hotkeys.screenshot)}`),
     ]),
   ]);
 }

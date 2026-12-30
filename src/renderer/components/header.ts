@@ -72,12 +72,14 @@ interface HeaderGpuBadge {
   label: string;
 }
 
-/** M162: show every detected GPU in the global shell context without making
- * any one adapter look globally focused. Tuning and Graphics own focus. */
-function headerGpuBadges(devices: DeviceInfo[]): HeaderGpuBadge[] {
-  // The same enumeration (and therefore the same GPU numbers) the Dashboard
-  // cards and Monitoring panels use.
-  return dashboardGpuOrder(devices).devices.map((device, index) => {
+/** M162: show every detected GPU in the global shell context. Pill numbers
+ * follow the shared Dashboard enumeration (focused GPU first, display-active
+ * fallback when no focus is set) so the header and Dashboard card numbers
+ * agree. */
+function headerGpuBadges(devices: DeviceInfo[], deviceId?: number | null): HeaderGpuBadge[] {
+  // The same focused-first enumeration (and therefore the same GPU numbers)
+  // the Dashboard cards and Monitoring panels use.
+  return dashboardGpuOrder(devices, deviceId).devices.map((device, index) => {
     const chip = chipLabelGpu(device.name);
     return { index: index + 1, label: chip?.match(/\b[AB]\d{3,4}\b/i)?.[0] ?? chip ?? 'GPU' };
   });
@@ -132,10 +134,11 @@ export class GpuHeader {
     const gpuMeta = noIntelPresentation
       ? 'Unsupported GPU'
       : s.bootError ?? '';
-    // M162: show every detected GPU in the global shell header without making
-    // any one adapter look globally focused. Tuning and Graphics own focus.
+    // M162: show every detected GPU in the global shell header. The pill
+    // numbers follow the Dashboard's focused-first enumeration; when no
+    // device is focused, the display-active order remains the default.
     // Keep the legacy no-Intel/error text only when it is useful.
-    const badges = !noIntelPresentation ? headerGpuBadges(s.devices) : [];
+    const badges = !noIntelPresentation ? headerGpuBadges(s.devices, s.deviceId) : [];
     const identity = badges.length > 0
       ? el('div', {
           class: 'gpu-header-pills',

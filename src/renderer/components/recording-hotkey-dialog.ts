@@ -1,5 +1,6 @@
 import { el, clear } from '../dom.ts';
 import { recordingAcceleratorFromKeyboardEvent } from '../pure/recording-hotkey.ts';
+import { formatAccelerator } from '../pure/accelerator.ts';
 
 import { modalRootEl } from './modal-dialog.ts';
 
@@ -20,12 +21,12 @@ export function showRecordingHotkeyDialog(
       clear(root);
       resolve(value);
     };
-    const value = el('div', { class: 'recording-hotkey-dialog-value', role: 'status', 'aria-live': 'polite', text: current || 'Waiting...' });
+    const value = el('div', { class: 'recording-hotkey-dialog-value', role: 'status', 'aria-live': 'polite', text: current ? formatAccelerator(current) : 'Waiting...' });
     const hint = el('p', {
       class: 'recording-hotkey-dialog-hint',
       text: options.requireModifier === false
-        ? 'Press a letter or number with Ctrl, Alt, or Shift, or press F1-F24 alone. Modifiers can be combined.'
-        : 'Press F1-F24 alone, or a letter or number with Ctrl, Alt, or Shift. Modifiers can be combined.',
+        ? 'Press a letter or number with Control, Alt, or Shift, or press F1-F24 alone. Modifiers can be combined.'
+        : 'Press F1-F24 alone, or a letter or number with Control, Alt, or Shift. Modifiers can be combined.',
     });
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
@@ -49,7 +50,7 @@ export function showRecordingHotkeyDialog(
       if (!accelerator) {
         event.preventDefault();
         event.stopPropagation();
-        hint.textContent = 'That key is not supported. Use a letter, number, or F1-F24, with optional Ctrl, Alt, or Shift.';
+        hint.textContent = 'That key is not supported. Use a letter, number, or F1-F24, with optional Control, Alt, or Shift.';
         return;
       }
       const key = accelerator.split('+').pop() ?? '';
@@ -58,12 +59,12 @@ export function showRecordingHotkeyDialog(
       if (!isFunctionKey && !(event.ctrlKey || event.altKey || event.shiftKey)) {
         event.preventDefault();
         event.stopPropagation();
-        hint.textContent = 'Add Ctrl, Alt, or Shift to a letter or number. Function keys (F1-F24) may be used alone.';
+        hint.textContent = 'Add Control, Alt, or Shift to a letter or number. Function keys (F1-F24) may be used alone.';
         return;
       }
       event.preventDefault();
       event.stopPropagation();
-      value.textContent = accelerator;
+      value.textContent = formatAccelerator(accelerator);
       finish(accelerator);
     };
     const cancel = el('button', { class: 'btn btn-ghost', text: 'Cancel', type: 'button', onClick: () => finish(null) });

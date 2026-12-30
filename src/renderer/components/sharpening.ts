@@ -6,6 +6,7 @@ import { postprocessAsrAvailability, postprocessSelectionAvailabilityUntilKnown,
 import { buildDropdown, type DropdownElement } from './dropdown.ts';
 import { collapsibleSectionBody, collapsibleSectionToggleButton, setCollapsibleSectionCollapsed } from './collapsible-section.ts';
 import { readCardCollapsed, writeCardCollapsed } from '../pure/card-collapse.ts';
+import { formatAccelerator, HOTKEY_OFF_LABEL, isHotkeyOff } from '../pure/accelerator.ts';
 import type { ArcSuperResolutionState, ArcSuperResolutionValue, PostprocessScaleHotkeyState, PostprocessSharpeningGlobal, PostprocessSharpeningValue, PostprocessWindowSelection } from '../types.ts';
 
 const safePercentage = (value: number): number => Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
@@ -71,10 +72,10 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     const scaleTitle = availability.note || 'Press Scale, then switch to your game within five seconds.';
     const select = el('button', { class: 'btn btn-primary btn-sm postprocess-scale', text: busy || selection.phase === 'countdown' ? 'Selecting...' : 'Scale', disabled: busy || stopping || selection.phase === 'countdown' || !availability.enabled, title: scaleTitle, onclick: () => void selectWindow() });
     const stop = el('button', { class: 'btn btn-ghost btn-sm postprocess-stop', text: stopping ? 'Stopping...' : 'Stop', disabled: stopping || (selection.phase === 'idle' && !busy), 'aria-label': 'Stop scaling and sharpening', title: 'Stop the active scaling session or cancel selection', onclick: () => void stopWindow() });
-    const setHotkey = el('button', { class: 'btn btn-ghost btn-sm', text: hotkeyBusy ? 'Saving...' : `Hotkey: ${hotkey?.accelerator ?? 'Alt+F10'}`, disabled: hotkeyBusy, title: 'Set the global shortcut to start and stop Scale.', onclick: () => void editHotkey() });
+    const setHotkey = el('button', { class: 'btn btn-ghost btn-sm', text: hotkeyBusy ? 'Saving...' : `Hotkey: ${formatAccelerator(hotkey?.accelerator ?? 'Alt+F10')}`, disabled: hotkeyBusy, title: 'Set the global shortcut to start and stop Scale.', onclick: () => void editHotkey() });
     const clearHotkey = el('button', {
-      class: 'btn btn-secondary recording-hotkey-none', type: 'button', text: 'NONE',
-      disabled: hotkeyBusy || hotkey?.accelerator === 'None',
+      class: 'btn btn-secondary recording-hotkey-none', type: 'button', text: HOTKEY_OFF_LABEL,
+      disabled: hotkeyBusy || isHotkeyOff(hotkey?.accelerator ?? 'Alt+F10'),
       title: 'Turn off the Scale shortcut',
       onClick: () => void clearScaleHotkey(),
     });
@@ -88,7 +89,7 @@ export function renderPostprocessWindowSelector(): HTMLElement {
       el('p', { class: 'sharpening-runtime-status postprocess-window-status', text: statusText() }),
       ...(postprocessScaleNoteVisible(availability, statusText()) ? [el('p', { class: 'card-note postprocess-scale-paused', text: availability.note })] : []),
       el('div', { class: 'graphics-card-actions' }, [select, stop, setHotkey, clearHotkey]),
-      ...(hotkey && !hotkey.registered ? [el('p', { class: 'postprocess-hotkey-warning', text: hotkey.reason || `Could not register Scale shortcut ${hotkey.accelerator}.` })] : []),
+      ...(hotkey && !hotkey.registered ? [el('p', { class: 'postprocess-hotkey-warning', text: hotkey.reason || `Could not register Scale shortcut ${formatAccelerator(hotkey.accelerator)}.` })] : []),
     );
   };
   const stopWindow = async (): Promise<void> => {
@@ -149,8 +150,8 @@ export function renderPostprocessWindowSelector(): HTMLElement {
     hotkeyBusy = true; render();
     try {
       hotkey = await api.postprocessSharpeningHotkeySet(next);
-      if (hotkey.registered) toast('success', 'Scale hotkey saved', `${hotkey.accelerator} starts or stops the selected window.`);
-      else toast('warn', 'Scale hotkey saved but unavailable', hotkey.reason || `Could not register ${hotkey.accelerator}.`);
+      if (hotkey.registered) toast('success', 'Scale hotkey saved', `${formatAccelerator(hotkey.accelerator)} starts or stops the selected window.`);
+      else toast('warn', 'Scale hotkey saved but unavailable', hotkey.reason || `Could not register ${formatAccelerator(hotkey.accelerator)}.`);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
       toast('error', 'Scale hotkey could not be saved', error);

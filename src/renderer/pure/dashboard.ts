@@ -38,8 +38,9 @@ function dashboardDeviceIntegrated(device: DashboardGpuDevice): boolean {
 }
 
 export interface DashboardGpuOrder<T> {
-  /** Display order: a display-active adapter first, then discrete before
-   *  integrated, then the backend's enumeration order. */
+  /** Display order: explicit focus (or explicit display `displayActiveId`)
+   *  first, then a display-active adapter, then discrete before integrated,
+   *  then the backend's enumeration order. */
   devices: T[];
   /** How many adapters the inventory holds - the badge/count text. */
   count: number;
@@ -48,11 +49,13 @@ export interface DashboardGpuOrder<T> {
 }
 
 /** The ONE enumeration behind the GPU count, the card/panel numbers and the
- *  hero GPU. Put the adapter driving an explicitly active display first;
- *  stable PCI/device identity breaks ties between multiple active display
- *  adapters, and the remaining inventory keeps discrete before integrated in
- *  its existing order. Selection is the display-active adapter when one is
- *  known, else the focused `deviceId`, else the first DISCRETE adapter -
+ *  hero GPU. Precedence: an explicit `displayActiveId` first, then an explicit
+ *  focused `deviceId` (so choosing a GPU in the Dashboard selector changes the
+ *  dashboard), then the display-active fallback. Stable PCI/device identity
+ *  breaks ties between multiple active display adapters, and the remaining
+ *  inventory keeps discrete before integrated in its existing order.
+ *  Selection follows the same precedence; with no explicit ID it is the
+ *  display-active adapter when one is known, else the first DISCRETE adapter -
  *  never the first enumeration row, so an iGPU cannot become the hero just
  *  because SetupAPI listed it first. */
 export function dashboardGpuOrder<T extends DashboardGpuDevice>(
@@ -60,7 +63,7 @@ export function dashboardGpuOrder<T extends DashboardGpuDevice>(
   deviceId?: number | null,
   displayActiveId?: number | null,
 ): DashboardGpuOrder<T> {
-  const ordered = (devices ?? [])
+  const sorted = (devices ?? [])
     .map((device, index) => ({ device, index }))
     .sort((left, right) => {
       const activeDiff = Number(right.device.displayActive === true) - Number(left.device.displayActive === true);
@@ -78,16 +81,22 @@ export function dashboardGpuOrder<T extends DashboardGpuDevice>(
     .map(({ device }) => device);
   const byDisplayId = displayActiveId === null || displayActiveId === undefined
     ? undefined
-    : ordered.find((device) => device.id === displayActiveId);
+    : sorted.find((device) => device.id === displayActiveId);
   const byDeviceId = deviceId === null || deviceId === undefined
     ? undefined
-    : ordered.find((device) => device.id === deviceId);
+    : sorted.find((device) => device.id === deviceId);
+  // Explicit focus leads the card/pulse order even when another adapter is
+  // display-active; display-active remains the default when no focus is set.
+  const leader = byDisplayId ?? byDeviceId;
+  const ordered = leader
+    ? [leader, ...sorted.filter((device) => device !== leader)]
+    : sorted;
   return {
     devices: ordered,
     count: ordered.length,
     selected: byDisplayId
-      ?? ordered.find((device) => device.displayActive === true)
       ?? byDeviceId
+      ?? ordered.find((device) => device.displayActive === true)
       ?? ordered.find((device) => !dashboardDeviceIntegrated(device))
       ?? ordered[0]
       ?? null,

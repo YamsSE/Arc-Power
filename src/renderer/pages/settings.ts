@@ -33,6 +33,7 @@ import type { StartupGetState } from '../types.ts';
 import { launchPreferenceCheckbox, launchPreferenceState, saveLaunchPreference, startupBlocked, startupRemovalPatch, startupRemovalVisible, startupWarningText } from '../pure/startup-preferences.ts';
 import { pageVisitIsAlive } from '../pure/page-visit.ts';
 import { MAINTENANCE_CONSEQUENCES, maintenanceConsequence, maintenanceConsequenceSummary, type MaintenanceAction } from '../pure/maintenance-consequence.ts';
+import { formatAccelerator, HOTKEY_OFF_LABEL, isHotkeyOff } from '../pure/accelerator.ts';
 
 // The confirm reuses the action's own one-line consequence (see
 // pure/maintenance-consequence.ts) instead of repeating the title; Escape
@@ -380,16 +381,14 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       { key: 'marker', label: 'Add marker', short: 'Marker', description: 'Mark a moment in the current recording.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { marker: value } }) },
     ];
-    // Overlay chords are persisted in shorthand ('o', 'p'); the UI must show
-    // the real accelerator the same way the Overlay page does.
-    const displayHotkey = (value: string): string =>
-      value === '' || value === 'None' ? (value || 'NONE')
-        : /^[A-Za-z]$/.test(value) ? `CONTROL+${value.toUpperCase()}` : value;
+    // Overlay chords are persisted in shorthand ('o', 'p') and recording off
+    // is ''; the shared formatter shows both as the same accelerator/off label
+    // the Overlay page uses without changing what is stored.
     const hotkeyRow = (row: HotkeyRow): HTMLElement => {
       const current = hotkeys[row.key] ?? '';
       const picker = el('button', {
-        class: 'recording-hotkey', type: 'button', text: displayHotkey(current),
-        'aria-label': `${row.label} hotkey: ${current || 'not set'}`,
+        class: 'recording-hotkey', type: 'button', text: formatAccelerator(current),
+        'aria-label': `${row.label} hotkey: ${formatAccelerator(current)}`,
         onClick: () => void showRecordingHotkeyDialog(row.label, current, { requireModifier: row.modifier }).then(async (next) => {
           if (next === null) return;
           await commitHotkey(row, next);
@@ -402,7 +401,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', { class: 'recording-hotkey-status' }, [
           picker,
           row.off !== null ? el('button', {
-            class: 'btn btn-secondary recording-hotkey-none', type: 'button', text: 'NONE',
+            class: 'btn btn-secondary recording-hotkey-none', type: 'button', text: HOTKEY_OFF_LABEL,
             title: `Turn off the ${row.label} shortcut`,
             onClick: () => void commitHotkey(row, row.off as string),
           }) : null,
@@ -414,7 +413,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         await row.save(value);
         hotkeys[row.key] = value;
         if (!alive()) return;
-        toast('success', `${row.label} hotkey`, value ? `Set to ${value}.` : 'Shortcut turned off.');
+        toast('success', `${row.label} hotkey`, isHotkeyOff(value) ? 'Shortcut turned off.' : `Set to ${formatAccelerator(value)}.`);
         render();
       } catch (err) {
         if (!alive()) return;
@@ -426,7 +425,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Hotkeys' })]),
         el('span', { class: 'recording-panel-badge', text: 'Global' }),
       ]),
-      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to change it, or NONE to turn it off.' }),
+      el('p', { class: 'recording-panel-note', text: `Works from any window. Click a key to change it, or ${HOTKEY_OFF_LABEL} to turn it off.` }),
       ...hotkeyRows.map(hotkeyRow),
     ]);
     const hiddenTabs = readHiddenTabs();
@@ -548,25 +547,66 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       placeholder: 'Search settings...',
       'aria-label': 'Search settings',
     }) as HTMLInputElement;
-    const resultCount = el('span', { class: 'settings-search-count', text: `${settingCards.length} sections` });
-    const filterSettings = (): void => {
-      const needle = search.value.trim().toLowerCase();
+    const resultCount = el('span', {
+      class: 'settings-search-count',
+      role: 'status',
+      'aria-live': 'polite',
+      text: `${settingCards.length} cards`,
+    });
+    const emptyStateNote = el('p', { class: 'card-note' });
+    const clearSearch = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost settings-search-clear',
+      text: 'Clear search',
+      onClick: () => {
+        search.value = '';
+        filterSettings();
+        search.focus();
+      },
+    });
+    const emptyState = el('section', { class: 'card settings-empty-state', hidden: true }, [
+      el('h2', { class: 'card-title', text: 'No settings found' }),
+      emptyStateNote,
+      clearSearch,
+    ]);
+    const groupHeadingText = (node: HTMLElement): string =>
+      Array.from(node.querySelectorAll('.settings-group-heading h2, .settings-group-heading p'))
+        .map((heading) => heading.textContent ?? '')
+        .join(' ');
+    function filterSettings(): void {
+      const query = search.value.trim();
+      const needle = query.toLowerCase();
       let visible = 0;
-      for (const card of settingCards) {
-        const matches = !needle || (card.textContent ?? '').toLowerCase().includes(needle);
-        card.hidden = !matches;
-        if (matches) visible += 1;
+      for (const group of settingGroups) {
+        const groupMatches = needle !== '' && groupHeadingText(group.node).toLowerCase().includes(needle);
+        let groupVisible = false;
+        for (const card of group.cards) {
+          const matches = !needle || groupMatches || (card.textContent ?? '').toLowerCase().includes(needle);
+          card.hidden = !matches;
+          if (matches) {
+            visible += 1;
+            groupVisible = true;
+          }
+        }
+        group.node.hidden = !groupVisible;
       }
-      for (const group of settingGroups) group.node.hidden = !group.cards.some((card) => !card.hidden);
       // The 04/05 wrapper must disappear too, or it leaves a row gap behind.
       hotkeysRow.hidden = hotkeysGroup.hidden && navigationGroup.hidden;
-      resultCount.textContent = `${visible} ${visible === 1 ? 'section' : 'sections'}`;
-    };
+      const noResults = needle !== '' && visible === 0;
+      emptyState.hidden = !noResults;
+      emptyStateNote.textContent = noResults
+        ? `No settings match "${query}". Try a different search or clear it.`
+        : '';
+      resultCount.textContent = needle === ''
+        ? `${settingCards.length} cards`
+        : `${visible} of ${settingCards.length} cards`;
+    }
     search.addEventListener('input', filterSettings);
     clear(root);
     root.append(
       settingsHero,
       el('div', { class: 'settings-toolbar arc-page-toolbar' }, [search, resultCount]),
+      emptyState,
       preferencesGroup,
       interfaceGroup,
       maintenanceGroup,

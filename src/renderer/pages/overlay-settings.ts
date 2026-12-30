@@ -35,6 +35,7 @@ import {
   isValidAdvancedOverlayPosition,
 } from '../pure/overlay.ts';
 import { dedupeOverlayDevices, overlayDeviceOrder } from '../pure/overlay-routing.ts';
+import { formatAccelerator, HOTKEY_OFF_LABEL, isHotkeyOff } from '../pure/accelerator.ts';
 import { OVERLAY_RENDERER_META } from '../pure/overlay-capabilities.ts';
 import type { OverlayEditorTelemetry, OverlayEditorVisuals } from '../components/overlay-editor-card.ts';
 import type { ArcPowerPanelSample } from '../pure/arcpower-panel.ts';
@@ -126,8 +127,11 @@ interface PersistedOverlay {
   advPosition: 'left' | 'right';
 }
 
-function displayOverlayHotkey(value: string): string {
-  return value === 'None' ? 'None' : /^[A-Za-z]$/.test(value) ? `Control+${value.toUpperCase()}` : value;
+function paintOverlayHotkeyButton(input: HTMLButtonElement | null, label: string, value: string): void {
+  if (!input) return;
+  const display = formatAccelerator(value);
+  input.textContent = display;
+  input.setAttribute('aria-label', `${label} hotkey: ${display}`);
 }
 
 async function mount(ctx: PageContext, container: HTMLElement, generation: number): Promise<void> {
@@ -476,11 +480,11 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const hotkeyInput = el('button', {
       type: 'button',
       class: 'recording-hotkey settings-hotkey-input',
-      'aria-label': `HUD overlay hotkey: ${displayOverlayHotkey(persisted.hotkeyLetter)}`,
-      text: displayOverlayHotkey(persisted.hotkeyLetter),
+      'aria-label': `HUD overlay hotkey: ${formatAccelerator(persisted.hotkeyLetter)}`,
+      text: formatAccelerator(persisted.hotkeyLetter),
       title: 'Choose the key combination for the overlay shortcut',
       onClick: () => {
-        void showRecordingHotkeyDialog('HUD overlay', displayOverlayHotkey(persisted.hotkeyLetter), { requireModifier: true }).then(async (next) => {
+        void showRecordingHotkeyDialog('HUD overlay', formatAccelerator(persisted.hotkeyLetter), { requireModifier: true }).then(async (next) => {
           if (next === null) {
             hotkeyInput.focus();
             return;
@@ -493,11 +497,11 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const advancedHotkeyInput = el('button', {
       type: 'button',
       class: 'recording-hotkey settings-hotkey-input settings-advanced-hotkey-input',
-      'aria-label': `Advanced overlay hotkey: ${displayOverlayHotkey(persisted.advHotkeyLetter)}`,
-      text: displayOverlayHotkey(persisted.advHotkeyLetter),
+      'aria-label': `Advanced overlay hotkey: ${formatAccelerator(persisted.advHotkeyLetter)}`,
+      text: formatAccelerator(persisted.advHotkeyLetter),
       title: 'Choose the key combination for the advanced overlay shortcut',
       onClick: () => {
-        void showRecordingHotkeyDialog('Advanced overlay', displayOverlayHotkey(persisted.advHotkeyLetter), { requireModifier: true }).then(async (next) => {
+        void showRecordingHotkeyDialog('Advanced overlay', formatAccelerator(persisted.advHotkeyLetter), { requireModifier: true }).then(async (next) => {
           if (next === null) {
             advancedHotkeyInput.focus();
             return;
@@ -508,15 +512,15 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
       },
     });
     const hotkeyOff = el('button', {
-      type: 'button', class: 'overlay-hotkey-none', text: 'None',
+      type: 'button', class: 'overlay-hotkey-none', text: HOTKEY_OFF_LABEL,
       'aria-label': 'Turn off HUD overlay shortcut', title: 'Disable the HUD overlay shortcut',
-      disabled: persisted.hotkeyLetter === 'None',
+      disabled: isHotkeyOff(persisted.hotkeyLetter),
       onClick: () => void onHotkeyLetterChange('None'),
     });
     const advancedHotkeyOff = el('button', {
-      type: 'button', class: 'overlay-hotkey-none', text: 'None',
+      type: 'button', class: 'overlay-hotkey-none', text: HOTKEY_OFF_LABEL,
       'aria-label': 'Turn off advanced overlay shortcut', title: 'Disable the advanced overlay shortcut',
-      disabled: persisted.advHotkeyLetter === 'None',
+      disabled: isHotkeyOff(persisted.advHotkeyLetter),
       onClick: () => void onAdvancedHotkeyLetterChange('None'),
     });
     const advancedPositionSelect = buildDropdown(persisted.advPosition, ADVANCED_OVERLAY_POSITIONS.map((position) => ({
@@ -543,7 +547,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         el('span', { class: 'shortcuts-note', text: 'Set in the editor.' }),
       ]),
       persisted.hotkeyLetter !== 'None' && overlayState && overlayState.exists && overlayState.hotkeyRegistered === false
-        ? el('p', { class: 'shortcuts-fail', text: `The ${persisted.hotkeyLetter} shortcut could not be registered. Another application may be using it.` })
+        ? el('p', { class: 'shortcuts-fail', text: `The ${formatAccelerator(persisted.hotkeyLetter)} shortcut could not be registered. Another application may be using it.` })
         : null,
       el('div', { class: 'shortcuts-section-row', text: 'Advanced panel' }),
       el('div', { class: 'shortcuts-row' }, [
@@ -556,7 +560,7 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
         el('div', { class: 'shortcuts-edge' }, [advancedPositionSelect]),
       ]),
       persisted.advHotkeyLetter !== 'None' && advancedOverlayState && advancedOverlayState.exists && advancedOverlayState.hotkeyRegistered === false
-        ? el('p', { class: 'shortcuts-fail', text: `The CTRL + ${persisted.advHotkeyLetter.toUpperCase()} hotkey could not be registered. Another application may be using it.` })
+        ? el('p', { class: 'shortcuts-fail', text: `The ${formatAccelerator(persisted.advHotkeyLetter)} hotkey could not be registered. Another application may be using it.` })
         : null,
     ]);
 
@@ -672,20 +676,17 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const v = letter.trim();
     if (v !== 'None' && !/^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/i.test(v)) {
       toast('error', 'Overlay hotkey', 'Use a modifier and a letter, number, or function key.');
-      if (input) input.textContent = displayOverlayHotkey(persisted.hotkeyLetter);
+      paintOverlayHotkeyButton(input, 'HUD overlay', persisted.hotkeyLetter);
       return;
     }
     try {
       await api.profilesSettingsSave({ overlayHotkeyLetter: v });
       persisted.hotkeyLetter = v;
-      if (input) {
-        input.textContent = v;
-        input.setAttribute('aria-label', `HUD overlay hotkey: ${v}`);
-      }
-      toast('success', 'Overlay hotkey changed', v === 'None' ? 'The HUD overlay shortcut is off.' : `The overlay toggles with ${v}.`);
+      paintOverlayHotkeyButton(input, 'HUD overlay', v);
+      toast('success', 'Overlay hotkey changed', isHotkeyOff(v) ? 'The HUD overlay shortcut is off.' : `The overlay toggles with ${formatAccelerator(v)}.`);
     } catch (err) {
       toast('error', 'Overlay hotkey could not be changed', err instanceof Error ? err.message : String(err));
-      if (input) input.textContent = displayOverlayHotkey(persisted.hotkeyLetter);
+      paintOverlayHotkeyButton(input, 'HUD overlay', persisted.hotkeyLetter);
       return;
     }
     await refreshState();
@@ -709,20 +710,17 @@ async function mount(ctx: PageContext, container: HTMLElement, generation: numbe
     const v = letter.trim();
     if (v !== 'None' && !/^(?:Control|Alt|Shift)(?:\+(?:Control|Alt|Shift)){0,2}\+(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/i.test(v)) {
       toast('error', 'Advanced overlay hotkey', 'Use a modifier and a letter, number, or function key.');
-      if (input) input.textContent = displayOverlayHotkey(persisted.advHotkeyLetter);
+      paintOverlayHotkeyButton(input, 'Advanced overlay', persisted.advHotkeyLetter);
       return;
     }
     try {
       await api.profilesSettingsSave({ advancedOverlayHotkeyLetter: v });
       persisted.advHotkeyLetter = v;
-      if (input) {
-        input.textContent = v;
-        input.setAttribute('aria-label', `Advanced overlay hotkey: ${v}`);
-      }
-      toast('success', 'Advanced overlay hotkey changed', v === 'None' ? 'The advanced overlay shortcut is off.' : `The panel toggles with ${v}.`);
+      paintOverlayHotkeyButton(input, 'Advanced overlay', v);
+      toast('success', 'Advanced overlay hotkey changed', isHotkeyOff(v) ? 'The advanced overlay shortcut is off.' : `The panel toggles with ${formatAccelerator(v)}.`);
     } catch (err) {
       toast('error', 'Advanced overlay hotkey could not be changed', err instanceof Error ? err.message : String(err));
-      if (input) input.textContent = displayOverlayHotkey(persisted.advHotkeyLetter);
+      paintOverlayHotkeyButton(input, 'Advanced overlay', persisted.advHotkeyLetter);
       return;
     }
     await refreshState();

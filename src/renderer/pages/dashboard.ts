@@ -1254,9 +1254,11 @@ export const dashboardPage: Page = {
     pcieDriverContainer = container;
     pcieDriverContext = ctx;
     const s = ctx.store.get();
-    // Dashboard is an inventory view in multi-GPU mode. Focus selection stays
-    // on Tuning/Graphics; GPU cards, their numbers, the hero and the Live
-    // Monitoring badge all come from ONE enumeration (pure/dashboard.ts).
+    // Dashboard is an inventory view in multi-GPU mode, and its hero selector
+    // sets the same focused deviceId as Tuning/Graphics. GPU cards, their
+    // numbers, the hero pulse lane and the Live Monitoring badge all come from
+    // ONE enumeration (pure/dashboard.ts): the focused GPU leads, with the
+    // display-active adapter as the no-focus fallback.
     const gpuOrder = dashboardGpuOrder(s.devices, s.deviceId);
     const dashboardDevices = gpuOrder.devices;
     maybeStartPcieDriverCheck(dashboardDevices);
@@ -1381,8 +1383,9 @@ export const dashboardPage: Page = {
 
         // --- GPU cards ---
         // M152: with multiple adapters each card is a complete physical-GPU
-        // readout. The focused-device selector is intentionally absent here;
-        // Tuning/Graphics retain their own target selectors.
+        // readout, numbered from the shared enumeration. The focused-device
+        // selector lives in the page hero and its GPU is card GPU 1; the card
+        // rows keep the same physical-GPU data as the pulse lane.
         ...(noIntelPresentation
           ? [
               el('section', { class: 'card device-card', dataset: device ? { deviceKey: dashboardDeviceKey(device) } : undefined }, [
