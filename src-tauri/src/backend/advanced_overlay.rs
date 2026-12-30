@@ -199,10 +199,11 @@ impl AdvancedOverlayHub {
         matches!(channel, GET_STATE_CHANNEL | TOGGLE_CHANNEL | CLOSE_CHANNEL)
     }
 
-    /// Mock runs leave all three channels to Electron. Normal Tauri runs own
-    /// them locally.
-    pub fn should_handle(channel: &str, mock_mode: bool) -> bool {
-        !mock_mode && Self::handles(channel)
+    /// Both normal Tauri runs and the isolated `--mock` host own these three
+    /// channels natively. The mode only changes the injected window/hotkey
+    /// seams, never channel ownership.
+    pub fn should_handle(channel: &str, _mock_mode: bool) -> bool {
+        Self::handles(channel)
     }
 
     pub fn handle(&self, channel: &str, args: &Value) -> Option<Result<Value, String>> {
@@ -233,6 +234,15 @@ impl AdvancedOverlayHub {
         self.windows.hide();
         self.windows.destroy();
         Ok(json!({"t": "undefined"}))
+    }
+
+    /// Release a live panel window on host shutdown. A host with no open
+    /// panel does nothing, and no settings are persisted.
+    pub fn shutdown(&self) {
+        let _operations = self.lock_operations();
+        if self.windows.panels().is_empty() { return; }
+        self.windows.hide();
+        self.windows.destroy();
     }
 
     /// Shortcut entry point: the host shell consumes the registered
@@ -340,7 +350,16 @@ impl AdvancedOverlayHub {
 }
 
 /// Read the normalized native settings document shared by the panel and poll.
+///
+/// The 2 s poll and panel reads use the store's in-memory settings snapshot
+/// (refreshed by every native save) instead of re-reading settings.json and
+/// re-running normalization each time. Only a cold cache falls back to the
+/// loader, which populates it for subsequent polls.
 pub fn load_settings_snapshot(store: &NativeStore) -> Result<Value, String> {
+    match store.settings_store().load_settings_sync() {
+        Ok(Some(settings)) => return Ok(settings),
+        Ok(None) | Err(_) => {}
+    }
     let encoded = store.invoke("load-settings", &wire::encode_json(&json!([]))?)?;
     wire::decode(&encoded)?.into_json()
 }
@@ -708,17 +727,121 @@ mod tests {
     }
 
     #[test]
-    fn channels_are_native_only_in_normal_tauri_and_hotkey_parser_is_canonical() {
+    fn channels_are_native_in_mock_and_normal_runs_and_hotkey_parser_is_canonical() {
         for channel in [GET_STATE_CHANNEL, TOGGLE_CHANNEL, CLOSE_CHANNEL] {
             assert!(AdvancedOverlayHub::should_handle(channel, false));
+            assert!(AdvancedOverlayHub::should_handle(channel, true));
+        }
+        for channel in ["overlay:toggle", SETTINGS_CHANNEL, "advanced-overlay:unknown"] {
+            assert!(!AdvancedOverlayHub::should_handle(channel, false));
             assert!(!AdvancedOverlayHub::should_handle(channel, true));
         }
-        assert!(!AdvancedOverlayHub::should_handle("overlay:toggle", false));
         assert_eq!(canonical_accelerator("P").as_deref(), Some("Control+P"));
         assert_eq!(canonical_accelerator("alt+f9").as_deref(), Some("Alt+F9"));
         assert_eq!(canonical_accelerator("Shift+Control+7").as_deref(), Some("Control+Shift+7"));
         assert_eq!(canonical_accelerator("None").as_deref(), Some("None"));
         assert!(canonical_accelerator("Control+Control+P").is_none());
         assert!(canonical_accelerator("P+Q").is_none());
+    }
+
+    #[test]
+    fn mock_get_state_starts_with_the_master_off_from_an_isolated_store() {
+        let root = std::env::temp_dir().join(format!("arc-overlay-mock-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(NativeStore::new(root.clone(), "advanced").unwrap());
+        let load_store = store.clone();
+        let loader: LoadSettings = Box::new(move || load_settings_snapshot(&load_store));
+        let hotkey_calls = Arc::new(AtomicUsize::new(0));
+        let calls = hotkey_calls.clone();
+        let hotkey: HotkeyRegistered = Box::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        let display: PrimaryDisplay = Box::new(|| DisplayBounds { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 });
+        let windows = FakeWindows::new(Vec::new());
+        let hub = AdvancedOverlayHub::new(loader, hotkey, display, Box::new(windows.clone()));
+
+        let state = decoded(call(&hub, GET_STATE_CHANNEL, Vec::new()).unwrap());
+        assert_eq!(state, json!({
+            "exists": false,
+            "visible": false,
+            "bounds": null,
+            "position": "right",
+            "enabled": false,
+            "hotkeyRegistered": false,
+        }));
+        assert_eq!(hotkey_calls.load(Ordering::SeqCst), 0);
+        let toggled = decoded(call(&hub, TOGGLE_CHANNEL, Vec::new()).unwrap());
+        assert_eq!(toggled["enabled"], false);
+        assert_eq!(toggled["exists"], false);
+        assert_eq!(toggled["visible"], false);
+        assert!(windows.state.creates.lock().unwrap().is_empty());
+        assert_eq!(call(&hub, CLOSE_CHANNEL, Vec::new()).unwrap(), json!({"t": "undefined"}));
+        assert!(windows.panels().is_empty());
+        assert_eq!(store.root(), root.as_path());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mock_enabled_fixture_toggle_close_and_shutdown_destroy_the_panel() {
+        let root = std::env::temp_dir().join(format!("arc-overlay-mock-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(NativeStore::new(root.clone(), "advanced").unwrap());
+        store.settings_store().save_settings(&json!({
+            "advancedOverlayEnabled": true,
+            "advancedOverlayPosition": "right",
+            "advancedOverlayHotkeyLetter": "P",
+            "theme": "dark",
+        })).unwrap();
+        let load_store = store.clone();
+        let loader: LoadSettings = Box::new(move || load_settings_snapshot(&load_store));
+        // Mock runs use a fixture callback and never report real hotkey state.
+        let hotkey: HotkeyRegistered = Box::new(|_| false);
+        let display: PrimaryDisplay = Box::new(|| DisplayBounds { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 });
+        let windows = FakeWindows::new(Vec::new());
+        let hub = AdvancedOverlayHub::new(loader, hotkey, display, Box::new(windows.clone()));
+
+        let state = decoded(call(&hub, GET_STATE_CHANNEL, Vec::new()).unwrap());
+        assert_eq!(state["enabled"], true);
+        assert_eq!(state["hotkeyRegistered"], false);
+        assert_eq!(state["exists"], false);
+
+        let shown = decoded(call(&hub, TOGGLE_CHANNEL, Vec::new()).unwrap());
+        assert_eq!(shown["exists"], true);
+        assert_eq!(shown["visible"], true);
+        assert_eq!(shown["bounds"], json!({"x": 1552.0, "y": 8.0, "width": 360.0, "height": 616.0}));
+        assert_eq!(call(&hub, CLOSE_CHANNEL, Vec::new()).unwrap(), json!({"t": "undefined"}));
+        assert!(windows.panels().is_empty());
+        assert_eq!(windows.state.destroys.load(Ordering::SeqCst), 1);
+
+        let reopened = decoded(call(&hub, TOGGLE_CHANNEL, Vec::new()).unwrap());
+        assert_eq!(reopened["exists"], true);
+        hub.shutdown();
+        assert!(windows.panels().is_empty());
+        assert_eq!(windows.state.destroys.load(Ordering::SeqCst), 2);
+        // A second shutdown does not touch an already released host.
+        hub.shutdown();
+        assert_eq!(windows.state.destroys.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_snapshot_reads_the_store_cache_and_sees_native_saves() {
+        let root = std::env::temp_dir().join(format!("arc-overlay-settings-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = NativeStore::new(root.clone(), "advanced").unwrap();
+        // Cold cache falls back to the loader once; the poll then reads the
+        // refreshed in-memory snapshot without touching settings.json.
+        let _ = load_settings_snapshot(&store).unwrap();
+        let cached = store.settings_store().load_settings_sync().unwrap();
+        assert!(cached.is_some());
+        store.settings_store().save_settings(&json!({
+            "advancedOverlayEnabled": true,
+            "advancedOverlayPosition": "left",
+        })).unwrap();
+        let after = load_settings_snapshot(&store).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(after["advancedOverlayEnabled"], json!(true));
+        assert_eq!(after["advancedOverlayPosition"], json!("left"));
     }
 }

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,43 +28,62 @@ struct Session {
 
 pub struct ApmSampler {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    wake: Arc<Condvar>,
     stop: Arc<AtomicBool>,
 }
 
 impl Drop for ApmSampler {
     fn drop(&mut self) {
+        // Publish through the same lock the worker checks before waiting, so a
+        // drop between its empty-check and wait_timeout cannot miss the wake.
+        let _guard = self.sessions.lock();
         self.stop.store(true, Ordering::Release);
+        self.wake.notify_all();
     }
 }
 
 impl ApmSampler {
     pub fn new() -> Self {
         let sessions = Arc::new(Mutex::new(HashMap::<String, Session>::new()));
+        let wake = Arc::new(Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
         let thread_sessions = sessions.clone();
+        let thread_wake = wake.clone();
         let thread_stop = stop.clone();
         let _ = thread::Builder::new().name("arc-recording-apm".into()).spawn(move || {
+            let mut sessions = thread_sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             while !thread_stop.load(Ordering::Acquire) {
-                let has_sessions = thread_sessions.lock().map(|sessions| !sessions.is_empty()).unwrap_or(false);
-                if has_sessions {
-                    poll(&thread_sessions);
-                    thread::sleep(Duration::from_millis(20));
-                } else {
-                    thread::sleep(Duration::from_millis(100));
+                if sessions.is_empty() {
+                    // No active clips: block until a session starts or the
+                    // sampler drops instead of waking every 100 ms to poll.
+                    sessions = match thread_wake.wait_timeout(sessions, Duration::from_secs(1)) {
+                        Ok((guard, _)) => guard,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    continue;
                 }
+                drop(sessions);
+                poll(&thread_sessions);
+                thread::sleep(Duration::from_millis(20));
+                sessions = thread_sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         });
-        Self { sessions, stop }
+        Self { sessions, wake, stop }
     }
 
     pub fn start(&self, session_id: &str, started_at: i64) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.insert(session_id.to_owned(), Session {
-                started_at,
-                source_ready: reader_available(),
-                ..Session::default()
-            });
-        }
+        let inserted = match self.sessions.lock() {
+            Ok(mut sessions) => {
+                sessions.insert(session_id.to_owned(), Session {
+                    started_at,
+                    source_ready: reader_available(),
+                    ..Session::default()
+                });
+                true
+            }
+            Err(_) => false,
+        };
+        if inserted { self.wake.notify_all(); }
     }
 
     pub fn stop(&self, session_id: &str) -> Option<Value> {

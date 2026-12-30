@@ -60,8 +60,14 @@ impl SystemSampler {
     }
 
     fn selected_device_id(&self) -> Option<u64> {
-        super::services::native_json(&self.store, "load-settings", json!([])).ok()
-            .and_then(|settings| settings.get("deviceId").and_then(Value::as_u64))
+        // The store keeps the in-memory settings snapshot refreshed by every
+        // native save, so the 1 s policy sample must not re-read settings.json.
+        // Only an absent cache (first observation) falls back to the loader.
+        let settings = match self.store.settings_store().load_settings_sync() {
+            Ok(Some(settings)) => Some(settings),
+            _ => super::services::native_json(&self.store, "load-settings", json!([])).ok(),
+        };
+        settings.and_then(|settings| settings.get("deviceId").and_then(Value::as_u64))
     }
 }
 
@@ -320,5 +326,26 @@ mod tests {
         let state = parse_raw_state(&json!({"limit": 60, "denominator": null, "limiterEnabled": true})).unwrap();
         assert_eq!(state.limit, 60);
         assert_eq!(state.denominator, None);
+    }
+
+    #[test]
+    fn sampler_reads_the_selected_device_from_the_cached_settings_snapshot() {
+        let root = std::env::temp_dir().join(format!("arc-sleep-sampler-cache-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(NativeStore::new(root.clone(), "advanced").unwrap());
+        store.settings_store().save_settings(&json!({"deviceId": 3})).unwrap();
+        // The cache is already warm; removing the file proves the 1 s sample
+        // does not re-read settings.json to resolve the selected device.
+        let cached = store.settings_store().load_settings_sync().unwrap();
+        assert!(cached.is_some());
+        let _ = std::fs::remove_file(root.join("settings.json"));
+        let sampler = SystemSampler::new(store, Arc::new(FakeEnvironment {
+            sample: Some(json!({"gpuUtilPct": 42.0})),
+            foreground: json!({}),
+            device: Some(3),
+        }));
+        let sample = sampler.sample();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(sample.load_percent, Some(42.0));
     }
 }

@@ -185,11 +185,18 @@ impl GameSessionHub {
     /// its identity while the process exists; otherwise prefer the foreground
     /// catalogued game, then the longest-running candidate.
     fn select(&self, now_ms: u64, tracked: Option<&Tracked>) -> Selection {
+        let catalog = self.environment.catalog().ok();
+        let paths = catalog.as_ref().map(catalog_paths).unwrap_or_default();
+        // An empty catalog with no open session has nothing to match and no
+        // process to keep alive: skip the foreground read and the process
+        // enumeration for this tick. An open tracked session still runs the
+        // normal path so a transient catalog failure or edit cannot split it.
+        if paths.is_empty() && tracked.is_none() {
+            return Selection { observation: None, tracked: None };
+        }
         let foreground = self.environment.foreground().ok();
         let running = self.environment.running_processes();
-        let catalog = self.environment.catalog().ok();
         let wall_ms = self.environment.wall_ms();
-        let paths = catalog.as_ref().map(catalog_paths).unwrap_or_default();
 
         let mut candidates = Vec::new();
         if !paths.is_empty() {
@@ -350,11 +357,13 @@ mod tests {
     struct FakeState {
         foreground: Result<ForegroundIdentity, String>,
         running: Vec<ProcessSnapshot>,
+        catalog: Value,
         fps: Option<(u32, f64, Option<f64>)>,
         sample: Option<Value>,
         device: u64,
         monotonic: u64,
         foreground_calls: u64,
+        running_calls: u64,
     }
 
     struct FakeEnvironment { state: Mutex<FakeState> }
@@ -363,11 +372,13 @@ mod tests {
             Self { state: Mutex::new(FakeState {
                 foreground: Ok(game_identity("C:\\Games\\Game.exe")),
                 running: vec![snapshot(4242, "C:\\Games\\Game.exe", "1234")],
+                catalog: json!({"catalog":[{"exePath":"c:\\games\\game.exe"},{"exePath":"c:\\games\\other.exe"}],"settings":[]}),
                 fps: None,
                 sample: None,
                 device: 7,
                 monotonic: 0,
                 foreground_calls: 0,
+                running_calls: 0,
             }) }
         }
         fn set_foreground(&self, identity: Result<ForegroundIdentity, String>) {
@@ -376,10 +387,12 @@ mod tests {
         fn set_running(&self, running: Vec<ProcessSnapshot>) {
             self.state.lock().unwrap().running = running;
         }
+        fn set_catalog(&self, catalog: Value) { self.state.lock().unwrap().catalog = catalog; }
         fn set_monotonic(&self, value: u64) { self.state.lock().unwrap().monotonic = value; }
         fn set_fps(&self, fps: Option<(u32, f64, Option<f64>)>) { self.state.lock().unwrap().fps = fps; }
         fn set_sample(&self, sample: Option<Value>) { self.state.lock().unwrap().sample = sample; }
         fn foreground_calls(&self) -> u64 { self.state.lock().unwrap().foreground_calls }
+        fn running_calls(&self) -> u64 { self.state.lock().unwrap().running_calls }
     }
     impl SessionEnvironment for FakeEnvironment {
         fn foreground(&self) -> Result<ForegroundIdentity, String> {
@@ -388,11 +401,13 @@ mod tests {
             state.foreground.clone()
         }
         fn foreground_fps(&self) -> Option<(u32, f64, Option<f64>)> { self.state.lock().unwrap().fps }
-        fn running_processes(&self) -> Vec<ProcessSnapshot> { self.state.lock().unwrap().running.clone() }
-        fn sample(&self, _device_id: u64) -> Option<Value> { self.state.lock().unwrap().sample.clone() }
-        fn catalog(&self) -> Result<Value, String> {
-            Ok(json!({"catalog":[{"exePath":"c:\\games\\game.exe"},{"exePath":"c:\\games\\other.exe"}],"settings":[]}))
+        fn running_processes(&self) -> Vec<ProcessSnapshot> {
+            let mut state = self.state.lock().unwrap();
+            state.running_calls += 1;
+            state.running.clone()
         }
+        fn sample(&self, _device_id: u64) -> Option<Value> { self.state.lock().unwrap().sample.clone() }
+        fn catalog(&self) -> Result<Value, String> { Ok(self.state.lock().unwrap().catalog.clone()) }
         fn selected_device(&self) -> u64 { self.state.lock().unwrap().device }
         fn monotonic_ms(&self) -> u64 { self.state.lock().unwrap().monotonic }
         fn wall_ms(&self) -> u64 { WALL + self.state.lock().unwrap().monotonic }
@@ -648,5 +663,48 @@ mod tests {
         assert_eq!(rows[0].duration_ms, 1000);
         assert_eq!(rows[0].fps_sample_count, 0);
         assert_eq!(rows[0].gpu_temp_c.count, 0);
+    }
+
+    #[test]
+    fn empty_catalog_tick_skips_foreground_and_process_enumerations() {
+        let temp = Temp::new();
+        let environment = Arc::new(FakeEnvironment::new());
+        environment.set_catalog(json!({"catalog": [], "settings": []}));
+        let hub = hub(&temp, environment.clone());
+        hub.tick();
+        assert_eq!(environment.foreground_calls(), 0, "no foreground probe without catalog entries");
+        assert_eq!(environment.running_calls(), 0, "no process enumeration without catalog entries");
+        assert_eq!(environment.monotonic_ms(), 0);
+
+        // Restoring a catalog entry resumes the ordinary 1 s tracking cadence.
+        environment.set_catalog(json!({"catalog": [{"exePath": "c:\\games\\game.exe"}], "settings": []}));
+        environment.set_monotonic(1_000);
+        hub.tick();
+        assert_eq!(environment.foreground_calls(), 1);
+        assert_eq!(environment.running_calls(), 1);
+        environment.set_monotonic(2_000);
+        hub.finish();
+        let rows = stored(&temp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].catalog_path, "c:\\games\\game.exe");
+        assert_eq!(rows[0].duration_ms, 1_000);
+    }
+
+    #[test]
+    fn an_open_session_survives_a_transient_empty_catalog() {
+        let temp = Temp::new();
+        let environment = Arc::new(FakeEnvironment::new());
+        let hub = hub(&temp, environment.clone());
+        hub.tick();
+        environment.set_catalog(json!({"catalog": [], "settings": []}));
+        environment.set_monotonic(1_000);
+        hub.tick();
+        assert_eq!(environment.running_calls(), 2, "an open session still checks its process");
+        assert_eq!(environment.foreground_calls(), 2, "focus-gated sampling stays accurate");
+        environment.set_monotonic(2_000);
+        hub.finish();
+        let rows = stored(&temp);
+        assert_eq!(rows.len(), 1, "a catalog edit must not split the session");
+        assert_eq!(rows[0].duration_ms, 2_000);
     }
 }

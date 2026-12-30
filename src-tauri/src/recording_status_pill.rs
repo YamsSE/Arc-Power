@@ -400,25 +400,66 @@ impl Drop for RecordingStatusPill {
     }
 }
 
-struct WindowController {
+/// The native-side operations the pill controller needs. Production owns the
+/// Tauri [AppHandle]; tests substitute a fake so placement/process decisions
+/// can be asserted without a real window or monitor enumeration.
+trait PillHost: Send + Sync {
+    fn window_exists(&self, target: &str) -> bool;
+    fn next_target(&self) -> String;
+    fn create_auxiliary(&self, target: &str) -> Result<WebviewWindow, String>;
+    fn emit_to(&self, target: &str, event: &str, payload: Value);
+    fn display_for_anchor(&self) -> DisplayBounds;
+}
+
+struct TauriPillHost {
     app: AppHandle,
+}
+
+impl PillHost for TauriPillHost {
+    fn window_exists(&self, target: &str) -> bool { self.app.get_webview_window(target).is_some() }
+    fn next_target(&self) -> String { next_target(&self.app) }
+    fn create_auxiliary(&self, target: &str) -> Result<WebviewWindow, String> {
+        crate::create_auxiliary_window(&self.app, target, ROLE, 0.0, 0.0, WIDTH, HEIGHT, None)
+    }
+    fn emit_to(&self, target: &str, event: &str, payload: Value) {
+        let _ = self.app.emit_to(target, event, payload);
+    }
+    fn display_for_anchor(&self) -> DisplayBounds { display_for_anchor(&self.app) }
+}
+
+struct WindowController {
+    host: Box<dyn PillHost>,
     mailbox: Arc<PillMailbox>,
     state: Mutex<WindowState>,
 }
 
 impl WindowController {
     fn new(app: AppHandle, enabled: bool, mailbox: Arc<PillMailbox>) -> Self {
+        Self::with_host(Box::new(TauriPillHost { app }), enabled, mailbox)
+    }
+
+    fn with_host(host: Box<dyn PillHost>, enabled: bool, mailbox: Arc<PillMailbox>) -> Self {
         let mut lifecycle = Lifecycle::default();
         lifecycle.enabled = enabled;
         Self {
-            app,
+            host,
             mailbox,
             state: Mutex::new(WindowState { lifecycle, target: None, window: None, last_topmost: None,
                 retry_after: None, show_retry_after: None }),
         }
     }
 
+    /// True only while a tracked native window actually exists. A poisoned
+    /// lock is treated as "may have a window" so the normal update path runs.
+    fn has_window(&self) -> bool {
+        let Ok(state) = self.state.lock() else { return true; };
+        state.target.as_deref().is_some_and(|target| self.host.window_exists(target))
+    }
+
     fn process(&self, input: PendingInputs) {
+        // An idle 250 ms worker slot with no window has no placement to
+        // reconcile: skip before display_for_anchor/available_monitors.
+        if input.is_empty() && !self.has_window() { return; }
         let PendingInputs { enabled, recording, ready_notice, destroyed_notice, .. } = input;
         self.update(|state, bounds| apply_desired_inputs(&mut state.lifecycle, bounds, enabled, recording));
         let mut notices = [ready_notice, destroyed_notice].into_iter().flatten().collect::<Vec<_>>();
@@ -467,13 +508,13 @@ impl WindowController {
             let now = Instant::now();
             if state.lifecycle.wants_window() && state.retry_after.is_none_or(|retry| now >= retry) {
                 state.retry_after = None;
-                let bounds = bounds_for_display(display_for_anchor(&self.app));
+                let bounds = bounds_for_display(self.host.display_for_anchor());
                 for effect in state.lifecycle.retry(bounds) { self.apply_effect(&mut state, effect); }
             }
             return;
         }
         let now = Instant::now();
-        let bounds = bounds_for_display(display_for_anchor(&self.app));
+        let bounds = bounds_for_display(self.host.display_for_anchor());
         for effect in state.lifecycle.retry(bounds) { self.apply_effect(&mut state, effect); }
         if !state.lifecycle.wants_window() || !state.lifecycle.ready { return; }
         let visible = state.window.as_ref().is_some_and(|window| window.is_visible().unwrap_or(false));
@@ -513,7 +554,7 @@ impl WindowController {
             if let Some(target) = old_target { self.mailbox.clear_target(&target); }
             if had_window { state.retry_after = Some(Instant::now() + CREATE_RETRY_DELAY); }
         }
-        let bounds = bounds_for_display(display_for_anchor(&self.app));
+        let bounds = bounds_for_display(self.host.display_for_anchor());
         let (effects, changed) = transition(&mut state, bounds);
         // Only an actual state/preference change can bypass a prior creation
         // failure cooldown. Repeated unchanged snapshots/settings may carry a
@@ -528,7 +569,7 @@ impl WindowController {
     }
 
     fn window_exists(&self, state: &WindowState) -> bool {
-        state.target.as_deref().is_some_and(|target| self.app.get_webview_window(target).is_some())
+        state.target.as_deref().is_some_and(|target| self.host.window_exists(target))
     }
 
     fn live_window<'a>(&self, state: &'a WindowState) -> Option<&'a WebviewWindow> {
@@ -538,10 +579,9 @@ impl WindowController {
     fn apply_effect(&self, state: &mut WindowState, effect: Effect) {
         match effect {
             Effect::Create(bounds) => {
-                let target = next_target(&self.app);
+                let target = self.host.next_target();
                 self.mailbox.register_target(target.clone());
-                match crate::create_auxiliary_window(&self.app, &target, ROLE,
-                    0.0, 0.0, WIDTH, HEIGHT, None) {
+                match self.host.create_auxiliary(&target) {
                     Ok(window) => {
                         if let Err(error) = set_physical_bounds(&window, bounds) {
                             let _ = window.destroy();
@@ -589,7 +629,7 @@ impl WindowController {
                 if !self.window_exists(state) { return; }
                 let args = arc_power_tauri::backend::wire::encode_json(&serde_json::json!([recording]))
                     .unwrap_or_else(|_| serde_json::json!({"t":"array","v":[]}));
-                let _ = self.app.emit_to(target, "arc-power:broker-event", serde_json::json!({
+                self.host.emit_to(target, "arc-power:broker-event", serde_json::json!({
                     "channel":"recording:state", "args":args,
                 }));
             }
@@ -846,5 +886,52 @@ mod tests {
         assert_eq!(gate_retry_effects(&mut lifecycle, changed_snapshot, retry_after,
             now + Duration::from_millis(250), true), vec![Effect::Create(bounds())]);
         assert!(lifecycle.exists);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakePillHost {
+        display_calls: Arc<std::sync::atomic::AtomicUsize>,
+        create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PillHost for FakePillHost {
+        fn window_exists(&self, _target: &str) -> bool { false }
+        fn next_target(&self) -> String { "recording-status-pill-test".into() }
+        fn create_auxiliary(&self, _target: &str) -> Result<WebviewWindow, String> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            Err("fake host cannot create a native WebView".into())
+        }
+        fn emit_to(&self, _target: &str, _event: &str, _payload: Value) {}
+        fn display_for_anchor(&self) -> DisplayBounds {
+            self.display_calls.fetch_add(1, Ordering::SeqCst);
+            DisplayBounds { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, scale: 1.0 }
+        }
+    }
+
+    #[test]
+    fn empty_process_without_a_window_skips_monitor_enumeration() {
+        let host = FakePillHost::default();
+        let mailbox = Arc::new(PillMailbox::new(false));
+        let controller = WindowController::with_host(Box::new(host.clone()), false, mailbox);
+        controller.process(PendingInputs::default());
+        assert_eq!(host.display_calls.load(Ordering::SeqCst), 0,
+            "an idle slot without a window must not enumerate available_monitors");
+        controller.tick();
+        assert_eq!(host.display_calls.load(Ordering::SeqCst), 0,
+            "an idle tick without a window must not enumerate available_monitors either");
+    }
+
+    #[test]
+    fn active_input_without_a_window_still_requests_placement() {
+        let host = FakePillHost::default();
+        let mailbox = Arc::new(PillMailbox::new(true));
+        let controller = WindowController::with_host(Box::new(host.clone()), true, mailbox);
+        let mut input = PendingInputs::default();
+        input.recording = Some(json!({"activeModes": {"video": true}}));
+        controller.process(input);
+        assert_eq!(host.display_calls.load(Ordering::SeqCst), 1,
+            "a new active pill still computes its display placement");
+        assert_eq!(host.create_calls.load(Ordering::SeqCst), 1,
+            "the pill still attempts to create its native window");
     }
 }

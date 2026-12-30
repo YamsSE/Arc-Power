@@ -811,11 +811,12 @@ fn handle_native_main_close(app: &tauri::AppHandle, window: &tauri::WebviewWindo
 
 /// Main-targeted broker events also reach live Advanced Overlay panels when the
 /// event is authorized for the `advanced-overlay` role. Other roles never
-/// receive this fan-out.
-fn advanced_overlay_event_targets<'a>(channel: &str, mock_mode: bool,
+/// receive this fan-out. Both normal and isolated mock hosts deliver the same
+/// role/channel allow-listed events; mock mode never widens authorization.
+fn advanced_overlay_event_targets<'a>(channel: &str, _mock_mode: bool,
     role_events: &HashMap<String, HashSet<String>>,
     labels: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    if mock_mode || !role_events.get("advanced-overlay")
+    if !role_events.get("advanced-overlay")
         .is_some_and(|events| events.contains(channel)) {
         return Vec::new();
     }
@@ -1384,7 +1385,41 @@ fn primary_display_bounds(app: &tauri::AppHandle) -> arc_power_tauri::backend::a
     }
 }
 
-struct NativeAdvancedOverlayWindows { app: tauri::AppHandle }impl NativeAdvancedOverlayWindows {
+/// Mock runs never register, query or report a real global hotkey. Normal
+/// Tauri runs report the host shell's actual `RegisterHotKey` snapshot.
+fn advanced_overlay_hotkey_callback(
+    mock_mode: bool,
+) -> arc_power_tauri::backend::advanced_overlay::HotkeyRegistered {
+    if mock_mode {
+        Box::new(|_| false)
+    } else {
+        Box::new(|accelerator: &str| {
+            arc_power_tauri::backend::postprocess_sharpening::advanced_hotkey_registered(accelerator)
+        })
+    }
+}
+
+/// In mock mode the panel window may only be created when both the WebView data
+/// directory (`APPDATA`) and the settings store live under the validated
+/// isolated mock root. Non-mock runs do not call this check.
+fn mock_advanced_overlay_root_allowed(
+    mock_root: Option<&std::path::Path>,
+    appdata: Option<&std::path::Path>,
+    store_root: &std::path::Path,
+) -> bool {
+    mock_root.is_some_and(|root| {
+        root.is_absolute()
+            && appdata.is_some_and(|appdata| appdata.starts_with(root))
+            && store_root.starts_with(root)
+    })
+}
+
+struct NativeAdvancedOverlayWindows {
+    app: tauri::AppHandle,
+    mock_mode: bool,
+    store_root: PathBuf,
+}
+impl NativeAdvancedOverlayWindows {
     fn windows(&self) -> Vec<(String, tauri::WebviewWindow)> {
         let mut windows: Vec<_> = self.app.webview_windows().into_iter()
             .filter(|(label, _)| roles::role(label) == Some("advanced-overlay"))
@@ -1408,6 +1443,13 @@ impl arc_power_tauri::backend::advanced_overlay::PanelWindows for NativeAdvanced
     }
 
     fn create(&self, geometry: &arc_power_tauri::backend::advanced_overlay::PanelGeometry, theme: &str) -> Result<(), String> {
+        if self.mock_mode {
+            let mock_root = std::env::var_os("ARC_POWER_TAURI_MOCK_ROOT").map(PathBuf::from);
+            let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+            if !mock_advanced_overlay_root_allowed(mock_root.as_deref(), appdata.as_deref(), &self.store_root) {
+                return Err("Advanced overlay panel requires the isolated mock root".into());
+            }
+        }
         let label = next_advanced_overlay_label(&self.app);
         create_auxiliary_window(&self.app, &label, "advanced-overlay",
             geometry.x, geometry.y, geometry.width.max(1.0), geometry.height.max(1.0), Some(theme)).map(|_| ())
@@ -1744,21 +1786,21 @@ impl Broker {
                 Err(error) => { eprintln!("[arc-sleep] {error}"); None }
             }
         } else { None };
-        let advanced_overlay = if mock_mode { None } else {
+        let advanced_overlay = {
             use arc_power_tauri::backend::advanced_overlay;
             let panel_app = app.clone();
             let display_app = app.clone();
             let settings_store = native_store.clone();
+            let store_root = native_store.root().to_path_buf();
             let loader: advanced_overlay::LoadSettings = Box::new(move || {
                 advanced_overlay::load_settings_snapshot(&settings_store)
             });
-            let hotkey: advanced_overlay::HotkeyRegistered = Box::new(|accelerator: &str| {
-                arc_power_tauri::backend::postprocess_sharpening::advanced_hotkey_registered(accelerator)
-            });
+            let hotkey = advanced_overlay_hotkey_callback(mock_mode);
             let display: advanced_overlay::PrimaryDisplay =
                 Box::new(move || crate::overlay_monitors::advanced_display_bounds(&display_app));
             Some(Arc::new(advanced_overlay::AdvancedOverlayHub::new(
-                loader, hotkey, display, Box::new(NativeAdvancedOverlayWindows { app: panel_app }))))
+                loader, hotkey, display,
+                Box::new(NativeAdvancedOverlayWindows { app: panel_app, mock_mode, store_root }))))
         };
         let broker = Arc::new(Self {
             session, writer: Mutex::new(None),
@@ -2304,6 +2346,7 @@ impl Broker {
         if self.closing.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
         self.apply_transactions.close_unknown();
         if let Some(pill) = self.recording_status_pill.as_ref() { pill.destroy(); }
+        if let Some(overlay) = self.advanced_overlay.as_ref() { overlay.shutdown(); }
         if let Some(arc_sleep) = self.arc_sleep.as_ref() {
             // A non-clean stop keeps the recovery journal for the next start; log
             // it so a cap left behind is attributable instead of silent.
@@ -8000,13 +8043,47 @@ mod tests {
             "overlay-1000000".to_owned(),
             "advanced-overlay-bad".to_owned(),
         ];
-        assert_eq!(advanced_overlay_event_targets("advanced-overlay:settings", false, &role_events, labels.iter()),
-            vec!["advanced-overlay-1000000", "advanced-overlay-1000001"]);
-        assert_eq!(advanced_overlay_event_targets("device:state-updated", false, &role_events, labels.iter()),
-            vec!["advanced-overlay-1000000", "advanced-overlay-1000001"]);
-        assert!(advanced_overlay_event_targets("overlay:settings", false, &role_events, labels.iter()).is_empty());
-        assert!(advanced_overlay_event_targets("not-authorized", false, &role_events, labels.iter()).is_empty());
-        assert!(advanced_overlay_event_targets("advanced-overlay:settings", true, &role_events, labels.iter()).is_empty());
+        for mock_mode in [false, true] {
+            assert_eq!(advanced_overlay_event_targets("advanced-overlay:settings", mock_mode, &role_events, labels.iter()),
+                vec!["advanced-overlay-1000000", "advanced-overlay-1000001"]);
+            assert_eq!(advanced_overlay_event_targets("device:state-updated", mock_mode, &role_events, labels.iter()),
+                vec!["advanced-overlay-1000000", "advanced-overlay-1000001"]);
+            assert!(advanced_overlay_event_targets("overlay:settings", mock_mode, &role_events, labels.iter()).is_empty());
+            assert!(advanced_overlay_event_targets("not-authorized", mock_mode, &role_events, labels.iter()).is_empty());
+        }
+    }
+
+    #[test]
+    fn advanced_overlay_channels_are_native_in_mock_and_normal_runs() {
+        use arc_power_tauri::backend::advanced_overlay::{
+            AdvancedOverlayHub, CLOSE_CHANNEL, GET_STATE_CHANNEL, TOGGLE_CHANNEL,
+        };
+        for channel in [GET_STATE_CHANNEL, TOGGLE_CHANNEL, CLOSE_CHANNEL] {
+            assert!(AdvancedOverlayHub::should_handle(channel, false));
+            assert!(AdvancedOverlayHub::should_handle(channel, true));
+        }
+        assert!(!AdvancedOverlayHub::should_handle("overlay:toggle", true));
+        assert!(!AdvancedOverlayHub::should_handle("advanced-overlay:settings", true));
+    }
+
+    #[test]
+    fn mock_advanced_overlay_hotkey_is_inert_and_panel_requires_isolated_root() {
+        let hotkey = advanced_overlay_hotkey_callback(true);
+        assert!(!hotkey("Control+P"));
+        assert!(!hotkey("Alt+F9"));
+        assert!(!hotkey("None"));
+
+        let root = std::env::temp_dir().join(format!("ArcPower-Tauri-Mock-{:032x}", rand::random::<u128>()));
+        let appdata = root.join("Roaming");
+        let store_root = appdata.join("ArcPower");
+        assert!(mock_advanced_overlay_root_allowed(Some(&root), Some(&appdata), &store_root));
+        assert!(!mock_advanced_overlay_root_allowed(None, Some(&appdata), &store_root));
+        assert!(!mock_advanced_overlay_root_allowed(Some(&root), None, &store_root));
+        let real_appdata = std::path::Path::new("C:\\Users\\example\\AppData\\Roaming");
+        assert!(!mock_advanced_overlay_root_allowed(Some(&root), Some(real_appdata), &store_root));
+        assert!(!mock_advanced_overlay_root_allowed(Some(&root), Some(&appdata), real_appdata));
+        let relative = std::path::Path::new("ArcPower-Tauri-Mock-relative");
+        assert!(!mock_advanced_overlay_root_allowed(Some(relative), Some(&appdata), &store_root));
     }
 
     #[test]

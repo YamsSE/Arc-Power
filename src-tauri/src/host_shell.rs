@@ -7,6 +7,7 @@
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant};
 
 const TIMER_ID: usize = 1;
 const RELOAD_MESSAGE: u32 = 0x8001;
@@ -79,7 +80,8 @@ fn run() {
     HOST_WINDOW.store(hwnd as isize, Ordering::SeqCst);
     let timer = unsafe { SetTimer(std::ptr::null_mut(), TIMER_ID, 2000, None) };
     let mut current: Vec<Hotkey> = Vec::new();
-    reload(&mut current);
+    let mut settings_cache = SettingsSnapshotCache::default();
+    reload(&mut current, &mut settings_cache, true);
     let mut message: MSG = unsafe { std::mem::zeroed() };
     loop {
         let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
@@ -90,9 +92,9 @@ fn run() {
                 send("shortcut", json!({"action": hotkey.action, "accelerator": hotkey.accelerator}));
             }
         } else if message.message == RELOAD_MESSAGE {
-            reload(&mut current);
+            reload(&mut current, &mut settings_cache, true);
         } else if message.message == WM_TIMER && message.wParam == timer {
-            reload(&mut current);
+            reload(&mut current, &mut settings_cache, false);
         } else {
             unsafe { TranslateMessage(&message); DispatchMessageW(&message); }
         }
@@ -119,9 +121,10 @@ unsafe extern "system" fn wndproc(hwnd: windows_sys::Win32::Foundation::HWND, me
 }
 
 #[cfg(windows)]
-fn reload(current: &mut Vec<Hotkey>) {
+fn reload(current: &mut Vec<Hotkey>, settings_cache: &mut SettingsSnapshotCache, force: bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
-    let plan = desired_hotkeys();
+    let settings = settings_cache.get(Instant::now(), force, settings_snapshot);
+    let plan = desired_hotkeys(&settings);
     let unchanged = current.len() == plan.hotkeys.len()
         && current.iter().zip(plan.hotkeys.iter())
             .all(|(current, desired)| current.action == desired.action && current.accelerator == desired.accelerator);
@@ -166,10 +169,33 @@ fn publish_state(current: &[Hotkey], plan: &HotkeyPlan) {
 }
 
 #[cfg(not(windows))]
-fn reload(_current: &mut Vec<Hotkey>) {}
+fn reload(_current: &mut Vec<Hotkey>, _settings_cache: &mut SettingsSnapshotCache, _force: bool) {}
 
-fn desired_hotkeys() -> HotkeyPlan {
-    let settings = settings_snapshot();
+/// The 2 s timer reuses one parsed settings snapshot for a short window;
+/// explicit reload requests (settings saves) force a fresh read immediately.
+const SETTINGS_CACHE_TTL: Duration = Duration::from_millis(5_000);
+
+#[derive(Default)]
+struct SettingsSnapshotCache {
+    entry: Option<(Instant, Value)>,
+}
+
+impl SettingsSnapshotCache {
+    fn get(&mut self, now: Instant, force: bool, load: impl FnOnce() -> Value) -> Value {
+        if !force {
+            if let Some((at, value)) = &self.entry {
+                if now.saturating_duration_since(*at) < SETTINGS_CACHE_TTL {
+                    return value.clone();
+                }
+            }
+        }
+        let value = load();
+        self.entry = Some((now, value.clone()));
+        value
+    }
+}
+
+fn desired_hotkeys(settings: &Value) -> HotkeyPlan {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let overlay = settings.get("overlayHotkeyLetter").and_then(Value::as_str).unwrap_or("O");
@@ -304,5 +330,40 @@ mod tests {
         let snapshot = arc_power_tauri::backend::postprocess_sharpening::host_registration_snapshot().unwrap();
         assert_eq!(snapshot.result_for("Alt+F10").reason.as_deref(),
             Some("Could not register Alt+F10; another application may use it."));
+    }
+
+    #[test]
+    fn settings_cache_reuses_the_snapshot_inside_the_ttl_and_force_refreshes() {
+        let mut cache = SettingsSnapshotCache::default();
+        let now = Instant::now();
+        let loads = std::cell::Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            json!({"revision": loads.get()})
+        };
+        let first = cache.get(now, true, load);
+        let second = cache.get(now + Duration::from_secs(1), false, load);
+        assert_eq!(loads.get(), 1, "the timer reuses the cached settings inside the TTL");
+        assert_eq!(first, second);
+        let forced = cache.get(now + Duration::from_secs(1), true, load);
+        assert_eq!(loads.get(), 2, "an explicit reload forces a fresh settings read");
+        assert_ne!(forced, second);
+        cache.get(now + Duration::from_secs(1) + SETTINGS_CACHE_TTL, false, load);
+        assert_eq!(loads.get(), 3, "the cache expires after its short TTL");
+    }
+
+    #[test]
+    fn hotkey_plan_derives_registrations_purely_from_the_settings_snapshot() {
+        let plan = desired_hotkeys(&json!({
+            "advancedOverlayEnabled": true,
+            "overlayHotkeyLetter": "O",
+            "advancedOverlayHotkeyLetter": "P",
+            "postprocessScaleHotkey": "Alt+F10",
+        }));
+        assert!(plan.hotkeys.iter().any(|hotkey| hotkey.action == "overlay" && hotkey.accelerator == "Control+O"));
+        assert!(plan.hotkeys.iter().any(|hotkey| hotkey.action == "advanced-overlay" && hotkey.accelerator == "Control+P"));
+        assert!(plan.hotkeys.iter().any(|hotkey| hotkey.action == "postprocess-scale" && hotkey.accelerator == "Alt+F10"));
+        assert_eq!(plan.scale_desired, "Alt+F10");
+        assert!(plan.advanced_planned);
     }
 }

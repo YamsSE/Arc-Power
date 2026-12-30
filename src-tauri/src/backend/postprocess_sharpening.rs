@@ -568,29 +568,9 @@ fn is_valid_creation_filetime(value: &str) -> bool {
 
 #[cfg(windows)]
 fn is_host_descendant(pid: u32, ancestors: &[u32]) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    if pid == 0 || ancestors.is_empty() { return false; }
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE { return false; }
-    let mut parents: HashMap<u32, u32> = HashMap::new();
-    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
-    while ok != 0 {
-        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-        ok = unsafe { Process32NextW(snapshot, &mut entry) };
-    }
-    unsafe { CloseHandle(snapshot); }
-    let mut current = pid;
-    for _ in 0..64 {
-        let Some(parent) = parents.get(&current).copied() else { return false; };
-        if ancestors.contains(&parent) { return true; }
-        if parent == 0 || parent == current { return false; }
-        current = parent;
-    }
-    false
+    // Share the collector's short-lived process snapshot instead of taking a
+    // separate ToolHelp snapshot on every foreground probe.
+    super::process_scan::is_host_descendant(pid, ancestors)
 }
 
 #[cfg(not(windows))]

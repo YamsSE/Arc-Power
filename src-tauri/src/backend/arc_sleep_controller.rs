@@ -154,6 +154,18 @@ impl State {
     fn ready_status(&self) -> &'static str { if self.has_policy() { "ready" } else { "disabled" } }
     fn base_value(&self) -> Option<i64> { self.base_frame_limit.as_ref().filter(|base| base_enabled(base)).and_then(base_value) }
     fn reset_policy(&mut self) { self.policy_state = value(&create_arc_sleep_policy_state(&value(&self.settings))); }
+    /// True when a cadence slot has something to evaluate: an enabled policy, a
+    /// recovery journal (recovery and external-change detection), a pending
+    /// Base Cap disable, or a Base Cap that still needs to be applied or
+    /// materialized. Otherwise the 1 s tick must not read the limiter, device
+    /// inventory, sampler or IGCL session.
+    fn needs_limiter_work(&self) -> bool {
+        if self.invalid_journal || self.status == "elevation-required" { return false; }
+        self.has_policy()
+            || self.journal.is_some()
+            || self.pending_base_disable
+            || self.base_frame_limit.as_ref().is_none_or(base_enabled)
+    }
 }
 
 fn status_for(source: Option<&str>, s: &State) -> &'static str {
@@ -247,11 +259,11 @@ impl ArcSleepController {
         if s.stopping { return TickOutcome::NotDue; }
         let now = self.clock.now_ms();
         if !s.initialized {
-            // `tick` before `start` still initializes and samples immediately,
-            // exactly like the JS `sampleAndApply`.
+            // `tick` before `start` still initializes and materializes a missing
+            // Base Cap immediately, then runs the ordinary gated slot.
             self.initialize(&mut s, None);
             s.next_tick_at_ms = Some(now + TICK_INTERVAL_MS);
-            self.sample_and_apply(&mut s);
+            self.run_tick_work(&mut s);
             return TickOutcome::Applied;
         }
         if s.next_tick_at_ms.is_some_and(|due| now < due) { return TickOutcome::NotDue; }
@@ -264,8 +276,35 @@ impl ArcSleepController {
             self.set_settings(&mut s, &next);
             return TickOutcome::Applied;
         }
-        self.sample_and_apply(&mut s);
+        self.run_tick_work(&mut s);
         TickOutcome::Applied
+    }
+
+    /// Run the cadence work only when some state actually needs limiter input;
+    /// otherwise settle the in-memory status without touching the provider,
+    /// device inventory or IGCL session.
+    fn run_tick_work(&self, s: &mut State) {
+        if s.needs_limiter_work() {
+            self.sample_and_apply(s);
+        } else {
+            self.settle_idle(s);
+        }
+    }
+
+    /// The in-memory half of `sample_and_apply` for an idle controller: the
+    /// public status must report disabled/ready without a provider read.
+    fn settle_idle(&self, s: &mut State) {
+        if s.invalid_journal || s.status == "elevation-required" { return; }
+        s.policy_source = None;
+        s.status = s.ready_status();
+        s.message = None;
+        let previous = s.diagnostics.last_fast_adjustment_at_ms;
+        s.diagnostics = Diagnostics {
+            gpu_util_pct: None,
+            reported_fps: None,
+            fps_status: if s.settings.adaptive_enabled { "gpu-unavailable" } else { "disabled" },
+            last_fast_adjustment_at_ms: previous,
+        };
     }
 
     /// The persisted `arcSleep` policy, when it differs from the applied one.
@@ -1092,7 +1131,7 @@ impl ArcSleepController {
             self.release_to_baseline(s, actual);
             return;
         }
-        self.sample_and_apply(s);
+        self.run_tick_work(s);
     }
 }
 
@@ -1209,6 +1248,7 @@ mod tests {
         state: Arc<Mutex<RawState>>,
         applies: Arc<AtomicUsize>,
         restores: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
         fail_restore: Arc<AtomicBool>,
     }
 
@@ -1216,16 +1256,21 @@ mod tests {
         fn new(state: RawState) -> Self {
             Self {
                 state: Arc::new(Mutex::new(state)), applies: Arc::new(AtomicUsize::new(0)),
-                restores: Arc::new(AtomicUsize::new(0)), fail_restore: Arc::new(AtomicBool::new(false)),
+                restores: Arc::new(AtomicUsize::new(0)), reads: Arc::new(AtomicUsize::new(0)),
+                fail_restore: Arc::new(AtomicBool::new(false)),
             }
         }
         fn state(&self) -> RawState { *self.state.lock().unwrap() }
+        fn set_state(&self, state: RawState) { *self.state.lock().unwrap() = state; }
         fn applies(&self) -> usize { self.applies.load(Ordering::SeqCst) }
         fn restores(&self) -> usize { self.restores.load(Ordering::SeqCst) }
+        /// Provider reads (RTSS ownership or IGCL read) across all callers.
+        fn reads(&self) -> usize { self.reads.load(Ordering::SeqCst) }
     }
 
     impl LimiterIo for FakeLimiter {
         fn rtss_ownership(&self) -> Value {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             json!({"ok": true, "state": self.state().json(), "underlay": UNDERLAY.json(), "disableState": self.state().with_enabled(false).json()})
         }
         fn rtss_apply(&self, options: &Value) -> Value {
@@ -1246,7 +1291,10 @@ mod tests {
             json!({"ok": true, "observedState": target.json()})
         }
         fn rtss_restore(&self, _token: &Value) -> Value { json!({"ok": true}) }
-        fn igcl_read(&self, _device_key: Option<&str>) -> Value { json!({"ok": false, "error": "the fake never reads IGCL"}) }
+        fn igcl_read(&self, _device_key: Option<&str>) -> Value {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            json!({"ok": false, "error": "the fake never reads IGCL"})
+        }
         fn igcl_apply(&self, _request: &Value) -> Value { json!({"ok": false, "error": "the fake never writes IGCL"}) }
     }
 
@@ -1453,6 +1501,78 @@ mod tests {
         assert_eq!(fixture.limiter.state(), RawState { limit: 144, denominator: Some(1), limiter_enabled: true });
         assert_eq!(fixture.store.document()["arcSleepFrameLimitBase"], json!({"enabled": true, "value": 144}));
         assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+    }
+
+    #[test]
+    fn disabled_tick_reads_no_limiter_inventory_or_policy_provider() {
+        let fixture = Fixture::new(idle_document(false), CAP_120, idle_sample());
+        assert_eq!(fixture.tick_at(1_000.0), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.reads(), 0, "the first disabled tick must not read the limiter");
+        assert_eq!(fixture.snapshot()["status"], json!("disabled"));
+        assert_eq!(fixture.tick_at(2_000.0), TickOutcome::Applied);
+        assert_eq!(fixture.tick_at(2_500.0), TickOutcome::NotDue);
+        assert_eq!(fixture.limiter.reads(), 0, "the disabled cadence never reads the limiter");
+        assert_eq!(fixture.limiter.applies(), 0);
+    }
+
+    #[test]
+    fn started_disabled_controller_only_reads_for_its_initial_sample() {
+        let fixture = Fixture::new(idle_document(false), CAP_120, idle_sample());
+        assert_eq!(fixture.controller.start(), TickOutcome::Applied);
+        let initial = fixture.limiter.reads();
+        assert!(initial >= 1, "start still takes its initial sample");
+        fixture.tick_at(2_100.0);
+        fixture.tick_at(3_200.0);
+        assert_eq!(fixture.limiter.reads(), initial, "disabled ticks add no provider reads");
+    }
+
+    #[test]
+    fn enabled_tick_reads_once_and_a_changed_policy_is_adopted_on_the_next_tick() {
+        let fixture = Fixture::new(idle_document(true), CAP_120, idle_sample());
+        assert_eq!(fixture.controller.start(), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.applies(), 1);
+        let after_start = fixture.limiter.reads();
+        assert_eq!(fixture.tick_at(2_100.0), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.reads(), after_start + 1, "one limiter read per required tick");
+        assert_eq!(fixture.limiter.applies(), 1, "an unchanged target is not rewritten");
+
+        fixture.store.save(&json!({"arcSleep": idle_policy(false)})).unwrap();
+        assert_eq!(fixture.tick_at(3_200.0), TickOutcome::Applied);
+        assert_eq!(fixture.snapshot()["status"], json!("disabled"));
+        assert_eq!(fixture.limiter.restores(), 1);
+        let after_disable = fixture.limiter.reads();
+        assert_eq!(fixture.tick_at(4_300.0), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.reads(), after_disable, "disabled ticks after adoption are read-free");
+
+        fixture.store.save(&json!({"arcSleep": idle_policy(true)})).unwrap();
+        assert_eq!(fixture.tick_at(5_400.0), TickOutcome::Applied);
+        assert_eq!(fixture.snapshot()["policy"], json!("idle"));
+        assert_eq!(fixture.limiter.applies(), 2);
+    }
+
+    #[test]
+    fn journal_keeps_external_change_detection_active_between_policy_ticks() {
+        let fixture = Fixture::new(idle_document(true), CAP_120, idle_sample());
+        fixture.controller.start();
+        assert_eq!(fixture.limiter.state().limit, 30);
+        fixture.limiter.set_state(RawState { limit: 90, denominator: Some(1), limiter_enabled: true });
+        let before = fixture.limiter.reads();
+        assert_eq!(fixture.tick_at(2_100.0), TickOutcome::Applied);
+        assert_eq!(fixture.snapshot()["status"], json!("external-change"));
+        assert_eq!(fixture.limiter.reads(), before + 1, "external-change detection still reads once");
+    }
+
+    #[test]
+    fn an_enabled_base_cap_still_ticks_without_a_policy() {
+        let fixture = Fixture::new(
+            json!({"arcSleepFrameLimitBase": {"enabled": true, "value": 90}}),
+            CAP_120,
+            Sample::default(),
+        );
+        assert_eq!(fixture.tick_at(1_000.0), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.applies(), 1);
+        assert_eq!(fixture.limiter.state().limit, 90);
+        assert!(fixture.limiter.reads() >= 1);
     }
 }
 

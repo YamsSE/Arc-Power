@@ -35,8 +35,10 @@ use super::igcl_read_only::{IgclError, ReadOnlyIgcl};
 use super::native_store::NativeStore;
 use super::shared_memory_override::{self, RegistryAccess};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const STATE_UPDATED_CHANNEL: &str = "graphics:state-updated";
 
@@ -1947,9 +1949,130 @@ fn sleep_limit_json(target: &Value, state: &SleepLimit) -> Value {
     })
 }
 
+/// Short TTL for the Arc Sleep device target and opened IGCL session. Long
+/// enough that the 1 s limiter read does not rebuild the merged GPU inventory
+/// or open a fresh session every tick, short enough that an adapter or
+/// selected-device change is observed within a few seconds.
+const SLEEP_DEVICE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct ResolvedSleepTarget {
+    device_id: u64,
+    target: Value,
+}
+
+struct CachedSleepTarget {
+    scope: String,
+    device_id: u64,
+    target: Value,
+    resolved_at: Instant,
+}
+
+#[derive(Default)]
+struct SleepTargetCache {
+    entry: Option<CachedSleepTarget>,
+}
+
+impl SleepTargetCache {
+    /// Return the cached resolved target while fresh; otherwise run `resolve`
+    /// (the only place that calls `list_devices_merged` for Arc Sleep).
+    fn resolve(
+        &mut self,
+        scope: &str,
+        now: Instant,
+        resolve: impl FnOnce() -> Result<ResolvedSleepTarget, String>,
+    ) -> Result<ResolvedSleepTarget, String> {
+        if let Some(cached) = self.entry.as_ref() {
+            if cached.scope == scope && now.saturating_duration_since(cached.resolved_at) < SLEEP_DEVICE_CACHE_TTL {
+                return Ok(ResolvedSleepTarget { device_id: cached.device_id, target: cached.target.clone() });
+            }
+        }
+        match resolve() {
+            Ok(resolved) => {
+                self.entry = Some(CachedSleepTarget {
+                    scope: scope.to_owned(),
+                    device_id: resolved.device_id,
+                    target: resolved.target.clone(),
+                    resolved_at: now,
+                });
+                Ok(resolved)
+            }
+            Err(error) => { self.entry = None; Err(error) }
+        }
+    }
+
+    fn invalidate(&mut self) { self.entry = None; }
+}
+
+struct CachedSleepSession {
+    scope: String,
+    device_id: u64,
+    target: Value,
+    opened_at: Instant,
+    session: DriverSession,
+}
+
+#[derive(Default)]
+struct SleepSessionCache {
+    entry: Option<CachedSleepSession>,
+}
+
+impl SleepSessionCache {
+    /// Reuse one opened IGCL session for the same resolved target within the
+    /// short TTL. `ReadOnlyIgcl` is thread-affine, so production keeps one
+    /// cache per thread; the host loop ticks on a single thread.
+    fn run<R>(
+        &mut self,
+        scope: &str,
+        device_id: u64,
+        target: &Value,
+        now: Instant,
+        open: impl FnOnce() -> Result<DriverSession, String>,
+        work: impl FnOnce(&mut DriverSession, &Value) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let reusable = self.entry.as_ref().is_some_and(|cached| {
+            cached.scope == scope && cached.device_id == device_id
+                && now.saturating_duration_since(cached.opened_at) < SLEEP_DEVICE_CACHE_TTL
+        });
+        if !reusable {
+            self.entry = None;
+            let session = open()?;
+            self.entry = Some(CachedSleepSession {
+                scope: scope.to_owned(),
+                device_id,
+                target: target.clone(),
+                opened_at: now,
+                session,
+            });
+        }
+        let cached = self.entry.as_mut().expect("sleep session just opened");
+        cached.target = target.clone();
+        let CachedSleepSession { session, target, .. } = cached;
+        let result = work(session, target);
+        if result.is_err() { self.entry = None; }
+        result
+    }
+
+    fn invalidate(&mut self) { self.entry = None; }
+}
+
+static SLEEP_TARGET_CACHE: OnceLock<Mutex<SleepTargetCache>> = OnceLock::new();
+
+thread_local! {
+    static SLEEP_SESSION_CACHE: RefCell<SleepSessionCache> = RefCell::new(SleepSessionCache::default());
+}
+
+fn sleep_target_scope(store: &NativeStore, supplied_key: Option<&str>) -> String {
+    format!("{}|{}", store.root().display(), supplied_key.unwrap_or(""))
+}
+
+fn sleep_session_scope(store: &NativeStore, resolved: &ResolvedSleepTarget) -> String {
+    format!("{}|{}|{}", store.root().display(), resolved.device_id, row_key(&resolved.target).unwrap_or(""))
+}
+
 /// Resolve the Arc Sleep IGCL target. An explicit key comes from the journal or
 /// the controller's route; otherwise the persisted selected GPU is used.
-fn sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result<(u64, Value), String> {
+fn resolve_sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result<ResolvedSleepTarget, String> {
     let key = match supplied_key {
         Some(key) if !key.trim().is_empty() => Some(key.to_owned()),
         Some(_) => return Err("invalid GPU target: expected device key must be a nonempty string".into()),
@@ -1963,7 +2086,24 @@ fn sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result
     let rows = super::gpu_devices::list_devices_merged();
     let rows = rows.as_array().cloned().unwrap_or_default();
     let resolved = resolve_selected(&rows, 0, key.as_deref())?;
-    Ok((resolved.id, resolved.target))
+    Ok(ResolvedSleepTarget { device_id: resolved.id, target: resolved.target })
+}
+
+fn sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result<ResolvedSleepTarget, String> {
+    let scope = sleep_target_scope(store, supplied_key);
+    let cache = SLEEP_TARGET_CACHE.get_or_init(|| Mutex::new(SleepTargetCache::default()));
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.resolve(&scope, Instant::now(), || resolve_sleep_limit_target(store, supplied_key))
+}
+
+fn invalidate_sleep_target_cache() {
+    if let Some(cache) = SLEEP_TARGET_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() { cache.invalidate(); }
+    }
+}
+
+fn open_sleep_driver_session(device_id: u64) -> Result<DriverSession, String> {
+    open_session(device_id).map_err(|error| error.to_string())
 }
 
 fn read_sleep_limit(session: &mut DriverSession) -> Result<SleepLimit, String> {
@@ -1980,16 +2120,6 @@ fn read_sleep_limit(session: &mut DriverSession) -> Result<SleepLimit, String> {
         range,
         live_change: detail.FeatureMiscSupport & MISC_FLAG_LIVE_CHANGE != 0,
     })
-}
-
-fn open_sleep_session(store: &NativeStore, supplied_key: Option<&str>) -> Result<(DriverSession, Value), Value> {
-    let (device_id, target) = sleep_limit_target(store, supplied_key)
-        .map_err(sleep_limit_unavailable)?;
-    if target.is_null() || target_is_synthetic(&target) {
-        return Err(sleep_limit_unavailable("the selected GPU has no IGCL frame limiter"));
-    }
-    let session = open_session(device_id).map_err(sleep_limit_unavailable)?;
-    Ok((session, target))
 }
 
 /// The support bundle tails exactly this file name
@@ -2231,12 +2361,23 @@ pub(crate) fn rebar_enabled(store: &NativeStore, supplied_key: Option<&str>) -> 
 
 /// Exact selected-adapter frame-limit read for the Arc Sleep controller.
 pub(crate) fn sleep_frame_limit_read(store: &NativeStore, supplied_key: Option<&str>) -> Value {
-    let (mut session, target) = match open_sleep_session(store, supplied_key) {
-        Ok(parts) => parts,
-        Err(reply) => return reply,
+    let resolved = match sleep_limit_target(store, supplied_key) {
+        Ok(resolved) => resolved,
+        Err(error) => return sleep_limit_unavailable(error),
     };
-    match read_sleep_limit(&mut session) {
-        Ok(state) => {
+    if resolved.target.is_null() || target_is_synthetic(&resolved.target) {
+        return sleep_limit_unavailable("the selected GPU has no IGCL frame limiter");
+    }
+    let scope = sleep_session_scope(store, &resolved);
+    let result = SLEEP_SESSION_CACHE.with(|cell| {
+        cell.borrow_mut().run(
+            &scope, resolved.device_id, &resolved.target, Instant::now(),
+            || open_sleep_driver_session(resolved.device_id),
+            |session, target| read_sleep_limit(session).map(|state| (target.clone(), state)),
+        )
+    });
+    match result {
+        Ok((target, state)) => {
             let mut reply = sleep_limit_json(&target, &state);
             reply["ok"] = json!(true);
             reply["source"] = json!("igcl");
@@ -2246,46 +2387,34 @@ pub(crate) fn sleep_frame_limit_read(store: &NativeStore, supplied_key: Option<&
     }
 }
 
-/// Conditional, verified selected-adapter frame-limit write for Arc Sleep.
-/// `op: "restore"` writes the saved `state`; otherwise the request is a cap
-/// apply (`enabled`, `value`). Both paths require the exact `expectedState`
-/// unless it is absent.
-pub(crate) fn sleep_frame_limit_apply(store: &NativeStore, request: &Value) -> Value {
-    let restore = request.get("op").and_then(Value::as_str) == Some("restore");
-    let (mut session, target) = match open_sleep_session(store, request.get("deviceKey").and_then(Value::as_str)) {
-        Ok(parts) => parts,
-        Err(reply) => return reply,
-    };
+fn apply_sleep_frame_limit(session: &mut DriverSession, target: &Value, restore: bool, request: &Value) -> Result<Value, String> {
     // D-PTL: the Arc Sleep driver frame-limit write is held for Panther Lake
     // exactly like every other Graphics write (reads above stay available).
-    if is_panther_lake_device(&target) || is_panther_lake_device(&session.device) {
-        return json!({"ok": false, "used": false, "errorCode": "unsupported", "error": PANTHER_LAKE_TUNING_HELD_MESSAGE});
+    if is_panther_lake_device(target) || is_panther_lake_device(&session.device) {
+        return Ok(json!({"ok": false, "used": false, "errorCode": "unsupported", "error": PANTHER_LAKE_TUNING_HELD_MESSAGE}));
     }
-    let current = match read_sleep_limit(&mut session) {
-        Ok(state) => state,
-        Err(error) => return sleep_limit_unavailable(error),
-    };
+    let current = read_sleep_limit(session)?;
     if let Some(expected) = request.get("expectedState").filter(|value| !value.is_null()).and_then(parse_raw_state) {
         let matches = expected.limit == current.limit
             && expected.limiter_enabled == current.limiter_enabled
             && expected.denominator.is_none_or(|denominator| denominator == 1);
         if !matches {
-            return json!({
+            return Ok(json!({
                 "ok": false, "used": false, "conflict": true, "errorCode": "external-change",
-                "observedState": sleep_limit_json(&target, &current),
+                "observedState": sleep_limit_json(target, &current),
                 "error": "The IGCL frame limit changed outside Arc Power",
-            });
+            }));
         }
     }
     let next = if restore {
         match request.get("state").and_then(parse_raw_state) {
             Some(state) => state,
-            None => return json!({"ok": false, "used": false, "errorCode": "invalid-state", "error": "A valid frame-limit state is required"}),
+            None => return Ok(json!({"ok": false, "used": false, "errorCode": "invalid-state", "error": "A valid frame-limit state is required"})),
         }
     } else {
         let value = request.get("value").and_then(Value::as_f64).unwrap_or(f64::NAN);
         if !value.is_finite() {
-            return json!({"ok": false, "used": false, "errorCode": "invalid-argument", "error": "frameLimit must be { enabled: boolean, value: number }"});
+            return Ok(json!({"ok": false, "used": false, "errorCode": "invalid-argument", "error": "frameLimit must be { enabled: boolean, value: number }"}));
         }
         RawState {
             limit: current.range.clamp_snap(value),
@@ -2299,20 +2428,55 @@ pub(crate) fn sleep_frame_limit_apply(store: &NativeStore, request: &Value) -> V
             "unsupported" | "invalid-argument" => "unavailable",
             _ => "io-failed",
         };
-        return json!({"ok": false, "used": false, "errorCode": code, "error": error.to_string()});
+        return Ok(json!({"ok": false, "used": false, "errorCode": code, "error": error.to_string()}));
     }
-    let observed = match read_sleep_limit(&mut session) {
+    let observed = match read_sleep_limit(session) {
         Ok(state) => state,
-        Err(error) => return json!({"ok": false, "used": false, "errorCode": "unavailable", "error": error}),
+        Err(error) => return Ok(json!({"ok": false, "used": false, "errorCode": "unavailable", "error": error})),
     };
     if observed.limit != next.limit || observed.limiter_enabled != next.limiter_enabled {
-        return json!({
+        return Ok(json!({
             "ok": false, "used": false, "errorCode": "io-failed",
-            "observedState": sleep_limit_json(&target, &observed),
+            "observedState": sleep_limit_json(target, &observed),
             "error": "The IGCL frame-limit read-back did not match the requested state",
-        });
+        }));
     }
-    json!({"ok": true, "used": true, "source": "igcl", "observedState": sleep_limit_json(&target, &observed)})
+    Ok(json!({"ok": true, "used": true, "source": "igcl", "observedState": sleep_limit_json(target, &observed)}))
+}
+
+/// Conditional, verified selected-adapter frame-limit write for Arc Sleep.
+/// `op: "restore"` writes the saved `state`; otherwise the request is a cap
+/// apply (`enabled`, `value`). Both paths require the exact `expectedState`
+/// unless it is absent.
+pub(crate) fn sleep_frame_limit_apply(store: &NativeStore, request: &Value) -> Value {
+    let restore = request.get("op").and_then(Value::as_str) == Some("restore");
+    let supplied_key = request.get("deviceKey").and_then(Value::as_str);
+    let resolved = match sleep_limit_target(store, supplied_key) {
+        Ok(resolved) => resolved,
+        Err(error) => return sleep_limit_unavailable(error),
+    };
+    if resolved.target.is_null() || target_is_synthetic(&resolved.target) {
+        return sleep_limit_unavailable("the selected GPU has no IGCL frame limiter");
+    }
+    let scope = sleep_session_scope(store, &resolved);
+    let result = SLEEP_SESSION_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let result = cache.run(
+            &scope, resolved.device_id, &resolved.target, Instant::now(),
+            || open_sleep_driver_session(resolved.device_id),
+            |session, target| apply_sleep_frame_limit(session, target, restore, request),
+        );
+        let succeeded = result.as_ref().is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
+        if !succeeded { cache.invalidate(); }
+        result
+    });
+    // Any apply invalidates the cached inventory target so the next read
+    // resolves the adapter again; writes are rare compared with reads.
+    invalidate_sleep_target_cache();
+    match result {
+        Ok(reply) => reply,
+        Err(error) => sleep_limit_unavailable(error),
+    }
 }
 
 #[cfg(test)]
@@ -3840,5 +4004,70 @@ mod tests {
         assert_ne!(GRAPHICS_DIAGNOSTIC_FILE, REBAR_DIAGNOSTIC_FILE);
         assert!(GRAPHICS_DIAGNOSTIC_FILE.ends_with("-diagnostic.log"));
         assert!(GRAPHICS_DIAGNOSTIC_MAX_BYTES >= 64 * 1024);
+    }
+
+    #[test]
+    fn arc_sleep_target_cache_reuses_inventory_within_the_ttl() {
+        let mut cache = SleepTargetCache::default();
+        let now = Instant::now();
+        let inventory_calls = std::cell::Cell::new(0);
+        let resolve = || {
+            inventory_calls.set(inventory_calls.get() + 1);
+            Ok(ResolvedSleepTarget { device_id: 0, target: json!({"deviceKey": KEY}) })
+        };
+        let first = cache.resolve("store|", now, resolve).unwrap();
+        let second = cache.resolve("store|", now + Duration::from_secs(1), resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 1, "merged inventory is not rebuilt inside the TTL");
+        assert_eq!(first.target, second.target);
+        cache.resolve("store|other", now + Duration::from_secs(1), resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 2, "a different selected target re-resolves");
+        cache.resolve("store|other", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 3, "the short TTL expires");
+        cache.invalidate();
+        cache.resolve("store|other", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 4, "invalidation forces a fresh inventory");
+        let expired = now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL + SLEEP_DEVICE_CACHE_TTL;
+        assert!(cache.resolve("store|other", expired, || Err("stale device".to_owned())).is_err());
+        assert!(cache.entry.is_none(), "a resolution failure clears the cached inventory");
+    }
+
+    #[test]
+    fn arc_sleep_session_cache_reuses_one_session_and_reopens_after_ttl_or_error() {
+        let mut cache = SleepSessionCache::default();
+        let now = Instant::now();
+        let opens = std::cell::Cell::new(0);
+        let work_calls = std::cell::Cell::new(0);
+        let open = || -> Result<DriverSession, String> {
+            opens.set(opens.get() + 1);
+            Ok(DriverSession {
+                io: Box::new(FakeIo { state: Rc::new(RefCell::new(FakeState::new(b580_features(false)))) }),
+                index: 0,
+                device: json!({"name": "Arc B580"}),
+            })
+        };
+        let target = json!({"deviceKey": KEY, "name": "Arc B580"});
+        for _ in 0..2 {
+            cache.run("scope", 0, &target, now, open, |_, _| {
+                work_calls.set(work_calls.get() + 1);
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(opens.get(), 1, "one IGCL session is reused inside the TTL");
+        assert_eq!(work_calls.get(), 2, "each limiter read still runs exactly once");
+        cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+            work_calls.set(work_calls.get() + 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(opens.get(), 2, "the short TTL opens a fresh session");
+        assert!(cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+            Err::<(), _>("read failed".to_owned())
+        }).is_err());
+        cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+            work_calls.set(work_calls.get() + 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(opens.get(), 3, "a failed read evicts the stale session");
+        cache.invalidate();
+        assert!(cache.entry.is_none());
     }
 }
