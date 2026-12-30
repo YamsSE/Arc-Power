@@ -441,11 +441,17 @@ impl ArcSleepController {
     /// policy ticks and shutdown.
     pub fn with_transaction<R>(&self, required_source: Option<&'static str>, work: impl FnOnce(&mut Transaction<'_>) -> R) -> R {
         let mut state = self.lock();
-        self.initialize(&mut state, required_source);
-        // A global RTSS-only request must never reconcile or migrate an IGCL
-        // route. Other transactions first settle a selected-GPU change.
-        if required_source != Some("rtss") {
-            let _ = self.sync_selected_device(&mut state);
+        // A stopped controller is in the suspend/shutdown teardown window:
+        // late transactions must not initialize a provider route, settle a
+        // selected-GPU change, or run mutation requests. The in-memory
+        // snapshot stays readable through the transaction handle.
+        if !state.stopping {
+            self.initialize(&mut state, required_source);
+            // A global RTSS-only request must never reconcile or migrate an
+            // IGCL route. Other transactions first settle a selected-GPU change.
+            if required_source != Some("rtss") {
+                let _ = self.sync_selected_device(&mut state);
+            }
         }
         work(&mut Transaction { controller: self, state: &mut state, required_source, snapshot: None })
     }
@@ -455,6 +461,9 @@ impl ArcSleepController {
     /// once. Disabled cadence ticks remain read-free; this path is explicit.
     pub fn refresh_for_inspection(&self) -> Value {
         let mut s = self.lock();
+        // After stop() a late page-open/state read must stay read-only: no
+        // initialize, selection sync, probe, recovery, or cap re-apply.
+        if s.stopping { return self.snapshot(&s); }
         self.initialize(&mut s, None);
         let synced = self.sync_selected_device(&mut s);
         let _ = self.probe_rtss(&mut s, true);
@@ -1475,14 +1484,30 @@ impl ArcSleepController {
 impl Transaction<'_> {
     pub fn required_source(&self) -> Option<&'static str> { self.required_source }
     pub fn get_snapshot(&self) -> Value { self.controller.snapshot(self.state) }
-    pub fn set_settings(&mut self, next: &Value) { self.controller.set_settings(self.state, next) }
+    pub fn set_settings(&mut self, next: &Value) {
+        // A stopped controller ignores late policy saves instead of
+        // re-acquiring the limiter during suspend/shutdown.
+        if self.state.stopping { return; }
+        self.controller.set_settings(self.state, next);
+    }
     /// Forced cheap provider probe for page-open / Base Cap checks. Cadence
     /// ticks keep their throttle and disabled ticks stay read-free.
-    pub fn refresh_provider(&mut self) { let _ = self.controller.probe_rtss(self.state, true); }
+    pub fn refresh_provider(&mut self) {
+        if self.state.stopping { return; }
+        let _ = self.controller.probe_rtss(self.state, true);
+    }
 
     /// Change the saved base cap inside the graphics transaction. The
     /// pre-transaction ownership record is captured for [`Self::rollback`].
     pub fn set_base_frame_limit(&mut self, input: &Value, device_key: Option<&str>) -> Value {
+        if self.state.stopping {
+            return json!({
+                "handled": false,
+                "ok": false,
+                "errorCode": "limiter-unavailable",
+                "error": "Arc Sleep is stopped; the frame limit was not changed.",
+            });
+        }
         if self.snapshot.is_none() {
             let s = &*self.state;
             self.snapshot = Some(Snapshot {
@@ -1497,6 +1522,7 @@ impl Transaction<'_> {
     /// Undo a base-cap change whose graphics apply failed: put the cap back
     /// first, then the ownership record, so a crash stays recoverable.
     pub fn rollback(&mut self) -> Value {
+        if self.state.stopping { return json!({"ok": true}); }
         let Some(snapshot) = self.snapshot.take() else { return json!({"ok": true}) };
         let controller = self.controller;
         let s = &mut *self.state;
@@ -1755,6 +1781,110 @@ mod tests {
         assert_eq!(fixture.controller.start(), TickOutcome::Applied);
         assert!(fixture.controller.is_running());
         assert_eq!(fixture.tick_at(1_100.0), TickOutcome::NotDue);
+    }
+
+    #[test]
+    fn stopped_controller_ignores_late_inspection_and_transaction_work() {
+        let fixture = Fixture::new(idle_document(true), CAP_120, idle_sample());
+        assert_eq!(fixture.controller.start(), TickOutcome::Applied);
+        assert_eq!(fixture.limiter.applies(), 1);
+        assert_eq!(fixture.controller.stop(), StopOutcome::Clean);
+        assert_eq!(fixture.limiter.state(), UNDERLAY);
+        let (reads, applies, restores) = (fixture.limiter.reads(), fixture.limiter.applies(), fixture.limiter.restores());
+        let journal = fixture.store.document()["arcSleepJournal"].clone();
+        let base = fixture.store.document()["arcSleepFrameLimitBase"].clone();
+
+        // A late page-open/state inspection returns the current snapshot and
+        // does not probe the provider, sync selection, recover or re-apply.
+        let snapshot = fixture.controller.refresh_for_inspection();
+        assert_eq!(snapshot["status"], json!("ready"));
+        assert_eq!(fixture.limiter.reads(), reads, "stopped inspection must not read the limiter");
+        assert_eq!(fixture.limiter.applies(), applies);
+        assert_eq!(fixture.limiter.restores(), restores);
+        assert_eq!(fixture.limiter.state(), UNDERLAY);
+        assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+        assert_eq!(fixture.store.document()["arcSleepFrameLimitBase"], base);
+
+        // A late policy save transaction is inert: no re-acquisition.
+        fixture.controller.with_transaction(None, |tx| tx.set_settings(&idle_policy(true)));
+        assert_eq!(fixture.limiter.reads(), reads);
+        assert_eq!(fixture.limiter.applies(), applies);
+        assert_eq!(fixture.limiter.restores(), restores);
+        assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+        assert_eq!(fixture.store.document()["arcSleepFrameLimitBase"], base);
+
+        // A late Graphics/Base Cap transaction cannot write the limiter or
+        // journal, and its provider refresh is a no-op.
+        let reply = fixture.controller.with_transaction(None, |tx| {
+            tx.refresh_provider();
+            tx.set_base_frame_limit(&json!({"enabled": true, "value": 90}), None)
+        });
+        assert_eq!(reply["handled"], json!(false));
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(fixture.limiter.reads(), reads, "stopped transaction must not probe the limiter");
+        assert_eq!(fixture.limiter.applies(), applies);
+        assert_eq!(fixture.limiter.restores(), restores);
+        assert_eq!(fixture.limiter.state(), UNDERLAY);
+        assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+        assert_eq!(fixture.store.document()["arcSleepFrameLimitBase"], base);
+
+        // Reading the current snapshot through a transaction stays allowed.
+        let current = fixture.controller.with_transaction(None, |tx| tx.get_snapshot());
+        assert_eq!(current["status"], json!("ready"));
+        assert_eq!(fixture.limiter.reads(), reads);
+        assert_eq!(fixture.controller.tick(), TickOutcome::NotDue);
+    }
+
+    #[test]
+    fn stopped_controller_with_cleanup_pending_does_not_retry_recovery_or_reapply() {
+        let fixture = Fixture::new(idle_document(true), CAP_120, idle_sample());
+        fixture.limiter.fail_restore.store(true, Ordering::SeqCst);
+        fixture.controller.start();
+        let outcome = fixture.controller.stop();
+        assert!(matches!(outcome, StopOutcome::CleanupPending { status: "error", .. }), "got {outcome:?}");
+        let (reads, applies, restores) = (fixture.limiter.reads(), fixture.limiter.applies(), fixture.limiter.restores());
+        let state = fixture.limiter.state();
+        let journal = fixture.store.document()["arcSleepJournal"].clone();
+        assert_ne!(journal, Value::Null, "the failed restore keeps its protected journal");
+
+        let snapshot = fixture.controller.refresh_for_inspection();
+        assert_eq!(snapshot["status"], json!("error"), "stopped inspection does not retry recovery");
+        assert_eq!(fixture.limiter.reads(), reads);
+        assert_eq!(fixture.limiter.applies(), applies);
+        assert_eq!(fixture.limiter.restores(), restores);
+        assert_eq!(fixture.limiter.state(), state);
+        assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+
+        let reply = fixture.controller.with_transaction(None, |tx| {
+            tx.refresh_provider();
+            tx.set_settings(&idle_policy(true));
+            tx.set_base_frame_limit(&json!({"enabled": false, "value": 60}), None)
+        });
+        assert_eq!(reply["handled"], json!(false));
+        assert_eq!(fixture.limiter.reads(), reads);
+        assert_eq!(fixture.limiter.applies(), applies);
+        assert_eq!(fixture.limiter.restores(), restores);
+        assert_eq!(fixture.limiter.state(), state);
+        assert_eq!(fixture.store.document()["arcSleepJournal"], journal);
+    }
+
+    #[test]
+    fn stopping_before_initialization_leaves_late_inspection_and_transaction_inert() {
+        let fixture = Fixture::new(idle_document(true), CAP_120, idle_sample());
+        let original = fixture.store.document();
+        assert_eq!(fixture.controller.stop(), StopOutcome::Clean);
+        let snapshot = fixture.controller.refresh_for_inspection();
+        assert_eq!(snapshot["status"], json!("ready"));
+        assert_eq!(snapshot["baseFrameLimit"], Value::Null, "stopped inspection must not load/materialize state");
+        assert_eq!(fixture.limiter.reads(), 0);
+        assert_eq!(fixture.limiter.applies(), 0);
+        let reply = fixture.controller.with_transaction(None, |tx| {
+            tx.set_base_frame_limit(&json!({"enabled": true, "value": 90}), None)
+        });
+        assert_eq!(reply["handled"], json!(false));
+        assert_eq!(fixture.limiter.reads(), 0);
+        assert_eq!(fixture.limiter.applies(), 0);
+        assert_eq!(fixture.store.document(), original, "no journal or base persistence while stopped");
     }
 
     #[test]
