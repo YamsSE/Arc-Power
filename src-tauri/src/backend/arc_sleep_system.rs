@@ -36,19 +36,41 @@ impl Clock for SystemClock {
 }
 
 /// What the host can observe for the policy without owning any provider state.
-/// Implemented by the Tauri host over `TelemetryHub` and the RTSS OSD hub.
+/// Implemented by the Tauri host over `TelemetryHub` and the native FPS provider.
 pub trait SleepEnvironment: Send + Sync {
     /// The composed main telemetry sample for a device, if the renderer lane is
     /// running.
     fn latest_sample(&self, device_id: u64) -> Option<Value>;
-    /// The native RTSS foreground rows (`pid`, `fps`, `frameTimeMs`, `api`).
+    /// The native foreground FPS rows (`pid`, `fps`, `frameTimeMs`, `api`).
     fn foreground_metrics(&self) -> Value;
+}
+
+/// A telemetry sample older than this (when it carries a timestamp) is not a
+/// current load observation; Arc Sleep must not act on a frozen lane.
+const TELEMETRY_STALE_AFTER_MS: f64 = 5_000.0;
+
+/// The telemetry lane stamps samples with epoch milliseconds in `t`. Accept
+/// epoch seconds too (a legacy shape), normalizing to milliseconds.
+fn telemetry_sample_timestamp_ms(sample: &Value) -> Option<f64> {
+    let raw = sample.get("t")?.as_f64().filter(|value| value.is_finite() && *value > 0.0)?;
+    Some(if raw < 100_000_000_000.0 { raw * 1000.0 } else { raw })
+}
+
+fn load_percent_from_sample(sample: Option<&Value>, now_ms: f64) -> Option<f64> {
+    let sample = sample?;
+    if let Some(timestamp_ms) = telemetry_sample_timestamp_ms(sample) {
+        if now_ms.is_finite() && now_ms > 0.0 && now_ms - timestamp_ms > TELEMETRY_STALE_AFTER_MS {
+            return None;
+        }
+    }
+    sample.get("gpuUtilPct").and_then(Value::as_f64)
+        .filter(|load| load.is_finite() && (0.0..=100.0).contains(load))
 }
 
 /// `PolicySampler` over the host observations:
 /// - idle time from `GetLastInputInfo`;
 /// - load from the selected device's native telemetry sample (`gpuUtilPct`);
-/// - observed FPS/process from the native RTSS foreground rows.
+/// - observed FPS/process from the native FPS provider.
 pub struct SystemSampler {
     store: Arc<NativeStore>,
     environment: Arc<dyn SleepEnvironment>,
@@ -73,10 +95,12 @@ impl SystemSampler {
 
 impl PolicySampler for SystemSampler {
     fn sample(&self) -> Sample {
-        let load_percent = self.selected_device_id()
-            .and_then(|device_id| self.environment.latest_sample(device_id))
-            .and_then(|sample| sample.get("gpuUtilPct").and_then(Value::as_f64))
-            .filter(|load| load.is_finite() && (0.0..=100.0).contains(load));
+        let sample = self.selected_device_id()
+            .and_then(|device_id| self.environment.latest_sample(device_id));
+        let now_ms = super::platform_context::clock_snapshot()
+            .map(|clock| clock.now_ms)
+            .unwrap_or(0.0);
+        let load_percent = load_percent_from_sample(sample.as_ref(), now_ms);
         let foreground = self.environment.foreground_metrics();
         let observed_fps = foreground.get("fps").and_then(Value::as_f64)
             .filter(|fps| fps.is_finite() && *fps > 0.0 && *fps <= 1000.0);
@@ -90,6 +114,14 @@ impl PolicySampler for SystemSampler {
     }
 }
 
+/// `GetLastInputInfo` returns a 32-bit tick count (wrapping ~49.7 days), so
+/// compare it against the low 32 bits of the 64-bit tick counter with a
+/// wrapping difference; a 64-bit subtraction would turn a wrapped tick into a
+/// huge idle time and let Arc Sleep trigger during play.
+fn idle_ms_since_input(now_tick_low32: u32, last_input_tick: u32) -> f64 {
+    f64::from(now_tick_low32.wrapping_sub(last_input_tick))
+}
+
 #[cfg(windows)]
 fn system_idle_ms() -> Option<f64> {
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -99,8 +131,8 @@ fn system_idle_ms() -> Option<f64> {
         dwTime: 0,
     };
     if unsafe { GetLastInputInfo(&mut info) } == 0 { return None; }
-    let now = unsafe { GetTickCount64() };
-    Some(now.saturating_sub(u64::from(info.dwTime)) as f64)
+    let now_low32 = unsafe { GetTickCount64() } as u32;
+    Some(idle_ms_since_input(now_low32, info.dwTime))
 }
 
 #[cfg(not(windows))]
@@ -347,5 +379,46 @@ mod tests {
         let sample = sampler.sample();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(sample.load_percent, Some(42.0));
+    }
+
+    #[test]
+    fn idle_tick_wrap_uses_the_low_32_bit_wrapping_difference() {
+        assert_eq!(idle_ms_since_input(0x0000_0100, 0xFFFF_FF00), 512.0);
+        assert_eq!(idle_ms_since_input(1_000, 1_000), 0.0);
+        assert_eq!(idle_ms_since_input(0, 0xFFFF_FFFE), 2.0);
+        assert_eq!(idle_ms_since_input(500, 250), 250.0);
+    }
+
+    #[test]
+    fn stale_telemetry_samples_are_rejected_when_they_carry_a_timestamp() {
+        let now = 1_700_000_000_000.0;
+        assert_eq!(load_percent_from_sample(Some(&json!({"t": now - 1_000.0, "gpuUtilPct": 80.0})), now), Some(80.0));
+        assert_eq!(load_percent_from_sample(Some(&json!({"t": now - 5_000.0, "gpuUtilPct": 80.0})), now), Some(80.0),
+            "the 5 s bound is inclusive");
+        assert_eq!(load_percent_from_sample(Some(&json!({"t": now - 5_001.0, "gpuUtilPct": 80.0})), now), None,
+            "a stale timestamped sample is not a current load reading");
+        assert_eq!(load_percent_from_sample(Some(&json!({"gpuUtilPct": 80.0})), now), Some(80.0),
+            "a sample without a timestamp is not age-gated");
+        assert_eq!(load_percent_from_sample(Some(&json!({"t": (now - 1_000.0) / 1000.0, "gpuUtilPct": 70.0})), now), Some(70.0),
+            "epoch-seconds timestamps normalize to milliseconds");
+        assert_eq!(load_percent_from_sample(Some(&json!({"t": now - 6_000.0, "gpuUtilPct": 101.0})), now), None);
+        assert_eq!(load_percent_from_sample(None, now), None);
+    }
+
+    #[test]
+    fn sampler_drops_a_stale_timestamped_telemetry_sample() {
+        let root = std::env::temp_dir().join(format!("arc-sleep-sampler-stale-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(NativeStore::new(root.clone(), "advanced").unwrap());
+        store.settings_store().save_settings(&json!({"deviceId": 3})).unwrap();
+        let sampler = SystemSampler::new(store, Arc::new(FakeEnvironment {
+            sample: Some(json!({"t": 1.0, "gpuUtilPct": 42.0})),
+            foreground: json!({"pid": 4242, "fps": 60.0}),
+            device: Some(3),
+        }));
+        let sample = sampler.sample();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(sample.load_percent, None, "a decades-old sample must not drive Arc Sleep");
+        assert_eq!(sample.observed_fps, Some(60.0), "foreground rows still resolve independently");
     }
 }

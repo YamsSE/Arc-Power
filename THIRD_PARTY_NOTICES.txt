@@ -168,12 +168,51 @@ custom Arc Power installer can install it through the exact `Guru3D.RTSS`
 WinGet package after checking whether it is already present. RTSS's own
 license, update policy, and setup process remain authoritative. Arc Power
 reads the documented `RTSSSharedMemoryV2` mapping read-only for native FPS,
-frametime, and statistics values; if RTSS is unavailable, the overlay falls
-back to the built-in DXGI sampler.
+frametime, and statistics values; if RTSS is unavailable or stale, Arc Power
+falls back to the bundled PresentMon sidecar (below) for the foreground
+process's display-cadence FPS.
 
 - Publisher: Unwinder / Guru3D
 - Package: `Guru3D.RTSS`
 - Project page: https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/
+
+## PresentMon - bundled FPS sidecar (PresentMon64.exe v2.5.1)
+
+- Component: `src-tauri/resources/presentmon/PresentMon64.exe` (PresentMon
+  console application v2.5.1, Copyright (c) 2017-2024 Intel Corporation).
+  The console sidecar is spawned per foreground process to read present /
+  display-cadence frame intervals from Windows ETW. It is only used when
+  RTSS is unavailable or stale.
+- License: MIT (reproduced below).
+- Source: https://github.com/GameTechDev/PresentMon
+- Obtained from: the vendored PresentMon v2.5.1 payload already shipped in
+  the Arc Power 1.4.2 tree (`src/main/backend/presentmon/`); no download or
+  modification was made.
+- SHA-256: 9BEC3083069F58F911E6A512F4806DB51A27BD096103087BC1D05EF54C80A191
+- The license text ships beside the binary as
+  `src-tauri/resources/presentmon/LICENSE`.
+
+```
+Copyright (C) 2017-2024 Intel Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+```
 
 ## LibreHardwareMonitor - hardware telemetry bridge
 
@@ -198,7 +237,8 @@ back to the built-in DXGI sampler.
   `THIRD-PARTY-NOTICES.txt` at
   https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/master/THIRD-PARTY-NOTICES.txt.
 - Arc Power does not use LibreHardwareMonitor's GPU load sensors. Windows
-  GPU Engine counters provide GPU utilization, and RTSS provides FPS and
+  GPU Engine counters provide GPU utilization, and RTSS (or the bundled
+  PresentMon sidecar when RTSS is unavailable or stale) provides FPS and
   frametime. No advertising attribution or in-app splash credit is required
   by MPL-2.0; preserving the license/source notices is the attribution and
   redistribution requirement.

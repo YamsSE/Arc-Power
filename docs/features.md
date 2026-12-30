@@ -164,12 +164,15 @@ Quick access and apply-on-startup controls without opening the window.
 - **FPS and frametime** - the preferred source is native RTSS shared memory
   for the foreground game's process. It supplies the game's own FPS,
   instantaneous frametime, native averages, and frame-time percentiles. If
-  RTSS is not installed, is not running, or cannot hook the game, the reading
-  falls back to the DXGI desktop presentation sampler (a 400-600 ms window;
-  on the windowed desktop the count tracks the display refresh rate, not the
-  game's render rate - the honest limit of the fallback tier). The custom
-  Arc Power installer can install RTSS through WinGet and skips that step when
-  RTSS is already installed.
+  RTSS is not installed, is not running, or cannot hook the game (or its
+  sample goes stale), Arc Power falls back to the bundled PresentMon v2.5.1
+  console sidecar, which spawns per foreground process and reads that
+  process's display-cadence frame intervals from Windows present ETW events
+  (about a 500 ms window, 2.5 s stale horizon, then null - there is no DXGI
+  desktop-presentation fallback). The ETW capture requires elevation, which
+  the packaged Arc Power executable requests; an unelevated dev run degrades
+  to "-" when RTSS is also absent. The custom Arc Power installer can install
+  RTSS through WinGet and skips that step when RTSS is already installed.
 - **FPS limiter provider** - the General Graphics FPS Limit and each saved
   per-game FPS Limit use RTSS's verified profile limiter when its profile API
   is available. If RTSS cannot be read back or rejects a write, Arc Power

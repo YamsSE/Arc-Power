@@ -332,6 +332,7 @@ struct Broker {
     fan_resume: Arc<arc_power_tauri::backend::fan_resume::FanResumeHub>,
     device_selection: Arc<arc_power_tauri::backend::device_selection::DeviceSelectionHub>,
     rtss_osd: Arc<arc_power_tauri::backend::rtss_osd::RtssOsdHub>,
+    fps_provider: Arc<arc_power_tauri::backend::fps_provider::FpsProviderHub>,
     game_sessions: Option<Arc<arc_power_tauri::backend::game_session_hub::GameSessionHub>>,
     advanced_overlay: Option<Arc<arc_power_tauri::backend::advanced_overlay::AdvancedOverlayHub>>,
     arc_sleep: Option<Arc<arc_power_tauri::backend::arc_sleep_controller::ArcSleepController>>,
@@ -719,9 +720,9 @@ fn broker_forward_target(role: &str, label: &str, mock_mode: bool) -> String {
     if !mock_mode && role == "advanced-overlay" { "main".into() } else { label.to_owned() }
 }
 
-/// The native host answers `fps-poll` from the RTSS publisher for every role
-/// whose channel allow-list authorizes it. Mock runs keep the compatibility
-/// broker's synthetic sample.
+/// The native host answers `fps-poll` from the native FPS provider chain
+/// (RTSS -> PresentMon sidecar -> null) for every role whose channel allow-list
+/// authorizes it. Mock runs keep the compatibility broker's synthetic sample.
 fn native_fps_poll_owned(role: &str, channel: &str, mock_mode: bool) -> bool {
     channel == "fps-poll" && !mock_mode && matches!(role, "main" | "overlay")
 }
@@ -1188,7 +1189,7 @@ fn native_stability_settings(target: &Value) -> Value {
 }
 
 fn native_stability_sample(target: &Value, telemetry: &telemetry::TelemetryHub,
-    rtss: &arc_power_tauri::backend::rtss_osd::RtssOsdHub) -> Value {
+    fps: &arc_power_tauri::backend::fps_provider::FpsProviderHub) -> Value {
     let received_at = arc_power_tauri::backend::platform_context::clock_snapshot()
         .map(|clock| clock.now_ms).unwrap_or(0.0);
     let Some(device_id) = target.get("id").and_then(Value::as_u64) else {
@@ -1203,7 +1204,7 @@ fn native_stability_sample(target: &Value, telemetry: &telemetry::TelemetryHub,
     let identity_matches = sample.as_ref().is_some_and(|sample| {
         sample.get("deviceKey").and_then(Value::as_str).is_none_or(|key| keys.contains(key))
     });
-    let foreground = rtss.foreground_metrics();
+    let foreground = fps.foreground_metrics();
     let fps = foreground.get("fps").and_then(Value::as_f64);
     let fps_sample = if fps.is_some() || !foreground["api"].is_null() {
         json!({
@@ -1491,23 +1492,23 @@ impl arc_power_tauri::backend::advanced_overlay::PanelWindows for NativeAdvanced
 }
 
 /// Arc Sleep policy inputs the native host can observe: the renderer's main
-/// telemetry lane and the RTSS foreground rows. Nothing here writes state.
+/// telemetry lane and the shared native FPS provider. Nothing here writes state.
 struct NativeSleepEnvironment {
     telemetry: Arc<telemetry::TelemetryHub>,
-    rtss: Arc<arc_power_tauri::backend::rtss_osd::RtssOsdHub>,
+    fps: Arc<arc_power_tauri::backend::fps_provider::FpsProviderHub>,
 }
 
 impl arc_power_tauri::backend::arc_sleep_system::SleepEnvironment for NativeSleepEnvironment {
     fn latest_sample(&self, device_id: u64) -> Option<Value> {
         self.telemetry.latest_for_device(device_id)
     }
-    fn foreground_metrics(&self) -> Value { self.rtss.foreground_metrics() }
+    fn foreground_metrics(&self) -> Value { self.fps.foreground_metrics() }
 }
 
 /// Read-only host inputs for the native per-game session collector.
 struct NativeSessionEnvironment {
     telemetry: Arc<telemetry::TelemetryHub>,
-    rtss: Arc<arc_power_tauri::backend::rtss_osd::RtssOsdHub>,
+    fps: Arc<arc_power_tauri::backend::fps_provider::FpsProviderHub>,
     store: Arc<arc_power_tauri::backend::native_store::NativeStore>,
     guard: arc_power_tauri::backend::postprocess_sharpening::IdentityGuard,
     started: std::time::Instant,
@@ -1534,7 +1535,7 @@ impl arc_power_tauri::backend::game_session_hub::SessionEnvironment for NativeSe
         arc_power_tauri::backend::postprocess_sharpening::detect_foreground_identity(&self.guard)
     }
     fn foreground_fps(&self) -> Option<(u32, f64, Option<f64>)> {
-        let metrics = self.rtss.foreground_metrics();
+        let metrics = self.fps.foreground_metrics();
         let pid = u32::try_from(metrics.get("pid")?.as_u64()?).ok()?;
         let fps = metrics.get("fps")?.as_f64().filter(|value| value.is_finite() && *value >= 0.0)?;
         let low1 = metrics.get("low1Pct").and_then(Value::as_f64).filter(|value| value.is_finite() && *value >= 0.0);
@@ -1673,12 +1674,13 @@ impl Broker {
                 Box::new(role_event_sink(emit_app))))
         };
         let rtss_osd = Arc::new(arc_power_tauri::backend::rtss_osd::RtssOsdHub::new());
+        let fps_provider = Arc::new(arc_power_tauri::backend::fps_provider::FpsProviderHub::new(rtss_osd.clone()));
         let game_sessions = match (mock_mode, session_identity) {
             (false, Some(guard)) => Some(Arc::new(arc_power_tauri::backend::game_session_hub::GameSessionHub::new(
                 native_store.clone(),
                 Arc::new(NativeSessionEnvironment {
                     telemetry: telemetry.clone(),
-                    rtss: rtss_osd.clone(),
+                    fps: fps_provider.clone(),
                     store: native_store.clone(),
                     guard,
                     started: std::time::Instant::now(),
@@ -1715,13 +1717,13 @@ impl Broker {
                 .map_err(|error| format!("Native Stability test storage unavailable: {error}"))?;
             let emit_app = app.clone();
             let sample_telemetry = telemetry.clone();
-            let sample_rtss = rtss_osd.clone();
+            let sample_fps = fps_provider.clone();
             let ensure_telemetry = telemetry.clone();
             let telemetry_app = app.clone();
             let telemetry_store = native_store.clone();
             Some(Arc::new(StabilityRuntime::new(StabilityRuntimeDeps {
                 resolve_target: Box::new(native_stability_resolve),
-                sample_target: Box::new(move |target| native_stability_sample(target, &sample_telemetry, &sample_rtss)),
+                sample_target: Box::new(move |target| native_stability_sample(target, &sample_telemetry, &sample_fps)),
                 // Diagnostic only: the run log names the engine families the
                 // stressed adapter actually used, so a copy-bound workload is
                 // visible without a debugger. PDH carries the driver's
@@ -1779,7 +1781,7 @@ impl Broker {
             // controller stays stopped (single-owner rule).
             let controller = arc_power_tauri::backend::arc_sleep_system::system_controller(
                 native_store.clone(),
-                Arc::new(NativeSleepEnvironment { telemetry: telemetry.clone(), rtss: rtss_osd.clone() }),
+                Arc::new(NativeSleepEnvironment { telemetry: telemetry.clone(), fps: fps_provider.clone() }),
             );
             match arc_power_tauri::backend::arc_sleep_system::install(controller.clone()) {
                 Ok(()) => Some(controller),
@@ -1835,6 +1837,7 @@ impl Broker {
             fan_resume,
             device_selection,
             rtss_osd,
+            fps_provider,
             game_sessions,
             advanced_overlay,
             arc_sleep,
@@ -2389,6 +2392,7 @@ impl Broker {
                 eprintln!("[session] the unclean-shutdown marker could not be removed: {error}");
             }
         }
+        self.fps_provider.shutdown();
         self.rtss_osd.clear();
         // Monitoring log-to-file keeps up to one flush interval of samples in
         // memory; land them before the host exits.
@@ -4799,10 +4803,14 @@ async fn bridge_invoke(window: tauri::WebviewWindow, state: tauri::State<'_, Arc
     };
     let broker_target = broker_forward_target(role, &target, broker.mock_mode);
     if native_fps_poll_owned(&role, &channel, broker.mock_mode) {
-        // The native RTSS publisher already owns the foreground FPS/frametime
-        // rows, including the Graphics-API badge, for the main window and the
-        // software HUD. No broker probe is needed.
-        return arc_power_tauri::backend::wire::encode_json(&broker.rtss_osd.foreground_metrics());
+        // The native provider chain (RTSS -> PresentMon sidecar -> null) owns
+        // the foreground FPS/frametime rows for the main window and the
+        // software HUD. The poll runs on the blocking pool so a lazy sidecar
+        // spawn never sits on the async runtime thread.
+        let provider = broker.fps_provider.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            arc_power_tauri::backend::wire::encode_json(&provider.foreground_metrics())
+        }).await.map_err(|error| error.to_string())?;
     }
     if role == "main" && channel == "tuning-recovery-transaction" {
         // Native-owned INCLUDING refusal: this channel never falls through to

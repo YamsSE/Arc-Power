@@ -4,13 +4,13 @@
 // one rolling Canvas trend per signal and per adapter with the same 60-sample
 // pulse window as Dashboard (about 35 seconds at the stock 600 ms cadence).
 // Trend cards start collapsed so the page stays dense on entry.
-// There is no FPS card: while Monitoring is mounted, pollFps still polls the
-// fps-poll IPC channel (the ETW/PresentMon lane first - the foreground
-// program's per-frame present stream; the DXGI frame-statistics /
-// output-duplication adapter as the fallback) invisibly, feeding only the
-// shared latest sample the monitor-log FPS columns and the overlay-settings
-// preview read. When no present data is being captured the sample is null
-// and those consumers degrade honestly - never an error.
+// There is no FPS card: a renderer-wide 1 s poll of the fps-poll IPC channel
+// (native FPS provider: RTSS shared memory first, then the PresentMon sidecar)
+// updates the shared latest FPS sample the monitor-log FPS columns and the
+// overlay-settings preview read. The poll runs for the lifetime of the renderer
+// rather than only while Monitoring is mounted, so logging and the overlay
+// preview stay fresh on every page. When no present data is being captured
+// the sample is null and those consumers degrade honestly - never an error.
 //
 // M168: the former two-group readout is replaced by the Metrics panel grid;
 // each panel owns its own dropdown and all fields stay bound to the matching
@@ -77,9 +77,8 @@ import { formatTelemetryValue } from '../pure/telemetry-value.ts';
 const FPS_POLL_MS = 1000;
 // Retained invisible poll (no FPS card on this page): pollFps feeds only the
 // shared latest FPS sample (log-state) for the monitor-log FPS columns and
-// the overlay-settings preview. M4-D2/M17c source lane is unchanged - the
-// ETW/PresentMon lane first, the DXGI desktop-presentation tier as fallback;
-// both silent -> a null sample, never an error.
+// the overlay-settings preview. Native provider order: RTSS first, then the
+// PresentMon sidecar; both silent -> a null sample, never an error.
 
 interface MonState {
   deviceId: number | null;
@@ -111,7 +110,7 @@ interface MetricBinding {
 }
 
 let mon: MonState | null = null;
-let fpsTimer: number | null = null;
+let fpsPollStarted = false;
 let graphRedrawFrame: number | null = null;
 let monitoringResizeObserver: ResizeObserver | null = null;
 const miniCanvasLayouts = new WeakMap<HTMLCanvasElement, { width: number; height: number; dpr: number }>();
@@ -579,14 +578,16 @@ function drawMiniSeries(canvas: HTMLCanvasElement, points: SeriesPoint[], series
 }
 
 async function pollFps(): Promise<void> {
-  if (!mon || mon.deviceId === null) return;
+  // Decoupled from the Monitoring page mount: the renderer-wide poll runs on
+  // every page so the boot-level monitor log and the overlay-settings preview
+  // always read a fresh sample. Device 0 is the safe placeholder when no
+  // monitoring context has mounted yet (native fps-poll ignores the device).
   let sample: FpsSample | null = null;
   try {
-    sample = await api.fpsPoll(mon.deviceId);
+    sample = await api.fpsPoll(mon?.deviceId ?? 0);
   } catch {
     sample = null;
   }
-  if (!mon) return; // navigated away while polling
   // M4-D2 (§10): the log-to-file sender reads the latest FPS through the
   // shared module - the log line carries the best-effort fps even when the
   // Monitoring page is not the current page (the BOOT-level subscription
@@ -594,15 +595,21 @@ async function pollFps(): Promise<void> {
   setLatestFpsSample(sample as unknown as Record<string, unknown> | null);
 }
 
+/** Start the renderer-wide 1 s FPS poll once (module import, not page mount). */
+function startGlobalFpsPoll(): void {
+  if (fpsPollStarted) return;
+  if (typeof window === 'undefined' || !window.arcPower) return;
+  fpsPollStarted = true;
+  window.setInterval(() => void pollFps(), FPS_POLL_MS);
+  void pollFps();
+}
+
+startGlobalFpsPoll();
+
 export const monitoringPage: Page = {
   id: 'monitoring',
 
   render(container: HTMLElement, ctx: PageContext) {
-    // Navigation re-entry: stop the previous poll loop, reset the state.
-    if (fpsTimer !== null) {
-      window.clearInterval(fpsTimer);
-      fpsTimer = null;
-    }
     const s = ctx.store.get();
     mon = {
       deviceId: defaultFpsDevice(s)?.id ?? null,
@@ -705,18 +712,12 @@ export const monitoringPage: Page = {
     };
     renderMonView();
 
-    fpsTimer = window.setInterval(() => void pollFps(), FPS_POLL_MS);
-    void pollFps();
     redrawAll();
   },
 
-  // M2b review F4: the router calls this on navigation away - the 1 s FPS
-  // poll must not keep firing (and touching stale DOM) on other pages.
+  // M2b review F4: the router calls this on navigation away. The renderer-wide
+  // FPS poll deliberately keeps running; only Monitoring's DOM/graph work stops.
   leave() {
-    if (fpsTimer !== null) {
-      window.clearInterval(fpsTimer);
-      fpsTimer = null;
-    }
     clearMonitoringGraphBindings();
     clearOverlayHeroStatus();
     viewContainer = null;

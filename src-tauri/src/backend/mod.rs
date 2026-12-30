@@ -142,6 +142,8 @@ pub mod recording_editor;
 pub mod recording_hotkeys;
 pub mod recording_hub;
 pub mod postprocess_sharpening;
+pub mod fps_presentmon;
+pub mod fps_provider;
 pub mod rtss_osd;
 pub mod rtss_startup;
 pub mod rtss_profile;
