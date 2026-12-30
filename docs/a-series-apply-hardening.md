@@ -8,8 +8,9 @@ JS A380 Advanced power gate mirrors the native 75 W guarded V1 policy ceiling
 
 Evidence class: **mock/fixture only**. Phase A ran no live Sysman/IGCL probe,
 performed no voltage write and no fan capability probe; every result below
-comes from `node --test` with mock backends and fixtures. Nothing in this note
-is a hardware capability claim.
+comes from `node --test` with mock backends and fixtures. The Phase A results
+are not a hardware capability claim; the A380 75 W guarded V1 ceiling is
+separately user-confirmed live (reported 2026-12-30, see C7).
 
 ## Policies
 
@@ -68,9 +69,11 @@ value, never a hardcoded number. The A380 device-limit row is 66 W stock /
 the native table (`src-tauri/src/backend/device_limits.rs`); the A380 Advanced
 power cap itself is the guarded V1 exception ceiling
 (`A380_V1_POWER_POLICY_MAX_W = 75.0` in `src-tauri/src/backend/apply_gates.rs`),
-finalized through the raw V2 power witness in
-`src-tauri/src/backend/gpu_capabilities.rs` (`a380_v1_power_ceiling`: the
-largest raw min/step grid point at or below 75 W). The JS gate mirrors that
+finalized through the raw V2 power witness: `a380_v1_power_ceiling` is defined
+in `src-tauri/src/backend/apply_gates.rs` (~97-107; the largest raw min/step
+grid point at or below 75 W) and called from
+`src-tauri/src/backend/gpu_capabilities.rs` (`finalize_ranges_with_witness`,
+~461). The JS gate mirrors that
 policy ceiling: `deviceGateThresholds` and `extendedRangesFor` derive the
 A380 Advanced power cap from the finalized/witness range grid bounded by
 `A380_V1_POWER_POLICY_MAX_W = 75`, falling back to 75 W when no valid grid is
@@ -88,10 +91,12 @@ merged code: the device-limit row is 66 W stock / 225 W Advanced in both
 `src/renderer/pure/device-limits.ts` and
 `src-tauri/src/backend/device_limits.rs`, while the 75 W Advanced power
 ceiling is owned by the guarded V1 policy (`A380_V1_POWER_POLICY_MAX_W = 75.0`
-in `src-tauri/src/backend/apply_gates.rs`) finalized through the raw V2 witness
-in `src-tauri/src/backend/gpu_capabilities.rs` and mirrored by the JS gate in
-`src/main/apply-routing.js` (see `docs/tuning-safety-model.md`, A380 guarded
-V1 power exception).
+and `a380_v1_power_ceiling`, defined in
+`src-tauri/src/backend/apply_gates.rs`) and finalized through the raw V2
+witness by `finalize_ranges_with_witness` in
+`src-tauri/src/backend/gpu_capabilities.rs` (~461); the JS gate in
+`src/main/apply-routing.js` mirrors it (see `docs/tuning-safety-model.md`,
+A380 guarded V1 power exception).
 
 ## Contradictions
 
@@ -147,6 +152,9 @@ voltage results, the named refusals and the copy are proven in JS tests, not on
 a card. A green test means the logic and wording are consistent; it does not
 mean any A-series GPU accepts a value, exposes a range, or survives a voltage.
 Hardware capability claims still require an approved live probe - never a mock.
+Separately, the A380 owner reports the 75 W Advanced guarded V1 ceiling works
+on live A380 hardware (user-confirmed 2026-12-30); no probe log, range dump or
+read-back detail is recorded here, and Phase A evidence above stays mock-only.
 
 ## What did not change
 

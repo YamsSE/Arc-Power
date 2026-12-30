@@ -8,7 +8,8 @@
 //
 // Two defaults exist for a control and they are NOT the same number:
 //   - the POLICY default (caps.ranges[key].default): the app's device-limits
-//     row may cap/widen it (e.g. an A380 Advanced power row at 75 W);
+//     row may cap/widen it (e.g. the merged A380 Advanced device-limit row is
+//     225 W; the 75 W ceiling is the guarded V1 policy, not a row);
 //   - the RAW DRIVER default (caps.driverRanges[key].default): what the
 //     driver itself reports before the policy touches the range.
 // A supported control at its policy default is stock. A power/temperature

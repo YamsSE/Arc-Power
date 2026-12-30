@@ -818,7 +818,9 @@
 - OBS stream status/connect/scenes/start/stop/mic/ducking is native over
   WebSocket, using the native DPAPI credential store.
 - The bundled 2023 runtime V1 power/temperature core and advanced/listed apply
-  routing are native and mock-tested (`legacy_igcl`).
+  routing are native and mock-tested (`legacy_igcl`). The A380 Advanced 75 W
+  guarded V1 ceiling is user-confirmed working on live A380 hardware (reported
+  2026-12-30); no probe log or detail is recorded in this reference.
 - Level Zero Sysman power-pair and voltage-target read/write are native
   (`sysman`, `sysman_power`, `sysman_voltage`), BDF-matched and mock-tested.
 - Fan apply is mock-tested and uses the same table/fixed/default setters already
