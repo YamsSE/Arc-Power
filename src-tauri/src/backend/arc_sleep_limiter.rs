@@ -280,6 +280,12 @@ pub struct Limiter {
     rtss_checked_at_ms: Option<f64>,
     igcl_read_error: Option<String>,
     route_rewrite: Option<Route>,
+    /// Additive IGCL capability metadata from the last successful read
+    /// (ValueType, API support flags, conflicts, scope selection).
+    igcl_details: Option<Value>,
+    /// Additive summary of the last cap write/read-back result, so a live
+    /// retest can distinguish driver refusal from a silent no-op.
+    last_action: Option<Value>,
     /// The controller's clock for the availability-refresh throttle.
     now_ms: f64,
 }
@@ -304,6 +310,8 @@ impl Limiter {
     pub fn last_known_raw(&self) -> Option<RawState> { self.last_known_raw }
     pub fn rtss_available(&self) -> bool { self.rtss_available }
     pub fn igcl_read_error(&self) -> Option<&str> { self.igcl_read_error.as_deref() }
+    pub fn igcl_details(&self) -> Option<&Value> { self.igcl_details.as_ref() }
+    pub fn last_action(&self) -> Option<&Value> { self.last_action.as_ref() }
 
     pub fn unavailable_message(&self) -> String {
         match self.igcl_read_error.as_deref() {
@@ -328,6 +336,23 @@ impl Limiter {
         self.last_known_raw = None;
         self.route_rewrite = None;
         self.igcl_read_error = None;
+        self.igcl_details = None;
+        self.last_action = None;
+    }
+
+    fn record_igcl_details(&mut self, result: &Value) {
+        if result.get("featureMiscSupport").is_none() && result.get("apiSupport").is_none() {
+            return;
+        }
+        self.igcl_details = Some(json!({
+            "valueType": result.get("valueType").cloned().unwrap_or(Value::Null),
+            "featureMiscSupport": result.get("featureMiscSupport").cloned().unwrap_or(Value::Null),
+            "apiSupport": result.get("apiSupport").cloned().unwrap_or(Value::Null),
+            "conflictingFeatures": result.get("conflictingFeatures").cloned().unwrap_or(Value::Null),
+            "perAppSupport": result.get("perAppSupport").cloned().unwrap_or(Value::Null),
+            "globalScopeSelected": result.get("globalScopeSelected").cloned().unwrap_or(Value::Null),
+            "liveChange": result.get("liveChange").cloned().unwrap_or(Value::Null),
+        }));
     }
 
     /// Read-only RTSS presence probe, throttled like the JS controller.
@@ -391,6 +416,9 @@ impl Limiter {
         if matches!(verified, Route::Rtss) {
             self.rtss_available = true;
             self.rtss_checked_at_ms = Some(self.now_ms);
+            self.igcl_details = None;
+        } else {
+            self.record_igcl_details(&result);
         }
         Some(state)
     }
@@ -425,6 +453,7 @@ impl Limiter {
             self.live_change = result.get("liveChange") == Some(&Value::Bool(true));
             self.last_raw = Some(state);
             self.last_known_raw = Some(state);
+            self.record_igcl_details(&result);
             return Some(state);
         }
         if result.get("ok") != Some(&Value::Bool(true)) {
@@ -436,6 +465,7 @@ impl Limiter {
         self.live_change = false;
         self.device_name = None;
         self.route = None;
+        self.igcl_details = None;
         None
     }
 
@@ -468,10 +498,26 @@ impl Limiter {
         }
     }
 
+    fn record_action(&mut self, route: &Route, action: &str, target_fps: Option<i64>, automatic: bool, outcome: &str, extra: Value) {
+        let mut entry = json!({
+            "action": action,
+            "route": route.json(),
+            "outcome": outcome,
+            "automatic": automatic,
+        });
+        if let Some(target_fps) = target_fps { entry["targetFps"] = json!(target_fps); }
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra { entry[key] = value.clone(); }
+        }
+        self.last_action = Some(entry);
+    }
+
     /// `writeCap()`: conditional write + verified read-back.
     pub fn write_cap(&mut self, io: &dyn LimiterIo, expected: Option<RawState>, target_fps: i64, automatic: bool) -> WriteOutcome {
         let Some(route) = self.route.clone().or_else(|| Some(Route::Rtss)) else {
-            return WriteOutcome::Failed { unavailable: true, elevation_required: false, error: "RTSS frame limiter is unavailable".into() };
+            let error = "RTSS frame limiter is unavailable".to_owned();
+            self.last_action = Some(json!({"action": "write_cap", "outcome": "unavailable", "error": error}));
+            return WriteOutcome::Failed { unavailable: true, elevation_required: false, error };
         };
         let request = json!({
             "enabled": true,
@@ -482,16 +528,33 @@ impl Limiter {
         let result = Self::apply_on_route(io, &route, &request);
         if result.get("conflict") == Some(&Value::Bool(true)) || result.get("errorCode").and_then(Value::as_str) == Some("external-change") {
             let observed = self.read_raw(io, Some(&route), false, None);
+            self.record_action(&route, "write_cap", Some(target_fps), automatic, "conflict", json!({
+                "expectedState": expected.map(RawState::json),
+                "observedState": observed.map(RawState::json),
+                "errorCode": "external-change",
+            }));
             return WriteOutcome::Conflict { observed };
         }
         if result.get("ok") != Some(&Value::Bool(true)) || result.get("used") != Some(&Value::Bool(true)) {
+            let error = result.get("error").and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} did not apply the Arc Sleep cap", route.source().to_uppercase()));
+            let error_code = result.get("errorCode").and_then(Value::as_str).unwrap_or("write-rejected");
+            self.record_action(&route, "write_cap", Some(target_fps), automatic, "write-rejected", json!({
+                "expectedState": expected.map(RawState::json),
+                "errorCode": error_code,
+                "error": error,
+                "driverResult": {
+                    "ok": result.get("ok").cloned().unwrap_or(Value::Null),
+                    "used": result.get("used").cloned().unwrap_or(Value::Null),
+                    "available": result.get("available").cloned().unwrap_or(Value::Null),
+                },
+            }));
             return WriteOutcome::Failed {
                 unavailable: result.get("available") == Some(&Value::Bool(false))
                     || result.get("errorCode").and_then(Value::as_str) == Some("unavailable"),
                 elevation_required: result.get("errorCode").and_then(Value::as_str) == Some("elevation-required"),
-                error: result.get("error").and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} did not apply the Arc Sleep cap", route.source().to_uppercase())),
+                error,
             };
         }
         let observed = self.read_from(io, &route);
@@ -500,13 +563,29 @@ impl Limiter {
             denominator: if matches!(route, Route::Rtss) && expected.and_then(|state| state.denominator).is_none() { None } else { Some(1) },
             limiter_enabled: true,
         });
-        let Some(observed) = observed.filter(|observed| *observed == requested && observed.limiter_enabled) else {
+        let observed_state = observed;
+        let Some(observed) = observed_state.filter(|observed| *observed == requested && observed.limiter_enabled) else {
+            let outcome = if observed_state.is_some() { "readback-mismatch" } else { "readback-unavailable" };
+            let error = format!("{} cap read-back did not match Arc Sleep target", route.source().to_uppercase());
+            self.record_action(&route, "write_cap", Some(target_fps), automatic, outcome, json!({
+                "expectedState": expected.map(RawState::json),
+                "requestedState": requested.json(),
+                "observedState": observed_state.map(RawState::json),
+                "readbackEqual": false,
+                "error": error,
+            }));
             return WriteOutcome::Failed {
                 unavailable: false,
                 elevation_required: false,
-                error: format!("{} cap read-back did not match Arc Sleep target", route.source().to_uppercase()),
+                error,
             };
         };
+        self.record_action(&route, "write_cap", Some(target_fps), automatic, "verified", json!({
+            "expectedState": expected.map(RawState::json),
+            "requestedState": requested.json(),
+            "observedState": observed.json(),
+            "readbackEqual": true,
+        }));
         WriteOutcome::Ok { observed }
     }
 
@@ -537,36 +616,67 @@ impl Limiter {
             })),
         };
         if result.get("conflict") == Some(&Value::Bool(true)) || result.get("errorCode").and_then(Value::as_str) == Some("external-change") {
-            return RestoreOutcome::Conflict {
-                observed: parse_raw_state(result.get("observedState").unwrap_or(&Value::Null)),
-                error: result.get("error").and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} frame-limit state changed outside Arc Power", route.source().to_uppercase())),
-            };
+            let observed = parse_raw_state(result.get("observedState").unwrap_or(&Value::Null));
+            let error = result.get("error").and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} frame-limit state changed outside Arc Power", route.source().to_uppercase()));
+            self.record_action(route, "restore", None, automatic, "conflict", json!({
+                "expectedState": expected.json(),
+                "targetState": target.json(),
+                "observedState": observed.map(RawState::json),
+                "errorCode": "external-change",
+                "error": error,
+            }));
+            return RestoreOutcome::Conflict { observed, error };
         }
         if result.get("ok") != Some(&Value::Bool(true)) {
+            let error = result.get("error").and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} state restoration failed", route.source().to_uppercase()));
+            let error_code = result.get("errorCode").and_then(Value::as_str).unwrap_or("restore-rejected");
+            self.record_action(route, "restore", None, automatic, "restore-rejected", json!({
+                "expectedState": expected.json(),
+                "targetState": target.json(),
+                "errorCode": error_code,
+                "error": error,
+            }));
             return RestoreOutcome::Failed {
                 unavailable: matches!(result.get("errorCode").and_then(Value::as_str), Some("unavailable" | "elevation-required")),
-                error: result.get("error").and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} state restoration failed", route.source().to_uppercase())),
+                error,
             };
         }
         let observed = parse_raw_state(result.get("observedState").unwrap_or(&Value::Null))
             .or_else(|| self.read_raw(io, Some(route), false, None));
         let flag_deferred = result.get("flagRestorationDeferred") == Some(&Value::Bool(true));
         let Some(observed) = observed else {
-            return RestoreOutcome::Failed { unavailable: true, error: format!("{} recovery read-back is unavailable", route.source().to_uppercase()) };
+            let error = format!("{} recovery read-back is unavailable", route.source().to_uppercase());
+            self.record_action(route, "restore", None, automatic, "readback-unavailable", json!({
+                "expectedState": expected.json(),
+                "targetState": target.json(),
+                "error": error,
+            }));
+            return RestoreOutcome::Failed { unavailable: true, error };
         };
         let fields_match = observed.limit == target.limit && observed.denominator == target.denominator;
         let flag_matches = observed.limiter_enabled == target.limiter_enabled
             || (flag_deferred && observed.limiter_enabled);
         if !fields_match || !flag_matches {
-            return RestoreOutcome::Failed {
-                unavailable: false,
-                error: format!("{} recovery read-back did not match the saved baseline", route.source().to_uppercase()),
-            };
+            let error = format!("{} recovery read-back did not match the saved baseline", route.source().to_uppercase());
+            self.record_action(route, "restore", None, automatic, "readback-mismatch", json!({
+                "expectedState": expected.json(),
+                "targetState": target.json(),
+                "observedState": observed.json(),
+                "readbackEqual": false,
+                "error": error,
+            }));
+            return RestoreOutcome::Failed { unavailable: false, error };
         }
+        self.record_action(route, "restore", None, automatic, "verified", json!({
+            "expectedState": expected.json(),
+            "targetState": target.json(),
+            "observedState": observed.json(),
+            "readbackEqual": true,
+        }));
         self.route = Some(route.clone());
         if matches!(route, Route::Rtss) { self.rtss_available = true; }
         self.last_raw = Some(observed);
@@ -654,7 +764,13 @@ mod tests {
         }
         fn rtss_restore(&self, _token: &Value) -> Value { json!({"ok": true}) }
         fn igcl_read(&self, _device_key: Option<&str>) -> Value {
-            json!({"ok": true, "deviceKey": "gpu-a", "deviceName": "Arc B580", "limit": 100, "denominator": 1, "limiterEnabled": true, "frameLimitRange": {"min": 30, "max": 300, "step": 1}, "liveChange": true})
+            json!({
+                "ok": true, "deviceKey": "gpu-a", "deviceName": "Arc B580", "limit": 100,
+                "denominator": 1, "limiterEnabled": true,
+                "frameLimitRange": {"min": 30, "max": 300, "step": 1}, "liveChange": true,
+                "valueType": 3, "featureMiscSupport": 0x16, "apiSupport": ["dx11", "dx12"],
+                "conflictingFeatures": 3, "perAppSupport": true, "globalScopeSelected": true,
+            })
         }
         fn igcl_apply(&self, request: &Value) -> Value { json!({"ok": true, "used": true, "observedState": request.get("state").cloned().unwrap_or(Value::Null)}) }
     }
@@ -694,6 +810,13 @@ mod tests {
         assert_eq!(limiter.take_route_rewrite(), None, "the rewrite is consumed once");
         assert_eq!(limiter.range(), Some(Range { min: 30, max: 300, step: 1 }));
         assert!(limiter.live_change());
+        let details = limiter.igcl_details().expect("IGCL diagnostics recorded");
+        assert_eq!(details["valueType"], json!(3));
+        assert_eq!(details["apiSupport"], json!(["dx11", "dx12"]));
+        assert_eq!(details["featureMiscSupport"], json!(0x16));
+        assert_eq!(details["conflictingFeatures"], json!(3));
+        assert_eq!(details["perAppSupport"], json!(true));
+        assert_eq!(details["globalScopeSelected"], json!(true));
     }
 
     #[test]
@@ -704,8 +827,31 @@ mod tests {
         assert_eq!(limiter.write_cap(&io, Some(RTSS), 90, true), WriteOutcome::Ok { observed: RTSS.with_limit(90) });
         // The provider changed between read and write: the conditional apply
         // refuses, and the limiter re-reads the unowned state.
+        assert_eq!(limiter.last_action().unwrap()["outcome"], json!("verified"));
+        assert_eq!(limiter.last_action().unwrap()["targetFps"], json!(90));
         *io.state.borrow_mut() = RTSS.with_limit(144);
         assert_eq!(limiter.write_cap(&io, Some(RTSS.with_limit(90)), 60, true), WriteOutcome::Conflict { observed: Some(RTSS.with_limit(144)) });
+        assert_eq!(limiter.last_action().unwrap()["outcome"], json!("conflict"));
+        assert_eq!(limiter.last_action().unwrap()["observedState"]["limit"], json!(144));
+    }
+
+    #[test]
+    fn write_cap_records_driver_ignored_readback_mismatch() {
+        let io = FakeIo::new(RTSS);
+        let mut limiter = Limiter::new();
+        limiter.read_from(&io, &Route::Igcl { device_key: "gpu-a".into() }).unwrap();
+        let expected = RawState { limit: 100, denominator: Some(1), limiter_enabled: true };
+        // Fake IGCL accepts the write but its read-back still reports 100.
+        let outcome = limiter.write_cap(&io, Some(expected), 90, true);
+        assert!(matches!(outcome, WriteOutcome::Failed { unavailable: false, .. }), "got {outcome:?}");
+        let action = limiter.last_action().expect("last action recorded");
+        assert_eq!(action["action"], json!("write_cap"));
+        assert_eq!(action["route"], json!({"source": "igcl", "deviceKey": "gpu-a"}));
+        assert_eq!(action["outcome"], json!("readback-mismatch"));
+        assert_eq!(action["targetFps"], json!(90));
+        assert_eq!(action["requestedState"]["limit"], json!(90));
+        assert_eq!(action["observedState"]["limit"], json!(100));
+        assert_eq!(action["readbackEqual"], json!(false));
     }
 
     #[test]

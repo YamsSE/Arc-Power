@@ -67,18 +67,76 @@ fn load_percent_from_sample(sample: Option<&Value>, now_ms: f64) -> Option<f64> 
         .filter(|load| load.is_finite() && (0.0..=100.0).contains(load))
 }
 
+/// Idle-clock seam. Production prefers the low-level hook tracker and falls
+/// back to wrap-safe `GetLastInputInfo`; tests inject a deterministic fake.
+pub trait IdleInputSource: Send + Sync {
+    /// Milliseconds since the last real user input, or `None` when unavailable.
+    fn idle_ms(&self) -> Option<f64>;
+    /// Stable additive label exposed in sampler/controller diagnostics.
+    fn source(&self) -> &'static str;
+}
+
+/// Pure monotonic idle accumulator used by the hook path and tests. Unlike
+/// `GetLastInputInfo`, advancing the clock without an observed low-level input
+/// event never clears accumulated idle. Startup initialization preserves the
+/// pre-existing system idle so an already-idle desktop still triggers policy.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IdleTracker {
+    last_input_ms: u64,
+}
+
+fn initial_last_input_ms(now_ms: u64, initial_idle_ms: Option<f64>) -> u64 {
+    let idle = initial_idle_ms
+        .filter(|idle| idle.is_finite() && *idle >= 0.0)
+        .unwrap_or(0.0);
+    now_ms.saturating_sub(idle.round() as u64)
+}
+
+#[cfg(test)]
+impl IdleTracker {
+    fn start(now_ms: u64, initial_idle_ms: Option<f64>) -> Self {
+        Self { last_input_ms: initial_last_input_ms(now_ms, initial_idle_ms) }
+    }
+
+    fn observe_input(&mut self, now_ms: u64) {
+        self.last_input_ms = self.last_input_ms.max(now_ms);
+    }
+
+    fn idle_ms(&self, now_ms: u64) -> f64 {
+        now_ms.saturating_sub(self.last_input_ms) as f64
+    }
+}
+
+/// Legacy wrap-safe `GetLastInputInfo` idle source and fallback.
+struct LastInputInfoSource;
+
+impl IdleInputSource for LastInputInfoSource {
+    fn idle_ms(&self) -> Option<f64> { system_idle_ms() }
+    fn source(&self) -> &'static str { if cfg!(windows) { "last-input-info" } else { "unavailable" } }
+}
+
 /// `PolicySampler` over the host observations:
-/// - idle time from `GetLastInputInfo`;
+/// - idle time from low-level keyboard/mouse hooks (fallback: `GetLastInputInfo`);
 /// - load from the selected device's native telemetry sample (`gpuUtilPct`);
 /// - observed FPS/process from the native FPS provider.
 pub struct SystemSampler {
     store: Arc<NativeStore>,
     environment: Arc<dyn SleepEnvironment>,
+    input: Box<dyn IdleInputSource>,
 }
 
 impl SystemSampler {
     pub fn new(store: Arc<NativeStore>, environment: Arc<dyn SleepEnvironment>) -> Self {
-        Self { store, environment }
+        Self { store, environment, input: Box::new(LastInputInfoSource) }
+    }
+
+    fn with_input_source(
+        store: Arc<NativeStore>,
+        environment: Arc<dyn SleepEnvironment>,
+        input: Box<dyn IdleInputSource>,
+    ) -> Self {
+        Self { store, environment, input }
     }
 
     fn selected_device_id(&self) -> Option<u64> {
@@ -106,7 +164,8 @@ impl PolicySampler for SystemSampler {
             .filter(|fps| fps.is_finite() && *fps > 0.0 && *fps <= 1000.0);
         let observed_process_id = foreground.get("pid").and_then(Value::as_u64);
         Sample {
-            idle_ms: system_idle_ms(),
+            idle_ms: self.input.idle_ms(),
+            idle_source: Some(self.input.source()),
             load_percent,
             observed_fps,
             observed_process_id: observed_fps.and(observed_process_id),
@@ -137,6 +196,176 @@ fn system_idle_ms() -> Option<f64> {
 
 #[cfg(not(windows))]
 fn system_idle_ms() -> Option<f64> { None }
+
+#[cfg(windows)]
+static HOOK_LAST_INPUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static HOOK_INPUT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn record_hook_input() {
+    use std::sync::atomic::Ordering;
+    if !HOOK_INPUT_READY.load(Ordering::Acquire) { return; }
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    HOOK_LAST_INPUT_MS.fetch_max(now, Ordering::AcqRel);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn low_level_keyboard_hook(
+    code: i32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    if code >= 0 { record_hook_input(); }
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx(
+            std::ptr::null_mut(), code, wparam, lparam,
+        )
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn low_level_mouse_hook(
+    code: i32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    if code >= 0 { record_hook_input(); }
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::CallNextHookEx(
+            std::ptr::null_mut(), code, wparam, lparam,
+        )
+    }
+}
+
+#[cfg(windows)]
+fn hook_message_loop(tx: std::sync::mpsc::SyncSender<(bool, u32)>) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    };
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let keyboard = unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_hook), module, 0)
+    };
+    if keyboard.is_null() {
+        let _ = tx.send((false, 0));
+        return;
+    }
+    let mouse = unsafe {
+        SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_hook), module, 0)
+    };
+    if mouse.is_null() {
+        unsafe { UnhookWindowsHookEx(keyboard); }
+        let _ = tx.send((false, 0));
+        return;
+    }
+    // Force creation of this thread's message queue before Drop can post
+    // WM_QUIT to it.
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE); }
+    // Initialize from the current system idle so time already spent idle before
+    // hooks existed is preserved. After this point only low-level hook events
+    // update the timestamp; GetLastInputInfo tick advances are ignored.
+    let now = unsafe { GetTickCount64() };
+    HOOK_LAST_INPUT_MS.store(initial_last_input_ms(now, system_idle_ms()), Ordering::Release);
+    HOOK_INPUT_READY.store(true, Ordering::Release);
+    let thread_id = unsafe { GetCurrentThreadId() };
+    if tx.send((true, thread_id)).is_err() {
+        HOOK_INPUT_READY.store(false, Ordering::Release);
+        unsafe { UnhookWindowsHookEx(mouse); UnhookWindowsHookEx(keyboard); }
+        return;
+    }
+    loop {
+        let result = unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) };
+        if result <= 0 { break; }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    HOOK_INPUT_READY.store(false, Ordering::Release);
+    unsafe {
+        UnhookWindowsHookEx(mouse);
+        UnhookWindowsHookEx(keyboard);
+    }
+}
+
+/// Dedicated-thread low-level keyboard/mouse hook tracker. The hook thread
+/// owns both hooks and a message loop; Drop posts WM_QUIT, joins the thread and
+/// lets the thread unhook. Hook callbacks always call CallNextHookEx so input
+/// is never swallowed or altered.
+#[cfg(windows)]
+struct HookInputSource {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl HookInputSource {
+    fn start() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, u32)>(1);
+        let thread = std::thread::Builder::new()
+            .name("arc-sleep-input-hook".into())
+            .spawn(move || hook_message_loop(tx))
+            .ok()?;
+        match rx.recv() {
+            Ok((true, thread_id)) => Some(Self { thread_id, thread: Some(thread) }),
+            _ => {
+                let _ = thread.join();
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl IdleInputSource for HookInputSource {
+    fn idle_ms(&self) -> Option<f64> {
+        use std::sync::atomic::Ordering;
+        if !HOOK_INPUT_READY.load(Ordering::Acquire) { return None; }
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let last = HOOK_LAST_INPUT_MS.load(Ordering::Acquire);
+        Some(now.saturating_sub(last) as f64)
+    }
+
+    fn source(&self) -> &'static str { "low-level-hook" }
+}
+
+#[cfg(windows)]
+impl Drop for HookInputSource {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(thread) = self.thread.take() {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    self.thread_id,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    0,
+                    0,
+                );
+            }
+            let _ = thread.join();
+        }
+        HOOK_INPUT_READY.store(false, Ordering::Release);
+    }
+}
+
+/// Production input source: real low-level hook tracking when the hooks can be
+/// installed, otherwise the legacy wrap-safe GetLastInputInfo source.
+fn production_idle_source() -> Box<dyn IdleInputSource> {
+    #[cfg(windows)]
+    {
+        if let Some(hook) = HookInputSource::start() {
+            return Box::new(hook);
+        }
+    }
+    Box::new(LastInputInfoSource)
+}
 
 /// The RTSS global frame-limit writer seam. Production is the single
 /// `RtssProfileController` owned by `NativeStore`.
@@ -223,7 +452,7 @@ pub fn controller() -> Option<&'static Arc<ArcSleepController>> { CONTROLLER.get
 pub fn system_controller(store: Arc<NativeStore>, environment: Arc<dyn SleepEnvironment>) -> Arc<ArcSleepController> {
     Arc::new(ArcSleepController::new(
         Box::new(SystemLimiterIo::new(StoreRtss(store.clone()), StoreIgcl(store.clone()))),
-        Box::new(SystemSampler::new(store.clone(), environment)),
+        Box::new(SystemSampler::with_input_source(store.clone(), environment, production_idle_source())),
         Box::new(SystemClock::new()),
         Box::new(StoreSettings(store)),
     ))
@@ -403,6 +632,87 @@ mod tests {
             "epoch-seconds timestamps normalize to milliseconds");
         assert_eq!(load_percent_from_sample(Some(&json!({"t": now - 6_000.0, "gpuUtilPct": 101.0})), now), None);
         assert_eq!(load_percent_from_sample(None, now), None);
+    }
+
+
+    struct FakeInputSource {
+        idle: Option<f64>,
+        source: &'static str,
+    }
+
+    impl IdleInputSource for FakeInputSource {
+        fn idle_ms(&self) -> Option<f64> { self.idle }
+        fn source(&self) -> &'static str { self.source }
+    }
+
+    fn temp_store(label: &str) -> (std::path::PathBuf, Arc<NativeStore>) {
+        let root = std::env::temp_dir().join(format!("arc-sleep-{label}-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(NativeStore::new(root.clone(), "advanced").unwrap());
+        (root, store)
+    }
+
+    #[test]
+    fn idle_tracker_ignores_unobserved_system_tick_advances() {
+        // Startup initialization preserves pre-existing idle, and advancing the
+        // monotonic clock without a low-level hook event never clears it. This
+        // is the E33 case: GetLastInputInfo's tick may reset while the hook
+        // clock must keep accumulating until 60 s.
+        let tracker = IdleTracker::start(1_000_000, Some(45_000.0));
+        assert_eq!(tracker.idle_ms(1_000_000), 45_000.0);
+        assert_eq!(tracker.idle_ms(1_010_000), 55_000.0);
+        assert_eq!(tracker.idle_ms(1_060_000), 105_000.0);
+        assert_eq!(tracker.idle_ms(1_060_016), 105_016.0);
+        // Missing initial idle is treated as zero rather than inventing idle.
+        let fresh = IdleTracker::start(5_000, None);
+        assert_eq!(fresh.idle_ms(5_000), 0.0);
+        assert_eq!(fresh.idle_ms(65_000), 60_000.0);
+        // Invalid/negative idle never reduces the timestamp below now.
+        assert_eq!(IdleTracker::start(5_000, Some(-100.0)).idle_ms(5_000), 0.0);
+    }
+
+    #[test]
+    fn idle_tracker_resets_only_on_observed_keyboard_or_mouse_events() {
+        let mut tracker = IdleTracker::start(10_000, Some(0.0));
+        assert_eq!(tracker.idle_ms(70_000), 60_000.0);
+        // A low-level keyboard or mouse hook event calls observe_input.
+        tracker.observe_input(70_000);
+        assert_eq!(tracker.idle_ms(70_000), 0.0);
+        assert_eq!(tracker.idle_ms(100_000), 30_000.0);
+        // A second observed event resets again.
+        tracker.observe_input(100_000);
+        assert_eq!(tracker.idle_ms(100_000), 0.0);
+        // Out-of-order/older observations never rewind the last input time.
+        tracker.observe_input(50_000);
+        assert_eq!(tracker.idle_ms(101_000), 1_000.0);
+    }
+
+    #[test]
+    fn sampler_reports_the_input_source_and_hook_idle() {
+        let (root, store) = temp_store("input-source");
+        let sampler = SystemSampler::with_input_source(
+            store,
+            Arc::new(FakeEnvironment {
+                sample: None,
+                foreground: json!({}),
+                device: None,
+            }),
+            Box::new(FakeInputSource { idle: Some(61_250.0), source: "low-level-hook" }),
+        );
+        let sample = sampler.sample();
+        assert_eq!(sample.idle_ms, Some(61_250.0));
+        assert_eq!(sample.idle_source, Some("low-level-hook"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_source_reports_last_input_info() {
+        let fallback = LastInputInfoSource;
+        assert_eq!(fallback.source(), if cfg!(windows) { "last-input-info" } else { "unavailable" });
+        // Still wrap-safe when GetLastInputInfo answers; no hook is installed.
+        if cfg!(windows) {
+            assert!(fallback.idle_ms().is_some_and(|idle| idle >= 0.0));
+        }
     }
 
     #[test]

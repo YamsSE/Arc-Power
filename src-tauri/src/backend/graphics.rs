@@ -50,6 +50,8 @@ const FEATURE_GAMING_FLIP_MODES: i32 = 9;
 const FEATURE_LOW_LATENCY: i32 = 16;
 const FEATURE_FRAME_GENERATION: i32 = 17;
 const FEATURE_PREBUILT_SHADER_DOWNLOAD: i32 = 18;
+const FEATURE_GLOBAL_OR_PER_APP: i32 = 15;
+const GLOBAL_3D_SCOPE: u32 = 2;
 
 const VALUE_BOOL: i32 = 0;
 const VALUE_INT32: i32 = 2;
@@ -159,6 +161,16 @@ pub(crate) trait GraphicsFeatureIo {
     fn write_int(&mut self, index: usize, feature: i32, enabled: bool, value: i32, app: &str) -> Result<(), IgclError>;
     fn read_bool(&mut self, index: usize, feature: i32, app: &str) -> Result<bool, IgclError>;
     fn write_bool(&mut self, index: usize, feature: i32, enabled: bool, app: &str) -> Result<(), IgclError>;
+    /// Typed INT32/UINT32 access matching the feature's advertised ValueType.
+    /// Fakes and legacy callers default to INT32.
+    fn read_value_int(&mut self, index: usize, feature: i32, value_type: i32, app: &str) -> Result<(bool, i32), IgclError> {
+        let _ = value_type;
+        self.read_int(index, feature, app)
+    }
+    fn write_value_int(&mut self, index: usize, feature: i32, value_type: i32, enabled: bool, value: i32, app: &str) -> Result<(), IgclError> {
+        let _ = value_type;
+        self.write_int(index, feature, enabled, value, app)
+    }
 }
 
 impl GraphicsFeatureIo for ReadOnlyIgcl {
@@ -183,6 +195,12 @@ impl GraphicsFeatureIo for ReadOnlyIgcl {
     }
     fn write_bool(&mut self, index: usize, feature: i32, enabled: bool, app: &str) -> Result<(), IgclError> {
         self.write_3d_bool(index, feature, enabled, app)
+    }
+    fn read_value_int(&mut self, index: usize, feature: i32, value_type: i32, app: &str) -> Result<(bool, i32), IgclError> {
+        self.read_3d_integer(index, feature, value_type, app)
+    }
+    fn write_value_int(&mut self, index: usize, feature: i32, value_type: i32, enabled: bool, value: i32, app: &str) -> Result<(), IgclError> {
+        self.write_3d_integer(index, feature, value_type, enabled, value, app)
     }
 }
 
@@ -573,6 +591,52 @@ fn read_int_value(io: &mut dyn GraphicsFeatureIo, index: usize, feature_type: i3
     io.read_int(index, feature_type, "").ok()
 }
 
+/// Read an integer 3D feature using the exact ValueType the driver advertised
+/// for that feature (INT32=2 or UINT32=3).
+fn read_integer_value(
+    io: &mut dyn GraphicsFeatureIo,
+    index: usize,
+    feature_type: i32,
+    value_type: i32,
+) -> Option<(bool, i32)> {
+    if !matches!(value_type, VALUE_INT32 | VALUE_UINT32) { return None; }
+    io.read_value_int(index, feature_type, value_type, "").ok()
+}
+
+/// The global 3D feature scope selector (feature 15) is sticky on drivers that
+/// enforce the selector contract. Global feature access (empty application
+/// name) must explicitly select GLOBAL before reading or writing; otherwise a
+/// previous per-application scope can leave writes stored in the wrong scope.
+/// Returns false when the runtime has no selector feature (legacy driver).
+fn ensure_global_3d_scope_with_features(
+    io: &mut dyn GraphicsFeatureIo,
+    index: usize,
+    features: &[ctl_3d_feature_details_t],
+) -> Result<bool, IgclError> {
+    if feature(features, FEATURE_GLOBAL_OR_PER_APP).is_none() { return Ok(false); }
+    select_global_3d_scope(io, index).map(|()| true)
+}
+
+fn ensure_global_3d_scope(io: &mut dyn GraphicsFeatureIo, index: usize) -> Result<bool, IgclError> {
+    let features = io.features(index)?;
+    ensure_global_3d_scope_with_features(io, index, &features)
+}
+
+fn select_global_3d_scope(io: &mut dyn GraphicsFeatureIo, index: usize) -> Result<(), IgclError> {
+    let current = io.read_enum(index, FEATURE_GLOBAL_OR_PER_APP, "")?;
+    if current == GLOBAL_3D_SCOPE { return Ok(()); }
+    io.write_enum(index, FEATURE_GLOBAL_OR_PER_APP, GLOBAL_3D_SCOPE, "")?;
+    let verified = io.read_enum(index, FEATURE_GLOBAL_OR_PER_APP, "")?;
+    if verified != GLOBAL_3D_SCOPE {
+        return Err(IgclError {
+            operation: "ctlGetSet3DFeature(scope)",
+            status: None,
+            detail: format!("global 3D scope selector read-back {verified} != {GLOBAL_3D_SCOPE}"),
+        });
+    }
+    Ok(())
+}
+
 fn read_bool_value(io: &mut dyn GraphicsFeatureIo, index: usize, feature_type: i32) -> Option<bool> {
     io.read_bool(index, feature_type, "").ok()
 }
@@ -850,10 +914,10 @@ fn read_with_features(
             json!(read_bool_value(io, index, FEATURE_PREBUILT_SHADER_DOWNLOAD)),
         );
     }
-    if frame_limit_detail.is_some() {
+    if let Some(detail) = frame_limit_detail {
         values.insert(
             "frameLimit".into(),
-            read_int_value(io, index, FEATURE_FRAME_LIMIT)
+            read_integer_value(io, index, FEATURE_FRAME_LIMIT, detail.ValueType)
                 .map(|(enabled, value)| json!({"enabled": enabled, "value": value}))
                 .unwrap_or(Value::Null),
         );
@@ -1216,13 +1280,22 @@ fn set_frame_limit(
         fail(result, "frameLimit", "unsupported", "no capability range reported for the frame limit");
         return;
     };
+    let value_type = detail.ValueType;
+    if !matches!(value_type, VALUE_INT32 | VALUE_UINT32) {
+        fail(result, "frameLimit", "unsupported", "the frame limit does not advertise an integer value type");
+        return;
+    }
     let enabled = limit.get("enabled").and_then(Value::as_bool) == Some(true);
     let value = range.clamp_snap(limit.get("value").and_then(Value::as_f64).unwrap_or(range.min as f64)) as i32;
-    if let Err(error) = io.write_int(index, FEATURE_FRAME_LIMIT, enabled, value, "") {
+    if let Err(error) = ensure_global_3d_scope(io, index) {
+        fail(result, "frameLimit", igcl_code(&error), format!("global 3D scope selection failed: {error}"));
+        return;
+    }
+    if let Err(error) = io.write_value_int(index, FEATURE_FRAME_LIMIT, value_type, enabled, value, "") {
         fail(result, "frameLimit", igcl_code(&error), error.to_string());
         return;
     }
-    let read_back = io.read_int(index, FEATURE_FRAME_LIMIT, "").ok();
+    let read_back = io.read_value_int(index, FEATURE_FRAME_LIMIT, value_type, "").ok();
     let equal = read_back.is_some_and(|(read_enabled, read_value)| read_enabled == enabled && read_value == value);
     result["perControl"]["frameLimit"] = json!({
         "ok": equal,
@@ -2049,15 +2122,31 @@ fn open_session(device_id: u64) -> Result<DriverSession, String> {
 // ---------------------------------------------------------------------------
 
 /// The exact selected-adapter frame-limit state Arc Sleep compares.
+#[derive(Debug)]
 struct SleepLimit {
     limit: i64,
     limiter_enabled: bool,
     range: Range,
+    value_type: i32,
     live_change: bool,
+    feature_misc_support: i16,
+    conflicting_features: i64,
+    per_app_support: bool,
+    global_scope_selected: bool,
 }
 
 fn sleep_limit_unavailable(error: impl Into<String>) -> Value {
     json!({"ok": false, "errorCode": "unavailable", "error": error.into()})
+}
+
+/// The per-API capability bits from ctl_3d_feature_details_t.FeatureMiscSupport.
+fn feature_api_support(misc: i16) -> Vec<&'static str> {
+    let mut support = Vec::new();
+    if misc & 0x1 != 0 { support.push("dx9"); }
+    if misc & 0x2 != 0 { support.push("dx11"); }
+    if misc & 0x4 != 0 { support.push("dx12"); }
+    if misc & 0x8 != 0 { support.push("vulkan"); }
+    support
 }
 
 fn sleep_limit_json(target: &Value, state: &SleepLimit) -> Value {
@@ -2069,6 +2158,12 @@ fn sleep_limit_json(target: &Value, state: &SleepLimit) -> Value {
         "limiterEnabled": state.limiter_enabled,
         "frameLimitRange": state.range.json(),
         "liveChange": state.live_change,
+        "valueType": state.value_type,
+        "featureMiscSupport": state.feature_misc_support,
+        "apiSupport": feature_api_support(state.feature_misc_support),
+        "conflictingFeatures": state.conflicting_features,
+        "perAppSupport": state.per_app_support,
+        "globalScopeSelected": state.global_scope_selected,
     })
 }
 
@@ -2263,8 +2358,22 @@ pub(crate) fn invalidate_arc_sleep_caches() {
     SLEEP_SESSION_CACHE.with(|cell| cell.borrow_mut().invalidate());
 }
 
-fn open_sleep_driver_session(device_id: u64) -> Result<DriverSession, String> {
-    open_session(device_id).map_err(|error| error.to_string())
+fn sleep_session_device_matches(opened: &Value, expected: &Value) -> bool {
+    let Some(expected_key) = row_key(expected) else { return false; };
+    let Some(opened_key) = row_key(opened) else { return false; };
+    opened_key == expected_key || row_has_key(opened, expected_key) || row_has_key(expected, opened_key)
+}
+
+fn open_sleep_driver_session(device_id: u64, target: &Value) -> Result<DriverSession, String> {
+    let session = open_session(device_id).map_err(|error| error.to_string())?;
+    // The merged inventory ordinal is renderer-facing; IGCL's sorted adapter
+    // list can order entries differently (e.g. OS rows or hybrid adapters).
+    // Never read/write a frame limit on an adapter whose physical identity
+    // does not match the resolved target row.
+    if !sleep_session_device_matches(&session.device, target) {
+        return Err("the opened IGCL adapter does not match the selected device identity".into());
+    }
+    Ok(session)
 }
 
 fn read_sleep_limit(session: &mut DriverSession) -> Result<SleepLimit, String> {
@@ -2273,13 +2382,26 @@ fn read_sleep_limit(session: &mut DriverSession) -> Result<SleepLimit, String> {
         .ok_or("the frame limit is not supported on this device")?;
     let range = Range::from_detail(&detail)
         .ok_or("no capability range reported for the frame limit")?;
-    let (enabled, value) = session.io.read_int(session.index, FEATURE_FRAME_LIMIT, "")
+    if !matches!(detail.ValueType, VALUE_INT32 | VALUE_UINT32) {
+        return Err("the frame limit does not advertise an integer value type".into());
+    }
+    // Select and verify the GLOBAL scope before touching the feature: a sticky
+    // per-application selector would otherwise let an empty-name write land in
+    // (or read back from) the wrong scope while claiming success.
+    let global_scope_selected = ensure_global_3d_scope_with_features(&mut *session.io, session.index, &features)
+        .map_err(|error| format!("global 3D scope selection failed: {error}"))?;
+    let (enabled, value) = session.io.read_value_int(session.index, FEATURE_FRAME_LIMIT, detail.ValueType, "")
         .map_err(|error| error.to_string())?;
     Ok(SleepLimit {
         limit: i64::from(value),
         limiter_enabled: enabled,
         range,
+        value_type: detail.ValueType,
         live_change: detail.FeatureMiscSupport & MISC_FLAG_LIVE_CHANGE != 0,
+        feature_misc_support: detail.FeatureMiscSupport,
+        conflicting_features: detail.ConflictingFeatures,
+        per_app_support: detail.PerAppSupport != 0,
+        global_scope_selected,
     })
 }
 
@@ -2533,7 +2655,7 @@ pub(crate) fn sleep_frame_limit_read(store: &NativeStore, supplied_key: Option<&
     let result = SLEEP_SESSION_CACHE.with(|cell| {
         cell.borrow_mut().run(
             &scope, resolved.device_id, &resolved.target, Instant::now(),
-            || open_sleep_driver_session(resolved.device_id),
+            || open_sleep_driver_session(resolved.device_id, &resolved.target),
             |session, target| read_sleep_limit(session).map(|state| (target.clone(), state)),
         )
     });
@@ -2583,7 +2705,20 @@ fn apply_sleep_frame_limit(session: &mut DriverSession, target: &Value, restore:
             limiter_enabled: request.get("enabled").and_then(Value::as_bool) == Some(true),
         }
     };
-    if let Err(error) = session.io.write_int(session.index, FEATURE_FRAME_LIMIT, next.limiter_enabled, next.limit as i32, "") {
+    // Re-assert the global scope immediately before the write isolation point:
+    // another 3D profile operation may have selected a per-app scope since the
+    // pre-read.
+    let features = match session.io.features(session.index) {
+        Ok(features) => features,
+        Err(error) => return Ok(json!({"ok": false, "used": false, "errorCode": "unavailable", "error": error.to_string()})),
+    };
+    if let Err(error) = ensure_global_3d_scope_with_features(&mut *session.io, session.index, &features) {
+        return Ok(json!({
+            "ok": false, "used": false, "errorCode": "unavailable",
+            "error": format!("global 3D scope selection failed before write: {error}"),
+        }));
+    }
+    if let Err(error) = session.io.write_value_int(session.index, FEATURE_FRAME_LIMIT, current.value_type, next.limiter_enabled, next.limit as i32, "") {
         let code = match error_code(&error) {
             "permission-denied" => "elevation-required",
             "unsupported" | "invalid-argument" => "unavailable",
@@ -2624,7 +2759,7 @@ pub(crate) fn sleep_frame_limit_apply(store: &NativeStore, request: &Value) -> V
         let mut cache = cell.borrow_mut();
         let result = cache.run(
             &scope, resolved.device_id, &resolved.target, Instant::now(),
-            || open_sleep_driver_session(resolved.device_id),
+            || open_sleep_driver_session(resolved.device_id, &resolved.target),
             |session, target| apply_sleep_frame_limit(session, target, restore, request),
         );
         let succeeded = result.as_ref().is_ok_and(|reply| reply.get("ok") == Some(&Value::Bool(true)));
@@ -2720,6 +2855,8 @@ mod tests {
         read_error: Option<i32>,
         /// When false a write is acknowledged but the stored value is kept.
         write_effect: bool,
+        /// Typed integer calls recorded as (op, feature, valueType).
+        value_types: Vec<(String, i32, i32)>,
     }
 
     impl FakeState {
@@ -2806,6 +2943,14 @@ mod tests {
                 self.state.borrow_mut().bools.insert(feature, enabled);
             }
             Ok(())
+        }
+        fn read_value_int(&mut self, index: usize, feature: i32, value_type: i32, app: &str) -> Result<(bool, i32), IgclError> {
+            self.state.borrow_mut().value_types.push(("read".into(), feature, value_type));
+            self.read_int(index, feature, app)
+        }
+        fn write_value_int(&mut self, index: usize, feature: i32, value_type: i32, enabled: bool, value: i32, app: &str) -> Result<(), IgclError> {
+            self.state.borrow_mut().value_types.push(("write".into(), feature, value_type));
+            self.write_int(index, feature, enabled, value, app)
         }
     }
 
@@ -4289,5 +4434,126 @@ mod tests {
         assert_eq!(opens.get(), 4, "a new cache generation reopens the session");
         cache.invalidate();
         assert!(cache.entry.is_none());
+    }
+
+    fn sleep_igcl_features() -> Vec<ctl_3d_feature_details_t> {
+        let mut features = b580_features(false);
+        // Frame limit advertised as UINT32 with DX11+DX12+live-change support,
+        // per-app capable and conflicting with features 0/1.
+        features[0].ValueType = VALUE_UINT32;
+        features[0].FeatureMiscSupport = 0x2 | 0x4 | MISC_FLAG_LIVE_CHANGE;
+        features[0].PerAppSupport = 1;
+        features[0].ConflictingFeatures = 0x3;
+        features.push(enum_detail(FEATURE_GLOBAL_OR_PER_APP, 1_u64 << 2));
+        features
+    }
+
+    #[test]
+    fn sleep_igcl_read_selects_global_scope_and_uses_the_advertised_uint32_value_type() {
+        let features = sleep_igcl_features();
+        let state = Rc::new(RefCell::new(FakeState::new(features)));
+        let mut fake = FakeState::new(sleep_igcl_features());
+        fake.enums.insert(FEATURE_GLOBAL_OR_PER_APP, 1); // sticky per-app scope
+        fake.ints.insert(FEATURE_FRAME_LIMIT, (true, 60));
+        *state.borrow_mut() = fake;
+        let io = FakeIo { state: state.clone() };
+        let mut session = DriverSession { io: Box::new(io), index: 0, device: json!({"name": "Arc B580"}) };
+
+        let state_read = read_sleep_limit(&mut session).unwrap();
+        assert_eq!(state_read.limit, 60);
+        assert!(state_read.limiter_enabled);
+        assert_eq!(state_read.value_type, VALUE_UINT32);
+        assert_eq!(state_read.feature_misc_support, 0x2 | 0x4 | MISC_FLAG_LIVE_CHANGE);
+        assert_eq!(state_read.conflicting_features, 0x3);
+        assert!(state_read.per_app_support);
+        assert!(state_read.global_scope_selected, "global scope was selected and verified");
+        let target = json!({"deviceKey": KEY, "name": "Arc B580"});
+        let wire = sleep_limit_json(&target, &state_read);
+        assert_eq!(wire["valueType"], json!(VALUE_UINT32));
+        assert_eq!(wire["apiSupport"], json!(["dx11", "dx12"]));
+        assert_eq!(wire["featureMiscSupport"], json!(0x16));
+        assert_eq!(wire["conflictingFeatures"], json!(3));
+        assert_eq!(wire["perAppSupport"], json!(true));
+        assert_eq!(wire["globalScopeSelected"], json!(true));
+        assert_eq!(wire["liveChange"], json!(true));
+        let state = state.borrow();
+        assert_eq!(state.enums[&FEATURE_GLOBAL_OR_PER_APP], GLOBAL_3D_SCOPE);
+        assert!(state.writes.contains(&format!("enum:{FEATURE_GLOBAL_OR_PER_APP}={GLOBAL_3D_SCOPE}")));
+        assert_eq!(state.value_types, vec![("read".to_owned(), FEATURE_FRAME_LIMIT, VALUE_UINT32)]);
+    }
+
+    #[test]
+    fn sleep_igcl_apply_selects_global_scope_and_exposes_write_rejected_vs_ignored() {
+        let mut fake = FakeState::new(sleep_igcl_features());
+        fake.enums.insert(FEATURE_GLOBAL_OR_PER_APP, 1);
+        fake.ints.insert(FEATURE_FRAME_LIMIT, (false, 60));
+        let state = Rc::new(RefCell::new(fake));
+        let target = json!({"deviceKey": KEY, "name": "Arc B580"});
+        let mut session = DriverSession {
+            io: Box::new(FakeIo { state: state.clone() }),
+            index: 0,
+            device: target.clone(),
+        };
+        let ok = apply_sleep_frame_limit(&mut session, &target, false, &json!({
+            "enabled": true, "value": 60, "expectedState": {"limit": 60, "denominator": 1, "limiterEnabled": false}
+        })).unwrap();
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["observedState"]["limit"], json!(60));
+        assert_eq!(ok["observedState"]["valueType"], json!(VALUE_UINT32));
+        assert_eq!(ok["observedState"]["globalScopeSelected"], json!(true));
+        {
+            let st = state.borrow();
+            assert!(st.writes.iter().any(|write| write == &format!("enum:{FEATURE_GLOBAL_OR_PER_APP}={GLOBAL_3D_SCOPE}")));
+            assert!(st.writes.iter().any(|write| write == &format!("int:{FEATURE_FRAME_LIMIT}=60/true")));
+            assert!(st.value_types.contains(&("write".to_owned(), FEATURE_FRAME_LIMIT, VALUE_UINT32)));
+            assert!(st.value_types.contains(&("read".to_owned(), FEATURE_FRAME_LIMIT, VALUE_UINT32)));
+        }
+
+        // Driver acknowledges the write but keeps the old value (silent no-op):
+        // read-back mismatch must be reported, never a false success.
+        state.borrow_mut().ints.insert(FEATURE_FRAME_LIMIT, (false, 60));
+        state.borrow_mut().write_effect = false;
+        let ignored = apply_sleep_frame_limit(&mut session, &target, false, &json!({
+            "enabled": true, "value": 90, "expectedState": {"limit": 60, "denominator": 1, "limiterEnabled": false}
+        })).unwrap();
+        assert_eq!(ignored["ok"], json!(false));
+        assert_eq!(ignored["errorCode"], json!("io-failed"));
+        assert_eq!(ignored["observedState"]["limit"], json!(60));
+        assert_eq!(ignored["observedState"]["limiterEnabled"], json!(false));
+
+        // A scope read/selection failure is explicit rather than a silent write
+        // into an unknown scope.
+        state.borrow_mut().write_effect = true;
+        state.borrow_mut().read_error = Some(FEATURE_GLOBAL_OR_PER_APP);
+        let scope_error = read_sleep_limit(&mut session).unwrap_err();
+        assert!(scope_error.contains("global 3D scope selection failed"), "{scope_error}");
+    }
+
+    #[test]
+    fn sleep_session_identity_rejects_a_mismatched_opened_adapter() {
+        let target = json!({"deviceKey": KEY, "deviceKeys": [KEY, "pci:alias"], "name": "Arc B580"});
+        assert!(sleep_session_device_matches(&json!({"deviceKey": KEY}), &target));
+        assert!(sleep_session_device_matches(&json!({"deviceKey": "pci:alias"}), &target));
+        assert!(!sleep_session_device_matches(&json!({"deviceKey": "pci:other"}), &target));
+        assert!(!sleep_session_device_matches(&json!({}), &target));
+        assert!(!sleep_session_device_matches(&json!({"deviceKey": "pci:other"}), &json!({"name": "no key"})));
+    }
+
+    #[test]
+    fn sleep_igcl_read_skips_scope_selection_when_the_runtime_has_no_selector() {
+        let features = b580_features(false); // no feature 15, INT32
+        let state = Rc::new(RefCell::new(FakeState::new(features)));
+        state.borrow_mut().ints.insert(FEATURE_FRAME_LIMIT, (true, 90));
+        let mut session = DriverSession {
+            io: Box::new(FakeIo { state: state.clone() }),
+            index: 0,
+            device: json!({"name": "Arc B580"}),
+        };
+        let read = read_sleep_limit(&mut session).unwrap();
+        assert_eq!(read.limit, 90);
+        assert!(!read.global_scope_selected);
+        assert_eq!(read.value_type, VALUE_INT32);
+        assert!(state.borrow().writes.is_empty(), "legacy runtime has no scope write");
+        assert_eq!(state.borrow().value_types, vec![("read".to_owned(), FEATURE_FRAME_LIMIT, VALUE_INT32)]);
     }
 }

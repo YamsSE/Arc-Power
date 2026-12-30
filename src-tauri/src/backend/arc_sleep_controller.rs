@@ -87,6 +87,8 @@ impl ArcSleepStore for SettingsStore {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sample {
     pub idle_ms: Option<f64>,
+    /// Additive input-clock source label ("low-level-hook" / "last-input-info").
+    pub idle_source: Option<&'static str>,
     pub load_percent: Option<f64>,
     pub observed_fps: Option<f64>,
     pub observed_process_id: Option<u64>,
@@ -173,6 +175,8 @@ struct State {
     message: Option<String>,
     diagnostics: Diagnostics,
     limiter: Limiter,
+    /// The last reported idle-clock source label.
+    idle_source: Option<&'static str>,
     /// The last selected identity whose route this controller resolved.
     selected: Option<SelectedDevice>,
     initialized: bool,
@@ -187,7 +191,7 @@ impl State {
         Self {
             settings, base_frame_limit: None, journal: None, invalid_journal: false, pending_base_disable: false,
             pending_base_disable_expected: None, policy_state, policy_source: None, status: "ready", message: None,
-            diagnostics: Diagnostics::idle(false), limiter: Limiter::new(), selected: None, initialized: false, stopping: false, next_tick_at_ms: None,
+            diagnostics: Diagnostics::idle(false), limiter: Limiter::new(), idle_source: None, selected: None, initialized: false, stopping: false, next_tick_at_ms: None,
         }
     }
 
@@ -240,6 +244,7 @@ pub fn unavailable_snapshot() -> Value {
         "effectiveCapFps": null, "policy": null, "status": "limiter-unavailable", "message": LIMITER_UNAVAILABLE,
         "idleEnabled": false, "adaptiveEnabled": false, "baseCapEnabled": false,
         "limiterPaused": false, "journalProtected": false, "protectedLimiter": null,
+        "idleInputSource": null,
         "diagnostics": {"gpuUtilPct": null, "reportedFps": null, "fpsStatus": "gpu-unavailable", "fastAdjustmentApplied": false},
     })
 }
@@ -256,6 +261,7 @@ pub fn elevation_required_snapshot() -> Value {
         "status": "elevation-required", "message": ELEVATION_REQUIRED_MESSAGE,
         "idleEnabled": false, "adaptiveEnabled": false, "baseCapEnabled": false,
         "limiterPaused": false, "journalProtected": false, "protectedLimiter": null,
+        "idleInputSource": null,
         "diagnostics": {"gpuUtilPct": null, "reportedFps": null, "fpsStatus": "gpu-unavailable", "fastAdjustmentApplied": false},
     })
 }
@@ -505,6 +511,12 @@ impl ArcSleepController {
             "policy": s.policy_source,
             "status": s.status,
             "message": s.message,
+            // Additive debug observability: IGCL capability bits / scope
+            // selection, the last provider write/restore outcome, and the
+            // idle input-clock source.
+            "limiterDetails": s.limiter.igcl_details(),
+            "limiterLastAction": s.limiter.last_action(),
+            "idleInputSource": s.idle_source,
             // Additive fields (backward compatible): enabled policy/base flags
             // and the paused/protected journal route + device identity.
             "idleEnabled": s.settings.idle_enabled,
@@ -951,6 +963,7 @@ impl ArcSleepController {
     fn read_policy_sample(&self, s: &mut State) -> (Option<u32>, Option<String>) {
         let now = self.clock.now_ms();
         let sample = self.sampler.sample();
+        s.idle_source = sample.idle_source;
         let settings = value(&s.settings);
         let idle_ms = sample.idle_ms.filter(|idle| idle.is_finite() && *idle >= 0.0);
         let idle_active = s.settings.idle_enabled && idle_ms.is_some_and(|idle| idle >= s.settings.idle_after_seconds as f64 * 1000.0);
@@ -1716,6 +1729,7 @@ mod tests {
             "rtssAvailable", "activeLimiter", "limiterRoute", "limiterDeviceName", "limiterDeviceKey",
             "liveAdjustmentSupported", "frameLimitEffectiveNow", "baseCapFps", "baseFrameLimit",
             "currentFrameLimitFps", "effectiveCapFps", "policy", "status", "message", "diagnostics",
+            "limiterDetails", "limiterLastAction", "idleInputSource",
             "idleEnabled", "adaptiveEnabled", "baseCapEnabled", "limiterPaused", "journalProtected",
             "protectedLimiter",
         ];
@@ -1781,6 +1795,15 @@ mod tests {
         assert_eq!(fixture.controller.start(), TickOutcome::Applied);
         assert!(fixture.controller.is_running());
         assert_eq!(fixture.tick_at(1_100.0), TickOutcome::NotDue);
+    }
+
+    #[test]
+    fn snapshot_reports_the_idle_input_source_from_the_sampler() {
+        let sample = Sample { idle_ms: Some(120_000.0), idle_source: Some("low-level-hook"), ..Sample::default() };
+        let fixture = Fixture::new(idle_document(true), CAP_120, sample);
+        fixture.controller.start();
+        assert_eq!(fixture.snapshot()["idleInputSource"], json!("low-level-hook"));
+        assert_eq!(fixture.snapshot()["status"], json!("idle"));
     }
 
     #[test]
@@ -2382,7 +2405,7 @@ mod tests {
 
     #[test]
     fn foreground_fps_is_gpu_unconfirmed_and_does_not_seed_the_adaptive_fast_path() {
-        let sample = Sample { idle_ms: Some(0.0), load_percent: Some(100.0), observed_fps: Some(118.0), observed_process_id: Some(42) };
+        let sample = Sample { idle_ms: Some(0.0), load_percent: Some(100.0), observed_fps: Some(118.0), observed_process_id: Some(42), ..Sample::default() };
         let fixture = Fixture::new(adaptive_document(), CAP_120, sample);
         assert_eq!(fixture.controller.start(), TickOutcome::Applied);
         assert_eq!(fixture.limiter.state().limit, 144, "unconfirmed foreground FPS does not seed a 118 cap");

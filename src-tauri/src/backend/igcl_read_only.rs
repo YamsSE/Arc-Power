@@ -1600,18 +1600,35 @@ impl ReadOnlyIgcl {
     }
 
     pub(crate) fn read_3d_int(&mut self, index: usize, feature_type: i32, application_name: &str) -> Result<(bool, i32), IgclError> {
+        self.read_3d_integer(index, feature_type, 2, application_name)
+    }
+
+    pub(crate) fn write_3d_int(&mut self, index: usize, feature_type: i32, enabled: bool, value: i32, application_name: &str) -> Result<(), IgclError> {
+        self.write_3d_integer(index, feature_type, 2, enabled, value, application_name)
+    }
+
+    /// Read an INT32/UINT32 3D feature using the exact value type the driver
+    /// advertised for that feature (INT32=2, UINT32=3). The bool enable still
+    /// occupies Value byte 0 and the 32-bit integer follows at byte 4.
+    pub(crate) fn read_3d_integer(&mut self, index: usize, feature_type: i32, value_type: i32, application_name: &str) -> Result<(bool, i32), IgclError> {
+        if !matches!(value_type, 2 | 3) {
+            return Err(IgclError::local("3d-feature", "3D integer read requires INT32 or UINT32 value type"));
+        }
         let handle = self.feature_handle(index)?;
         let function = self.functions.set_3d.ok_or_else(|| IgclError::local("3d-feature", "ctlGetSet3DFeature is unavailable"))?;
-        let (mut request, _name) = feature_request(feature_type, 2, false, false, 0, application_name)?;
+        let (mut request, _name) = feature_request(feature_type, value_type, false, false, 0, application_name)?;
         let status = unsafe { function(handle, (&mut request as *mut ctl_3d_feature_getset_t).cast()) };
         if status != SUCCESS { return Err(IgclError::native("ctlGetSet3DFeature", status)); }
         Ok((request.Value[0] != 0, i32::from_le_bytes(request.Value[4..8].try_into().unwrap())))
     }
 
-    pub(crate) fn write_3d_int(&mut self, index: usize, feature_type: i32, enabled: bool, value: i32, application_name: &str) -> Result<(), IgclError> {
+    pub(crate) fn write_3d_integer(&mut self, index: usize, feature_type: i32, value_type: i32, enabled: bool, value: i32, application_name: &str) -> Result<(), IgclError> {
+        if !matches!(value_type, 2 | 3) {
+            return Err(IgclError::local("3d-feature", "3D integer write requires INT32 or UINT32 value type"));
+        }
         let handle = self.feature_handle(index)?;
         let function = self.functions.set_3d.ok_or_else(|| IgclError::local("3d-feature", "ctlGetSet3DFeature is unavailable"))?;
-        let (mut request, _name) = feature_request(feature_type, 2, true, enabled, value, application_name)?;
+        let (mut request, _name) = feature_request(feature_type, value_type, true, enabled, value, application_name)?;
         let status = unsafe { function(handle, (&mut request as *mut ctl_3d_feature_getset_t).cast()) };
         if status != SUCCESS { return Err(IgclError::native("ctlGetSet3DFeature", status)); }
         Ok(())
@@ -3932,6 +3949,25 @@ mod tests {
         assert_eq!(table.numPoints, 32);
         assert_eq!(table.table[31].temperature, 20 + 31);
         assert_eq!(table.table[0].speed.speed, 30);
+    }
+
+    #[test]
+    fn feature_request_preserves_uint32_value_type_and_integer_payload_layout() {
+        for value_type in [2_i32, 3_i32] {
+            let (request, _name) = feature_request(2, value_type, true, true, 60, "").unwrap();
+            assert_eq!(request.FeatureType, 2);
+            assert_eq!(request.ValueType, value_type);
+            assert_eq!(request.ApplicationNameLength, 0);
+            assert_eq!(request.bSet, 1);
+            assert_eq!(request.Value[0], 1, "Enable lives at Value byte 0");
+            assert_eq!(i32::from_le_bytes(request.Value[4..8].try_into().unwrap()), 60);
+            assert_eq!(request.Value[1..4], [0, 0, 0]);
+        }
+        let (disabled, _) = feature_request(2, 3, false, false, 0, "Game.exe").unwrap();
+        assert_eq!(disabled.ValueType, 3);
+        assert_eq!(disabled.bSet, 0);
+        assert_eq!(disabled.Value[0], 0);
+        assert_eq!(disabled.ApplicationNameLength, 8);
     }
 
     #[test]
