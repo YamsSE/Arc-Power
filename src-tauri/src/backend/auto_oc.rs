@@ -522,9 +522,12 @@ fn journal_has_staged_stock(journal: &Journal) -> bool {
 
 /// Decides what a crash recovery must do for a journal.
 ///
-/// **Not wired to boot yet.** The only current consumer of a pending journal is
-/// the boot profile-apply gate: it blocks the apply while a journal is pending.
-/// No restore is performed by this helper until boot recovery is wired.
+/// **Wired.** `auto_oc_journal` and `main.rs` execute this decision through
+/// `recover_auto_oc_journal_bounded` on the elevated, non-mock boot path
+/// (under the boot recovery admission, before `host_boot_apply`), on
+/// shutdown/close-failure, and on WebView-fault takeover. An unelevated start
+/// leaves a pending journal for a later elevated start; the boot gate still
+/// blocks the profile apply while a journal remains pending.
 ///
 /// Staged journals compare the whole restore baseline: the live core offset
 /// must be exactly 0, and each recorded stock power limit, stock voltage raw

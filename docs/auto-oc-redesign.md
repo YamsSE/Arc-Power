@@ -95,9 +95,11 @@ The boot gates **are** wired: the native boot-apply owner (`main.rs:1630`) skips
 the profile apply and reports `PreflightBlocked` while a journal is pending, and
 the compatibility window-path / `--boot-apply` logon paths use the read-only,
 fail-closed `src/main/auto-oc-journal.js` probe to skip theirs as well.
-Automatically restoring the captured stock tuple at boot is a native follow-up
-(see the crash-recovery section); the renderer writes `stockVoltOffsetRaw`/
-`stockFreqOffsetMhz` so the native side has that baseline.
+Automatic stock restore is also wired (2026-12-30): `auto_oc_journal` and
+`main.rs` run `recover_auto_oc_journal_bounded` on boot (elevated, non-mock
+boot-admission path, before `host_boot_apply`), on shutdown/close-failure, and
+on WebView-fault takeover; an unelevated start leaves a pending journal for a
+later elevated start (see the crash-recovery section).
 
 Restore verdicts: the runner sets `phase: 'failed'` when the restore could not
 be verified (outranking cancellation), and the modal's toast checks `restored`
@@ -632,10 +634,18 @@ Auto Tuning modal over CDP.
   refusal above: the driver will not hold a custom curve under a non-zero core
   offset.
 
-Crash recovery (**stock restore not yet wired to boot**): the pending-journal
-boot gates are wired - native `main.rs` skips the boot profile apply and reports
-`PreflightBlocked`, and the compatibility window/`--boot-apply` paths use the
-read-only probe - but no stock restore runs yet.
+> 2026-12-30 correction: automatic stock restore is now wired.
+> `auto_oc_journal` and `main.rs` execute `auto_oc::recovery_action` through
+> `recover_auto_oc_journal_bounded` on the elevated, non-mock boot path (under
+> boot admission, before `host_boot_apply`), on shutdown/close-failure, and on
+> WebView-fault takeover, each under the single tuning-recovery admission. An
+> unelevated start leaves a pending journal until an elevated start; the live
+> B580 boot-recovery pass remains a desktop gate.
+
+Crash recovery (stock restore wired to boot, shutdown and fault recovery): the
+pending-journal boot gates skip the boot profile apply and report
+`PreflightBlocked` on an unresolved or failed recovery, and the compatibility
+window/`--boot-apply` paths use the read-only probe.
 `auto_oc::recovery_action` compares the live core offset, raw PL
 (percent-shaped on Battlemage), raw voltage and frequency against the journal's
 stock tuple. It restores stock when any recorded stock value differs (small

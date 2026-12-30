@@ -6,14 +6,17 @@
 > launches the Tauri host without spawning the Electron compatibility service.
 > The Electron `--ui-verify` driver is replaced by the CDP driver in
 > `src-tauri/tests/webview2/` (coverage ledger:
-> `docs/agent-reference/ui-verify-coverage.md`). Recording and advanced-overlay
-> mock surfaces are deferred to Wave 2.5. The text below describes the earlier
-> Electron-compatibility era and is kept as history.
+> `docs/agent-reference/ui-verify-coverage.md`). The recording mock surface is
+> deferred to Wave 2.5.
+> The native advanced-overlay hub is supported in the isolated `--mock` host
+> (default off, inert hotkey, isolated root). The text below describes the
+> earlier Electron-compatibility era and is kept as history.
 >
 > Wave 3 state (1.4.2): the Electron host in `src/main` is deleted, assets moved
 > to `src-tauri/resources` and shared JS to `src/shared`, and the Electron
 > devDependency is removed; residual compatibility references in the
-> build/launcher scripts and the deferred Wave 2.5 mock surfaces remain.
+> build/launcher scripts and the deferred Wave 2.5 recording mock surface
+> remain.
 
 > Version 1.3.0 release and 1.2.5 in-app upgrade contract:
 > see [v1.3-rust-migration-release.md](v1.3-rust-migration-release.md).
@@ -311,9 +314,11 @@ and sends the existing minimize event to synchronize the compatibility window
 proxy. `window-maximize-toggle` uses the Tauri window's current maximize state;
 the existing host `maximized-changed` and bounds events synchronize the proxy.
 `window-close` is handled by the native host and emits the existing `close`
-event to the compatibility proxy. The broker still owns close-to-tray policy
-and shutdown cleanup. Mock runs keep the broker path, preserving `--ui-verify`
-counters.
+event to the compatibility proxy. Historically the broker owned close-to-tray
+policy and shutdown cleanup, and mock runs kept the broker path to preserve
+`--ui-verify` counters; both are retired - mock runs are brokerless native and
+`--ui-verify` is replaced by the WebView2 CDP driver
+(`docs/agent-reference/ui-verify-coverage.md`).
 
 Reload and navigation release renderer-owned recording runtime leases through
 the existing service lifecycle hooks. A native WebView2 process failure requests
@@ -1271,15 +1276,16 @@ fetches (`is_fixed_official_page`, `valid_intel_driver_release_url`), a validate
 open still accepts them, and catalog refresh still tries the us/en root first and
 falls back to the cn/zh root per kind (`page_candidates`). A versioned open uses
 that release's own `officialPageUrl`, which may be either locale. The channel
-sits behind `!context.mock_mode`, so a mock session delegates it to Electron,
-which opens the same us/en page (`INTEL_DRIVER_PAGES[kind].officialPageUrl` in
-`ipc-core.js`); on this default the two hosts agree. The change has landed in
-the native source and is in review for release, so this is the native source's
-behaviour rather than a shipped build's. The live-Intel caveat is unchanged:
-downloads and installs are fixture/seam tested, and a live Intel download and
-interactive driver installation have not been run. The installer is spawned with
+sits behind `!context.mock_mode`; mock runs are native brokerless and the Intel
+driver channels are unsupported/fail closed in mock (see the `--mock` support
+matrix in `docs/electron-removal-plan.md`). The change has landed in the native
+source and is in review for release, so this is the native source's behaviour
+rather than a shipped build's. The live-Intel caveat is unchanged: downloads
+and installs are fixture/seam tested, and a live Intel download and interactive
+driver installation have not been run. The installer is spawned with
 CreateProcess semantics only (no `runas`); an unelevated host preserves the
-existing 740 failure. Mock sessions delegate every driver channel to Electron.
+existing 740 failure. Mock runs are native brokerless and every Intel driver
+channel fails closed in mock.
 
 Native device selection (`device_selection.rs`) owns
 `device-selection-request`, `device-selection-generation-get`,
@@ -1289,7 +1295,9 @@ Tauri runs. It preserves the process-lifetime generation handshake, role-targete
 identity refusal, native settings persistence and QueryDisplayConfig
 active-display proof for preferred-device selection. It delegates when the
 native inventory is empty/unavailable or display proof cannot be produced.
-Mock sessions stay on Electron; live multi-GPU switching remains a desktop gate.
+Mock runs are native brokerless: `device-set`/`device-get` are served natively
+and the device-selection handshake channels fail closed in mock (see the
+`--mock` support matrix); live multi-GPU switching remains a desktop gate.
 
 The LibreHardwareMonitor bridge and payload mapper are native in
 `lhm_bridge.rs`. Native telemetry lanes in `telemetry.rs` own
@@ -1356,8 +1364,9 @@ and degrades to unavailable on failure. Adapter selection, request clamps,
 status/cancel semantics, one-active-run behavior, durable-key re-resolution,
 classification/evidence, report append and cleanup order are seam-tested with
 fake workload/WHEA/telemetry; a live D3D11 stress run and live WHEA Event Log
-query remain desktop gates. Mock sessions delegate all three channels to
-Electron.
+query remain desktop gates. Mock runs are native brokerless:
+`stability-run-status` answers `null` from the native mock, and the remaining
+stability run channels fail closed (`not available in mock mode`).
 
 Revert-on-abort is native (B1). `stability-run-start` now echoes
 `onAbort` (`none`/`restore-lkg`/`reset-default`) and `validation`; the
@@ -1438,16 +1447,23 @@ for native recording.
 Native Advanced Overlay (`advanced_overlay.rs`) owns
 `advanced-overlay:get-state`, `advanced-overlay:toggle`,
 `advanced-overlay:close` and the panel-only `advanced-overlay:settings` push in
-normal Tauri runs. The panel uses the existing auxiliary role rules
-(`advanced-overlay-<generation>`), fixed 360x616 DIP geometry anchored to a
-primary-display edge, and is created hidden and destroyed on a deferred session
-hide/close. The persisted `advancedOverlayEnabled` master remains Electron-owned
-through `profiles-settings-save`; a two-second native settings poll plus the
+normal Tauri runs and the isolated `--mock` host; the isolated mock host also
+delivers the `advanced-overlay:settings` event to authorized panel roles. The
+panel uses the existing
+auxiliary role rules (`advanced-overlay-<generation>`), fixed 360x616 DIP
+geometry anchored to a primary-display edge, and is created hidden and
+destroyed on a deferred session hide/close; host shutdown destroys a live
+panel. The persisted `advancedOverlayEnabled` master is normalized by the
+native `settings_patch`; mock `profiles-settings-save` fails closed, so a mock
+host starts with the master off. A two-second native settings poll plus the
 panel-load push forward position/theme/stats. The host `RegisterHotKey` snapshot
-now reports the advanced hotkey's actual registration, and the native shortcut
-action calls the native toggle. Mock runs still delegate all three channels to
-Electron. State, geometry, settings-event targeting and the fake window/hotkey
-seams are Rust-tested; a live WebView2 panel toggle has not been run.
+reports the advanced hotkey's actual registration in normal runs and calls the
+native toggle; mock uses an inert callback (`hotkeyRegistered: false`) and
+panel window creation requires the validated isolated
+`ARC_POWER_TAURI_MOCK_ROOT` with `APPDATA` and the settings store under that
+root. State, geometry, settings-event targeting, mock channel ownership/root
+guarding and the fake window/hotkey seams are Rust-tested; a live WebView2 panel
+toggle has not been run.
 
 Native screen post-processing (`postprocess_sharpening.rs`) owns
 `postprocess-sharpening:get/set/select-window/stop-window/hotkey-get/hotkey-set`
@@ -1460,9 +1476,9 @@ with a five-second selection countdown and a two-second kill fallback. Status
 and global-settings revision events are pushed to the main window only. The
 `postprocess-scale` shortcut is consumed natively; the host shell publishes its
 `RegisterHotKey` snapshot so `hotkey-set` can report confirmed registration.
-Mock runs still delegate these channels to Electron. The helper process and
-capture path are seam-tested with a fake child; a live capture session has not
-been run.
+Mock runs are native brokerless and these channels fail closed (`not available
+in mock mode`). The helper process and capture path are seam-tested with a fake
+child; a live capture session has not been run.
 
 The bundled 2023 IGCL runtime's V1 power/temperature setters and delayed
 read-back rules are ported in `legacy_igcl.rs` and mock-tested. Level Zero
@@ -1544,15 +1560,16 @@ step as `not-run`; UAC decline remains a separate cancellation result. If the
 request may have been delivered but the helper response is lost, every step is
 reported as `unknown` with an indeterminate outcome. That result advises
 waiting for the helper and refreshing before retry or revert. No helper launch
-or transport failure falls back to Electron. Standalone Electron mock apply
-behavior is unchanged, and its mock state implements the same snapshot/restore
-semantics so tests and `--ui-verify` never touch the real registry. The
-standalone Electron non-mock adapter refuses actions that contain
-snapshot/restore steps instead of writing the new delay without a snapshot; the
-installed Tauri build is the supported apply path for those tweaks. Standalone
-Electron does not yet use the native apply mutex. The host builds and focused fake and private-pipe tests
-pass; the helper has not been runtime-verified with UAC, alternate credentials
-or registry operations.
+or transport failure falls back to Electron. Historically, standalone Electron
+mock apply kept the same snapshot/restore semantics so tests and `--ui-verify`
+never touched the real registry; the standalone Electron non-mock adapter
+refused actions containing snapshot/restore steps, and standalone Electron did
+not use the native apply mutex. That host is deleted now: `--ui-verify` is
+retired, tweaks apply runs through the native helper in non-mock runs and fails
+closed in mock (`docs/electron-removal-plan.md`), and the installed Tauri
+build is the supported apply path for those tweaks. The host builds and focused
+fake and private-pipe tests pass; the helper has not been runtime-verified with
+UAC, alternate credentials or registry operations.
 
 Normal non-mock Tauri runs own the update flow natively. The native host
 fetches the GitHub `releases/latest` metadata over HTTPS, selects the asset

@@ -3,13 +3,16 @@
 > Wave 2 state (1.4.2): dev/mock runs are brokerless native; the Electron
 > `--ui-verify` driver is replaced by the CDP driver in
 > `src-tauri/tests/webview2/` (ledger:
-> `docs/agent-reference/ui-verify-coverage.md`); recording and advanced-overlay
-> mock surfaces are deferred to Wave 2.5.
+> `docs/agent-reference/ui-verify-coverage.md`); the recording mock surface is
+> deferred to Wave 2.5.
+> The native advanced-overlay hub also serves the isolated `--mock` host
+> (default off, inert hotkey, isolated root).
 >
 > Wave 3 state (1.4.2): the Electron host in `src/main` is deleted, assets moved
 > to `src-tauri/resources` and shared JS to `src/shared`, and the Electron
 > devDependency is removed; residual compatibility references in the
-> build/launcher scripts and the deferred Wave 2.5 mock surfaces remain.
+> build/launcher scripts and the deferred Wave 2.5 recording mock surface
+> remain.
 
 ## Migration status
 - The private A380 legacy IGCL identity diagnostic is **mock-only and
@@ -76,7 +79,9 @@
   metadata, validated page-open, verified streaming download/cancel/delete,
   maintenance quiesce, and detached install handoff with whole-app exit.
   Downloads/installs are fixture/seam tested; live Intel download and installer
-  execution remain gated. No `runas` is used. Mock runs stay on Electron.
+  execution remain gated. No `runas` is used. Mock runs are native brokerless;
+  the Intel driver channels are unsupported in mock and fail closed, per the
+  `--mock` support matrix in `docs/electron-removal-plan.md`.
 - Intel LE native RGB (`intel_le_rgb.rs`) owns the five `intel-rgb-*` /
   `intel-rgb-effect-*` channels: per-zone static applies and host-streamed
   Breathe/Rainbow over USB HID. User profiles (`rgb_profile_store.rs`,
@@ -218,10 +223,16 @@
   Tauri runs, including role-targeted request/updated events, generation
   ownership, lossless wire relay and QueryDisplayConfig active-display proof.
 - Native Advanced Overlay (`advanced_overlay.rs`) owns
-  `advanced-overlay:get-state/toggle/close` and the panel settings event,
-  including native window creation/lifecycle, DIP geometry, hotkey-registration
-  truth, broker-forward routing and post-settings-save refresh. The panel's
-  tuning/graphics/recording/OBS channels remain Electron-owned.
+  `advanced-overlay:get-state/toggle/close` and the panel settings event in
+  normal Tauri runs and the isolated `--mock` host, including native window
+  creation/lifecycle, DIP geometry, hotkey-registration truth, broker-forward
+  routing and post-settings-save refresh. Mock uses an inert hotkey callback
+  (`hotkeyRegistered: false`), starts with the master switch off (mock
+  `profiles-settings-save` fails closed), requires the isolated
+  `ARC_POWER_TAURI_MOCK_ROOT` with `APPDATA` and the settings store under that
+  root for panel creation, and destroys a live panel on shutdown. The panel's
+  other tuning/graphics/recording/OBS channels are not owned by the hub; in
+  mock they follow the normal channel matrix (native mock or fail closed).
 - Native screen post-processing (`postprocess_sharpening.rs`) owns the
   Sharpening/ASR channels, settings file, foreground identity, the separate
   `ArcPower.ScreenSharpen.exe` helper's lifecycle/protocol, status/global
@@ -927,10 +938,15 @@
   utilisation and from ~2.4 GB to ~11.6 GB of the 12 GB card. The power gate
   compares 114% of the reported board power in watts (247.4 W on the B580's
   217 W limit) instead of comparing watts with a percentage; with no watt base
-  the gate is skipped and the report states it. Mock mode and `--ui-verify`
-  still run under the Electron compatibility host; shipped Tauri builds do not,
-  and a native-only package cannot start `--mock` while mock forces
-  `headless = false`.
+  the gate is skipped and the report states it. `--ui-verify` is retired with
+  the Electron host; `--mock` runs the native, brokerless host (`run-tauri.ps1
+  -Mock`), and WebView2 UI verification uses the CDP driver
+  `src-tauri/tests/webview2/verify.mjs` against native `--mock`. Mock coverage
+  gaps are the channels documented in `docs/electron-removal-plan.md`
+  (recording media/editor, `profiles-settings-save`, startup, overlay layouts,
+  `stream-*`, Intel driver, postprocess, RGB writes, tweaks apply). The
+  advanced-overlay hub is native in mock too (default off, inert hotkey,
+  isolated root required).
 - Documentation correction, 2026-12-08: the screen post-processing and Graphics
   bullets above contradicted each other about sharpening. They describe two
   different surfaces — `postprocess_sharpening.rs` owns the separate

@@ -1,18 +1,19 @@
 # Electron removal plan (1.3 → Electron-free)
 
-Status: **Wave 3 in progress (1.4.2)**. Waves 0-2 are complete: the packaged
-native-only distributable is Electron-free (no Electron binary, no
-compatibility-backend payload), dev/mock runs are brokerless native -
-`run-tauri.ps1` launches the Tauri host without spawning Electron - and the
-Electron `--ui-verify` driver is retired in favor of the CDP driver in
-`src-tauri/tests/webview2/` (coverage ledger:
-`docs/agent-reference/ui-verify-coverage.md`). Wave 3 has now deleted the
-Electron host from `src/main` (`main.js`, `ipc.js`), relocated runtime assets
-to `src-tauri/resources` and shared JS to `src/shared`, and removed the
-Electron devDependency. Remaining: Wave 2.5 recording and advanced-overlay
-mock surfaces (explicitly deferred) and residual compatibility references in the
-build/launcher scripts (e.g. `build-tauri-dist.mjs`). This document tracks the
-remaining waves.
+Status: **Wave 3 host deletion complete; residuals below (1.4.2)**. Waves 0-2
+are complete: the packaged native-only distributable is Electron-free (no
+Electron binary, no compatibility-backend payload), dev/mock runs are
+brokerless native - `run-tauri.ps1` launches the Tauri host without spawning
+Electron - and the Electron `--ui-verify` driver is retired in favor of the
+CDP driver in `src-tauri/tests/webview2/` (coverage ledger:
+`docs/agent-reference/ui-verify-coverage.md`). Wave 3 deleted the Electron
+host from `src/main` (`main.js`, `ipc.js`), relocated runtime assets to
+`src-tauri/resources` and shared JS to `src/shared`, and removed the
+Electron devDependency from `package.json`. Remaining: Wave 2.5 recording
+mock surface (explicitly deferred), residual compatibility-backend references
+in `build-tauri-dist.mjs`, the tracked `src/main` JS oracle closure, and local
+(git-ignored) Electron-era probe script residue. This document tracks the
+remaining work.
 
 > Historical body: the phase sections below describe the migration as it
 > happened. Statements about a compatibility broker, Electron-owned paths or
@@ -21,6 +22,35 @@ remaining waves.
 > One compatibility leftover is kept on purpose: `src/main/auto-update.js`
 > still imports Electron's `app`/`net` as part of the JS oracle closure
 > (never loaded by the native host).
+
+## `--mock` support matrix (1.4.2)
+
+`--mock` is a native, brokerless host mode (`scripts/run-tauri.ps1 -Mock` /
+`npm run start:mock`); no Electron binary or compatibility broker is started.
+Mock dispatch is checked first, and every unserved channel fails closed with
+`<channel> is not available in mock mode` - it never falls through to hardware
+or to a broker.
+
+| Surface | Mock behavior |
+| --- | --- |
+| Core native mock channels | Served: `list-devices`, `device-set`/`device-get`, `get-capabilities`, `get-current-settings`, `health`, `sysinfo:get`, `pcie:check-link`, `oc-mode-get/set`, `waiver-get/accept`, `graphics:get`, `display:get`, `power-limits:read`, `voltage-offset:read`, `registry-catalog`, `apply-settings` (mock simulation), `telemetry-start/latest/stop`, `arc-sleep-state-get`, `stability-run-status`, `mock:list-featuresets`, store-backed `profiles-list`/`profiles-save`/`profiles-rename`, and service-level app/helper channels (`app-version`, `app-elevated`, `changelog:latest`, `diagnostics-text`, `clipboard-copy-text`, `recording-open-folder`, `recording-storage-info`, `recording-processes-list`, `recording-clip-copy`, `monitor-log-append`) |
+| Recording media/editor | Unavailable in mock. The native `RecordingHub` (settings, runtime, engine, clip playback, editor jobs) is skipped when mock mode is on; unserved recording channels fail closed. |
+| Advanced-overlay hub | Natively supported in mock: `advanced-overlay:get-state/toggle/close` and the `advanced-overlay:settings` event target are handled natively (no Electron fallback). Mock uses an inert hotkey callback (`hotkeyRegistered: false`) and starts with the master switch off (`profiles-settings-save` fails closed); panel window creation is guarded to require the isolated `ARC_POWER_TAURI_MOCK_ROOT` with `APPDATA` and the settings store under that root; host shutdown destroys any live panel. |
+| `profiles-settings-save` | Fails closed in mock: the native `settings_patch` arm is non-mock only and mock dispatch does not serve the channel. |
+| `startup-get` / `startup-set` | Unavailable in mock, as are `rtssStartupGet` / `rtssStartupSet`. |
+| Overlay layouts | Unavailable in mock: `overlay-layouts-list`, `overlay-layout-save`, `overlay-layout-rename`, `overlay-layout-select`, `overlay-layout-delete`. |
+| `stream-*` | Unavailable in mock (explicitly rejected before any native arm). |
+| Intel driver | Unavailable in mock: `intel-driver-update-check`, `intel-driver-library`, `intel-driver-release`, download status/start/cancel/delete, page-open and install. |
+| Postprocess | Unavailable in mock: `postprocess-sharpening:*` and `arc-super-resolution:*`. |
+| RGB | Writes and vendor channels fail closed in mock (`rgb-vendor-*`, `intel-rgb-set`, `intel-rgb-effect-play`, `rgb-profile-*` mutations); read-only status/profile-list answer mock idle/empty shapes (`intel-rgb-status` = `controller-not-found`, `rgb-profile-list` = `available: false`). |
+| Tweaks apply | Unavailable in mock (`registry-apply`; the native helper runs only in non-mock). |
+
+Two non-runtime leftovers are deliberate. `src/main/` remains a tracked JS
+oracle closure (69 files: stores, `ipc-core.js`, pure and recording helpers)
+used by parity tests, with `src/main/auto-update.js` importing Electron's
+`app`/`net` as oracle source only. Local (git-ignored) `scripts/` probe
+harnesses still reference the removed Electron binary, but the active launchers
+do not: `run-tauri.ps1` sets no Electron broker environment variables.
 
 ## What was done
 
@@ -120,6 +150,10 @@ the window after a bounded delay. Dev/mock runs keep the Electron window via
 - No live GPU/display apply was performed by automation. Boot apply, tray
   apply, temperature lease, reset-to-defaults and the toast window need an
   approved desktop pass on real hardware.
-- Dev/mock runs are native and brokerless; recording and advanced-overlay mock
-  surfaces remain deferred to Wave 2.5, and a mock-only distributable would
-  need the mock media bridge ported too.
+- A crash/kill mid-sweep followed by an elevated restart to prove live boot
+  stock restore (`recover_auto_oc_journal_bounded`) remains an approved
+  desktop hardware pass; the recovery path is implemented and fixture-tested,
+  not live-proven.
+- Dev/mock runs are native and brokerless; the recording mock surface remains
+  deferred to Wave 2.5, and a mock-only distributable would need the mock media
+  bridge ported too.

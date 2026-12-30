@@ -90,8 +90,14 @@ The full per-change record is in [CHANGELOG.md](../CHANGELOG.md).
   `docs/manual-verification/installer.md`. Silent update is unexercised; code
   signing is not implemented, so the live update round trip is blocked on it.
 - ReBAR has not been field-tested on A-series or OEM-driver hardware.
-- Automatic stock restore at boot after a crash mid-sweep is not implemented;
-  the journal blocks a boot profile apply but does not apply the stock tuple.
-- `--mock` and `--ui-verify` still run under Electron; shipped builds do not.
+- Automatic stock restore at boot after a crash mid-sweep is implemented and
+  fixture-tested: an elevated, non-mock start reconciles a pending Auto-OC
+  journal before the boot profile apply, and shutdown and WebView-fault
+  recovery share the same bounded recovery path; an unelevated start leaves the
+  journal pending until an elevated start. A live B580 kill-mid-sweep
+  boot-recovery pass remains a desktop hardware gate.
+- `--ui-verify` is retired with the Electron host. `--mock` runs the native,
+  brokerless host (`scripts/run-tauri.ps1 -Mock`), not Electron; shipped builds
+  are Electron-free.
 - The issued bandwidth counter is not a DRAM measurement and is labelled
   accordingly.

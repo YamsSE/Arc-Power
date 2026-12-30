@@ -1,9 +1,13 @@
 # WebView2 ui-verify coverage ledger
 
-Status: Wave 2 slice S4. The Electron-only `src/main/ui-verify.js` driver is
-replaced for an agreed subset by the dependency-free CDP driver in
-`src-tauri/tests/webview2/`. This ledger records what is covered, what is
-deliberately not, and why.
+Status: Wave 3 (1.4.2). The Electron `--ui-verify` flag and its
+`src/main/ui-verify.js` driver are retired: the Electron host was deleted, and
+the native host has no `--ui-verify` mode. The replacement is the
+dependency-free WebView2 CDP driver `src-tauri/tests/webview2/verify.mjs`,
+which launches the native mock host (`arc-power-tauri.exe --mock
+--ui-test-port=<port>`) and drives the WebView2 renderer over the Chrome
+DevTools Protocol. This ledger records the current suites, what is covered,
+mock coverage gaps, and why the legacy surface is retired.
 
 The legacy driver is 10,954 lines with 335 `step(` calls and 25
 `executeJavaScript` sites. Most of its porting cost is not the in-page
@@ -41,38 +45,32 @@ evidence screenshot). Output per run: one PNG per suite, `steps.log`, and
 later failure: the suite stops at its first red step and the process exits
 non-zero.
 
-## Kept: the 4 agreed CDP suites
+## Current CDP suites
 
-The opt-in `recovered-retest` suite writes only fixed fixture names in its
-isolated mock root. It reloads the WebView for all nine status/reason variants,
-checks the notice text (ordinary unsupported startup is silent), then requires
-exactly ONE "Re-test recovered settings" action for `available` and none for
-every other variant. It stubs the confirmation, double-clicks the action, and
-asserts exactly one start carrying the fixture `offerId`/`revision` that the mock
-host rejects. This proves renderer presentation, one-shot click gating and the
-bridge payload shape only - not native admission, hardware safety or the host's
-single-use offer. Production ignores the fixture file.
+`verify.mjs` defines nine suites (31 steps total). The default run (no
+`--suites`) is the four agreed suites `dashboard`, `tuning`, `monitoring`,
+`profiles` (22 steps). `--suites all` runs those plus `recovered-retest`,
+`auto-preflight`, `auto-fresh-admission` and `auto-fresh-cleanup-failure`
+(27 steps); `scroll-restoration` is excluded from `all` and must be named
+explicitly.
 
-The opt-in `auto-preflight` suite checks the rendered Undervolt summary and CTA.
-`auto-fresh-admission` instruments the bridge only after verifying the isolated
-host and selected device are mock. It simulates live renderer admission and
-injects read failures and changed settings; writes are replaced with sentinels.
-It does not prove native write gates or live-hardware behavior.
-It also tests the final post-promotion snapshot and the attempted promotion
-restore on refusal. Instrumentation is removed from the current document and
-the page reloaded; `auto-fresh-cleanup-failure` checks the same cleanup after
-an intentionally failed scenario. The isolation check runs the order
+| CDP suite | Steps | Notes |
+| --- | --- | --- |
+| `dashboard` | 8 | Shell chrome, sidebar version line, card-grid order, GPU card title, retired PCI/status chrome, CPU & Memory rows, Performance Pulse, boot theme; `performance-pulse-live` skips when the host delivers no telemetry samples |
+| `tuning` | 4 | Tuning cards + title, mode row + `#/overclocking` alias, first-apply waiver dialog (Cancel/Accept), second-apply dialog-free, inline fan editor; compares the W read-outs |
+| `monitoring` | 6 | Telemetry panel structure, GPU/memory pairing, panel collapse, readout label contract, per-metric canvases, no FPS card; pairing/value pins skip when the host has no GPU panels or samples |
+| `profiles` | 4 | Browser controls, create, load/activate, delete; activation pin skips when the mock answers "Profile activation not updated" |
+| `recovered-retest` | 1 | Nine recovered-retest status/reason variants, reloads, notice text, one-shot action gating and bridge payload shape; renderer presentation only, not native admission or hardware safety. Writes only fixed fixture names in its isolated mock root; production ignores the fixture file |
+| `auto-preflight` | 2 | Passing Undervolt summary/CTA and nonzero-offset preflight refusal |
+| `auto-fresh-admission` | 1 | Mock-only bridge instrumentation after the consent gate; read failures/changed settings and sentinel writes; tests post-promotion snapshot and promotion restore on refusal; does not prove native write gates |
+| `auto-fresh-cleanup-failure` | 1 | Instrumentation is removed and the page reloads cleanly after an intentional scenario failure |
+| `scroll-restoration` | 4 | Opt-in: `#page` cross-page reset, same-page restore, hash history and input cancel; not part of `--suites all` |
+
+The `auto-*` isolation check runs the order
 `auto-preflight,auto-fresh-admission,auto-preflight`, so the preflight is
 proven again on the reloaded, uninstrumented document.
 
-| CDP suite | Steps | Ports from `runUiVerify` | Notes |
-| --- | --- | --- | --- |
-| `dashboard` | 8 | shell chrome, sidebar version line, card-grid order, GPU card title, retired PCI/status chrome, CPU & Memory rows, Performance Pulse, boot theme | `performance-pulse-live` skips when the host delivers no telemetry samples |
-| `tuning` | 4 | tuning cards + title, mode row + `#/overclocking` alias, first-apply waiver dialog (Cancel/Accept), second-apply dialog-free, inline fan editor | Compares the W read-outs, not the percent-shaped raw state Battlemage returns |
-| `monitoring` | 6 | telemetry panel structure, GPU/memory pairing, panel collapse, readout label contract, per-metric canvases, no FPS card | GPU pairing and value pins skip when the host has no GPU panels or no samples |
-| `profiles` | 4 | browser controls, create, load/activate, delete | Activation pin skips when the mock answers "Profile activation not updated" |
-
-22 CDP steps replace the agreed subset of the legacy default flow.
+22 default CDP steps replace the agreed subset of the legacy default flow.
 
 ## Opt-in: `scroll-restoration`
 
@@ -113,11 +111,12 @@ authorized run is a product defect for a separate spec, not a suite edit.
 | `runBootApplyExtVerify` | RETIRED | Same, plus the extended/stock variant combination |
 | `runTrayApplyVerify` | RETIRED | Tray menu is a separate window plus a main-process tray probe |
 | `runNoSysmanVerify` | RETIRED | Separate no-Sysman fixture launch |
-| `runOverlayVerify` | RETIRED | Overlay is a second window; recording/advanced-overlay mock surfaces are deferred to Wave 2.5 |
-| `runAdvancedOverlayVerify` | RETIRED | Second window plus hotkey probe; deferred to Wave 2.5 |
+| `runOverlayVerify` | RETIRED | Overlay is a second window; recording mock surface is deferred to Wave 2.5 |
+| `runAdvancedOverlayVerify` | RETIRED | Second window plus hotkey probe; the mock hub is native (default off, inert hotkey, isolated root), but no CDP suite drives the second window |
 | `verifyArcSleepPage` | RETIRED | Arc Sleep page is outside the agreed subset |
 
-Counts: 4 CDP suites kept, 15 legacy runners with no CDP replacement.
+Counts: four agreed default CDP suites (nine suites total), 15 legacy runners
+with no CDP replacement.
 
 ## Retired variant matrix inside `runUiVerify`
 
@@ -129,7 +128,8 @@ Counts: 4 CDP suites kept, 15 legacy runners with no CDP replacement.
 | tweaks apply / registry failure / UAC cancel | RETIRED | Tweaks page outside the subset |
 | fan-gate regression | RETIRED | See `runFanGateVerify` above |
 | boot-apply / boot-apply-EXT / tray-apply | RETIRED | Seeded store plus main-process ordering |
-| overlay / advanced overlay / arc-sleep base cap | RETIRED | Second windows or a separate page; Wave 2.5 |
+| overlay / arc-sleep base cap | RETIRED | Second windows or a separate page; recording/arc-sleep mock surfaces deferred |
+| advanced overlay | RETIRED | Second window; the mock hub is native (default off, inert hotkey, isolated root) but has no CDP variant |
 | off-grid frequency / frozen temp / no power meter | RETIRED | Env overlays; deferred |
 | theme variants (`RID_MOCK_THEME`) | RETIRED | The dashboard suite keeps only the boot-theme contract |
 | close-to-tray real close probe | RETIRED | Closes the app; no main-process visibility over CDP |
@@ -140,19 +140,49 @@ stop counter, window-op counters, open-external counter, hotkey probe,
 `backend.injectFail` fault injection. CDP exposes the renderer, not the host
 process, so these cannot be ported without a host-side test seam.
 
+## Mock coverage gaps
+
+The CDP driver runs the native `--mock` host, which serves the core
+store/read/telemetry channels and fails closed for unserved channels. Surfaces
+the CDP suites cannot exercise in mock mode:
+
+- Recording media and editor (`recording-*` engine/settings/editor/clip
+  playback) - the native recording hub is disabled in mock.
+- `profiles-settings-save`, `startup-get`/`startup-set`, overlay layout
+  channels, `stream-*`, Intel driver channels, postprocess/Arc Super
+  Resolution, RGB writes, and tweaks apply (`registry-apply`) - all fail
+  closed in mock.
+- Live hardware behavior: no live Sysman/IGCL/GPU probes or writes, no
+  multi-featureset relaunch matrix, no second-window/tray flows in the CDP
+  suites (including the supported advanced-overlay panel), and no main-process
+  counters (tray rebuilds, FPS-poll stop, window-op counters, open-external,
+  hotkeys, cache-restart, sysman calls, `backend.injectFail`).
+- Mock-specific renderer proof only: `recovered-retest` and the `auto-*`
+  suites instrument the bridge with sentinels and do not prove native
+  admission, hardware safety, or host single-use offers.
+
+Supported in mock but not yet covered by a CDP suite: the native
+advanced-overlay hub now owns `advanced-overlay:get-state/toggle/close` and the
+`advanced-overlay:settings` event target in `--mock` as well. Mock starts with
+the master switch off (`profiles-settings-save` fails closed), uses an inert
+hotkey callback (`hotkeyRegistered: false`), requires the isolated
+`ARC_POWER_TAURI_MOCK_ROOT` with `APPDATA` and the settings store under that
+root for panel window creation, and destroys any live panel on shutdown. A
+second-window CDP suite remains absent.
+
 ## Honest coverage loss
 
-- The legacy driver's 335 steps are not ported one-to-one: 22 CDP steps cover
-  the four agreed surfaces. Deep visual geometry pins, per-variant fixtures,
-  and multi-window flows are gone.
+- The legacy driver's 335 steps are not ported one-to-one: 22 default CDP
+  steps cover the four agreed surfaces. Deep visual geometry pins, per-variant
+  fixtures, and multi-window flows are gone.
 - `summary.json` records SKIPs separately from passes. On the debug host used
   during S4, the native mock delivered no telemetry samples (pulse and readout
   values stayed `-`), and profile activation answered "Profile activation not
   updated" in mock mode. Those pins are skipped, not claimed as passing.
 - `--seed` writes `%APPDATA%\ArcPower\settings.json` inside the isolated mock
-  root before launch, but the mock compatibility session may re-seed waiver
-  and theme state deterministically. Suites therefore adapt to the observed
-  state instead of depending on a seed.
+  root before launch, but the native mock may deterministically seed waiver
+  and theme state. Suites therefore adapt to the observed state instead of
+  depending on a seed.
 - Screen size is forced to 1280x820 only around the evidence screenshot; DOM
   assertions run at the host's real window size.
 
