@@ -672,6 +672,8 @@ export interface AutoOcFacts {
   fanMode: string | null;
   activeProfile: boolean;
   arcSleepActive: boolean;
+  /** Arc Sleep reported its controller `error` status: use its own refusal. */
+  arcSleepError?: boolean;
   stabilityRunning: boolean;
   /** Optional capability rows for the preflight checklist. */
   powerLimitSupported?: boolean;
@@ -679,6 +681,69 @@ export interface AutoOcFacts {
 }
 
 export interface AutoOcRefusal { code: string; message: string }
+
+/** Persisted Arc Sleep policy toggles plus the runtime recovery journal. */
+export interface AutoOcArcSleepSettingsLike {
+  arcSleep?: {
+    idleEnabled?: unknown;
+    adaptiveEnabled?: unknown;
+  } | null;
+  /** Present in the profiles-list settings envelope at runtime. */
+  arcSleepJournal?: unknown;
+}
+
+/** The live Arc Sleep snapshot fields Auto Tuning admission needs. */
+export interface AutoOcArcSleepSnapshotLike {
+  policy?: 'idle' | 'adaptive' | null;
+  status?: string | null;
+}
+
+export interface AutoOcArcSleepGate {
+  /**
+   * Some Arc Sleep policy is enabled (even while temporarily released), the
+   * controller is recovering or holding the cap, or a persisted Arc Sleep
+   * journal is present.
+   */
+  active: boolean;
+  /** The live snapshot reports the controller's `error` status. */
+  error: boolean;
+}
+
+/**
+ * The ONE Arc Sleep admission gate for Auto Tuning.
+ *
+ * Auto Tuning is blocked while ANY Arc Sleep policy is enabled (Idle or
+ * Adaptive, even if the controller has temporarily released the cap), while
+ * recovery/external-change owns the limiter, or while a persisted Arc Sleep
+ * journal is present. The snapshot's `error` status is returned separately so
+ * admission can refuse clearly instead of treating it as a missing preflight
+ * read. Persisted policy toggles are checked as well as the live `policy`
+ * field: the live field is null whenever a policy is between triggers.
+ */
+export function autoOcArcSleepGate(input: {
+  snapshot?: AutoOcArcSleepSnapshotLike | null;
+  settings?: AutoOcArcSleepSettingsLike | null;
+} = {}): AutoOcArcSleepGate {
+  const snapshot = input.snapshot ?? null;
+  const arcSleep = input.settings?.arcSleep ?? null;
+  const journal = input.settings?.arcSleepJournal;
+  const policyEnabled = arcSleep?.idleEnabled === true
+    || arcSleep?.adaptiveEnabled === true
+    || snapshot?.policy === 'idle'
+    || snapshot?.policy === 'adaptive'
+    || snapshot?.status === 'idle'
+    || snapshot?.status === 'adaptive';
+  const journalPresent = journal !== undefined && journal !== null;
+  const recovering = snapshot?.status === 'recovery-pending' || snapshot?.status === 'external-change';
+  return {
+    active: policyEnabled || journalPresent || recovering,
+    error: snapshot?.status === 'error',
+  };
+}
+
+/** Clear refusal copy when Arc Sleep reports its controller `error` status. */
+export const AUTO_OC_ARC_SLEEP_ERROR_MESSAGE =
+  'Arc Sleep reported an error. Resolve it on the Arc Sleep page before running Auto Tuning.';
 
 /** Read the complete post-consent inputs without using cached fallbacks. */
 export async function readAutoOcFreshInputs(api: Pick<ArcPowerApi,
@@ -695,7 +760,7 @@ export async function readAutoOcFreshInputs(api: Pick<ArcPowerApi,
     throw new Error('Required Auto Tuning preflight data is unavailable.');
   }
   if (!['disabled', 'ready', 'idle', 'adaptive', 'rtss-unavailable', 'limiter-unavailable',
-    'igcl-static-only', 'elevation-required', 'external-change', 'recovery-pending'].includes(arcSleep.status)
+    'igcl-static-only', 'elevation-required', 'external-change', 'recovery-pending', 'error'].includes(arcSleep.status)
     || ![null, 'idle', 'adaptive'].includes(arcSleep.policy)
     || (stability !== null && !['running', 'completed', 'aborted'].includes(stability.state))) {
     throw new Error('Required Auto Tuning preflight status is unavailable.');
@@ -716,6 +781,7 @@ export function autoOcPreflight(facts: AutoOcFacts, preview = false): AutoOcRefu
   if (facts.liveOffsetMhz !== 0) return { code: 'not-stock', message: 'Reset the GPU to stock (0 MHz) first.' };
   if (!preview && facts.fanControl && facts.fanMode !== 'auto') return { code: 'fan-not-auto', message: 'Set the fan to Auto first.' };
   if (facts.activeProfile) return { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  if (facts.arcSleepError === true) return { code: 'arc-sleep-error', message: AUTO_OC_ARC_SLEEP_ERROR_MESSAGE };
   if (facts.arcSleepActive) return { code: 'arc-sleep-active', message: 'Stop Arc Sleep first.' };
   if (facts.stabilityRunning) return { code: 'stability-active', message: 'Wait for the stability test run to finish.' };
   return null;
@@ -767,6 +833,8 @@ export interface AutoOcSharedPreflightInput {
   fanMode: string | null;
   activeProfile: boolean;
   arcSleepActive: boolean;
+  /** Arc Sleep reported its controller `error` status: a clear refusal, never Unknown. */
+  arcSleepError?: boolean;
   stabilityRunning: boolean;
   /** Native gate payload; null when the read is unavailable. */
   gate: { enabled: boolean; elevated: boolean; reason?: string | null } | null;
@@ -831,7 +899,11 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput,
     },
     { id: 'fan-auto', label: 'Fan Auto', state: fanState, optional: input.preview },
     { id: 'no-active-profile', label: 'No active profile', state: input.activeProfile ? 'not-ready' : 'ready' },
-    { id: 'arc-sleep-idle', label: 'Arc Sleep idle', state: input.arcSleepActive ? 'not-ready' : 'ready' },
+    {
+      id: 'arc-sleep-idle',
+      label: input.arcSleepError === true ? 'Arc Sleep error' : 'Arc Sleep idle',
+      state: input.arcSleepActive || input.arcSleepError === true ? 'not-ready' : 'ready',
+    },
     { id: 'stability-idle', label: 'Stability test idle', state: input.stabilityRunning ? 'not-ready' : 'ready' },
     { id: 'elevated-host', label: 'Elevated host', state: gateState(input.gate?.elevated === true), optional: input.preview },
     { id: 'live-gate', label: 'Live gate', state: gateState(input.gate?.enabled === true), optional: input.preview },
@@ -851,6 +923,7 @@ export function evaluateAutoOcSharedPreflight(input: AutoOcSharedPreflightInput,
   else if (coreZero !== true) refusal = { code: 'core-offsets', message: 'Reset both core offsets to zero first.' };
   else if (input.fanControl && input.fanMode !== 'auto' && !input.preview) refusal = { code: 'fan-not-auto', message: 'Set the fan to Auto before the VF scan.' };
   else if (input.activeProfile) refusal = { code: 'manual-profile-active', message: "Deactivate this GPU's saved profile first." };
+  else if (input.arcSleepError === true) refusal = { code: 'arc-sleep-error', message: 'Arc Sleep reported an error. Resolve it on the Arc Sleep page before the VF scan.' };
   else if (input.arcSleepActive) refusal = { code: 'arc-sleep-active', message: 'Stop Arc Sleep before the VF scan.' };
   else if (input.stabilityRunning) refusal = { code: 'stability-active', message: 'Wait for the stability test to finish.' };
   else if (!input.preview && input.gate?.elevated !== true) refusal = { code: 'not-elevated', message: 'VF Auto Tuning needs an elevated Arc Power host.' };

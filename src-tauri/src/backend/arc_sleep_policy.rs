@@ -119,6 +119,13 @@ pub struct ArcSleepStep {
     pub idle_active:bool,pub adaptive_target_fps:Option<u32>,pub observed_fps_adjustment_applied:bool,
 }
 
+/// Advance the policy one supplied sample.
+///
+/// `observedFps`/`observedProcessId` are only a confirmed selected-GPU game
+/// observation: this native host has no per-process selected-GPU proof yet, so
+/// `ArcSleepController` always passes `None` and the policy uses its
+/// sustained-load fallback steps. The pure oracle keeps the confirmed-FPS
+/// fast path for the JS differential fixture.
 pub fn step_arc_sleep_policy(state:&Value,settings:&Value,sample:&Value)->ArcSleepStep {
     let config=normalize_arc_sleep_settings(settings);
     let fallback=serde_json::to_value(create_arc_sleep_policy_state(settings)).expect("finite policy defaults");
@@ -259,6 +266,23 @@ mod tests {
         let rewound=step_arc_sleep_policy(&value(first.state),&settings,&json!({"nowMs":2}));
         assert_eq!(rewound.state.load_unavailable_since_ms,Some(2.0));
         assert_eq!(step_arc_sleep_policy(&value(rewound.state),&settings,&json!({"loadPercent":50})).target_fps,Some(144));
+    }
+
+    #[test]
+    fn sustained_load_fallback_steps_without_confirmed_foreground_fps() {
+        let settings=json!({"adaptiveEnabled":true,"adaptiveMinFps":30,"adaptiveMaxFps":144});
+        let mut state=value(create_arc_sleep_policy_state(&settings));
+        let mut last=None;
+        // High load for three samples without a confirmed foreground FPS
+        // observation: high_step = round((144-30)*0.1) = 11 -> 133.
+        for _ in 0..3 {
+            let step=step_arc_sleep_policy(&state,&settings,&json!({"loadPercent":100,"nowMs":1000}));
+            state=value(&step.state);last=Some(step);
+        }
+        let last=last.unwrap();
+        assert_eq!(last.target_fps,Some(133));
+        assert!(!last.observed_fps_adjustment_applied);
+        assert!(state["observedFpsSamples"].as_array().unwrap().is_empty());
     }
 
     #[test]

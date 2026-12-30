@@ -20,7 +20,7 @@ import { gpuApplyTargetOptions, type ExpectedGpuApplyTarget } from '../pure/gpu-
 import {
   AUTO_OC_CADENCE_MS, AUTO_OC_FINAL_VALIDATION_SEC, AUTO_OC_FREQUENCY_UNAVAILABLE_MESSAGE,
   AUTO_OC_PREVIEW_CLOCK_STEP_MS,
-  autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement,
+  autoOcArcSleepGate, autoOcOffsetStatus, autoOcPreflight, autoOcRecheckAnnouncement,
   autoOcRecoveryRefusal, autoOcRetestPlan, autoOcStageRange, autoOcStageSupported,
   autoOcRowBlocks, autoOcStageUnits, buildAutoOcStagedPlan, composeAutoOcAdmissionRefusal, coreRunStart,
   evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows,
@@ -494,6 +494,7 @@ export function showAutoOcModal(
   let offsetStatus: AutoOcOffsetStatus = 'supported';
   /** The environment the last device read observed (the capability facts). */
   let arcSleepActive = false;
+  let arcSleepError = false;
   let stabilityRunning = false;
   /** Set by close(): an in-flight caps re-read must not paint afterwards. */
   let closed = false;
@@ -1216,6 +1217,7 @@ export function showAutoOcModal(
       fanMode: facts.fanMode,
       activeProfile: facts.activeProfile,
       arcSleepActive: facts.arcSleepActive,
+      arcSleepError: facts.arcSleepError === true,
       stabilityRunning: facts.stabilityRunning,
       gate: gate ? { enabled: gate.enabled === true, elevated: gate.elevated === true, reason: gate.reason ?? null } : null,
       preview,
@@ -1289,6 +1291,7 @@ export function showAutoOcModal(
       fanMode: state?.fanMode ?? null,
       activeProfile: activeProfileId !== null,
       arcSleepActive,
+      arcSleepError,
       stabilityRunning,
       powerLimitSupported: autoOcStageSupported(caps, 'pl'),
       voltageSupported: autoOcStageSupported(caps, 'voltage'),
@@ -1492,7 +1495,9 @@ export function showAutoOcModal(
         ]);
       gate = gateResult;
       preview = health?.backend === 'mock' || gateResult.preview === true;
-      arcSleepActive = arcSleep?.policy === 'adaptive' || arcSleep?.status === 'recovery-pending';
+      const arcSleepGate = autoOcArcSleepGate({ snapshot: arcSleep, settings: profiles?.settings });
+      arcSleepActive = arcSleepGate.active;
+      arcSleepError = arcSleepGate.error;
       stabilityRunning = stability?.state === 'running';
       // A retained sweep journal keeps every start blocked across
       // close/reopen — manual header opens included — on either tab. The
@@ -2336,7 +2341,12 @@ export function showAutoOcModal(
           expectedTarget = finalTarget;
           deviceName = freshCaps.deviceName ?? finalDevice.name ?? '';
           gate = finalInputs.gate;
-          arcSleepActive = finalInputs.arcSleep.policy === 'adaptive' || finalInputs.arcSleep.status === 'recovery-pending';
+          const finalArcSleepGate = autoOcArcSleepGate({
+            snapshot: finalInputs.arcSleep,
+            settings: finalInputs.profiles.settings,
+          });
+          arcSleepActive = finalArcSleepGate.active;
+          arcSleepError = finalArcSleepGate.error;
           stabilityRunning = finalInputs.stability?.state === 'running';
           activeProfileId = resolveActiveProfile(finalInputs.profiles.settings, finalInputs.profiles.profiles, deviceKey || null)?.id ?? null;
           pendingJournalForGpu = finalInputs.journal !== null;

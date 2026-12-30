@@ -846,7 +846,22 @@ fn apply(store: &NativeStore, patch: &Value, kind: BuildKind,
 /// `apply`, keeping the post-commit distinction: a startup-registration
 /// failure is reported WITH the settings document that already persisted.
 fn apply_detailed(store: &NativeStore, patch: &Value, kind: BuildKind,
-    mut register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, SettingsSaveError> {
+    register: impl FnMut(bool) -> Result<(), String>) -> Result<Value, SettingsSaveError> {
+    let controller = super::arc_sleep_system::controller();
+    apply_detailed_with_arc_sleep(store, patch, kind, register, |policy| {
+        if let Some(controller) = controller {
+            // The native save is the explicit user action: deliver the
+            // normalized policy directly so same-value saves still reach the
+            // controller's invalid-journal discard, elevation-required retry
+            // and clean re-arm paths without waiting for the next tick.
+            controller.with_transaction(None, |tx| tx.set_settings(policy));
+        }
+    })
+}
+
+fn apply_detailed_with_arc_sleep(store: &NativeStore, patch: &Value, kind: BuildKind,
+    mut register: impl FnMut(bool) -> Result<(), String>,
+    mut sync_arc_sleep: impl FnMut(&Value)) -> Result<Value, SettingsSaveError> {
     let patch = patch.as_object().ok_or_else(|| SettingsSaveError::before_commit(PATCH_ERROR))?;
     // The read also publishes the store cache, exactly like the handler's
     // `store.loadSettings()`; the write below therefore sees the same cache.
@@ -876,14 +891,22 @@ fn apply_detailed(store: &NativeStore, patch: &Value, kind: BuildKind,
     let startup_error = register(wanted).err();
 
     let settings = store.settings_store();
-    let saved = if patch.contains_key("arcSleep") {
+    let has_arc_sleep = patch.contains_key("arcSleep");
+    let saved = if has_arc_sleep {
         // Only this path refreshes the cached policy the Arc Sleep controller
-        // adopts on its next cadence; the generic write cannot replace it.
+        // adopts; the generic write cannot replace it.
         settings.save_settings_with_arc_sleep(&next, &next["arcSleep"])
     } else {
         settings.save_settings(&next)
     };
     saved.map_err(SettingsSaveError::before_commit)?;
+    if has_arc_sleep {
+        // Deliver even an unchanged / same-value policy save to the controller.
+        // The settings write already succeeded, so the controller reads the
+        // persisted document and can discard an invalid journal, retry an
+        // elevation refusal, or adopt a changed policy immediately.
+        sync_arc_sleep(&next["arcSleep"]);
+    }
     if let Some(error) = startup_error {
         if kind != BuildKind::Dev && STARTUP_INTENT_KEYS.iter().any(|key| patch.contains_key(*key)) {
             return Err(SettingsSaveError { message: error, committed: Some(next) });
@@ -2175,5 +2198,199 @@ mod tests {
         assert_eq!(overlay_renderer(&json!("arcpower")).unwrap(), "arcpower");
         assert_eq!(overlay_renderer(&json!("rtss")).unwrap(), "rtss");
         assert!(overlay_renderer(&json!("bogus")).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Native Arc Sleep policy save reaches the controller synchronously
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct RetryIo {
+        state: std::sync::Arc<std::sync::Mutex<super::super::arc_sleep_limiter::RawState>>,
+        fail_elevation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        applies: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RetryIo {
+        fn new(fail_elevation: bool) -> Self {
+            Self {
+                state: std::sync::Arc::new(std::sync::Mutex::new(
+                    super::super::arc_sleep_limiter::RawState { limit: 120, denominator: Some(1), limiter_enabled: true }
+                )),
+                fail_elevation: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(fail_elevation)),
+                applies: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+        fn state(&self) -> super::super::arc_sleep_limiter::RawState { *self.state.lock().unwrap() }
+        fn applies(&self) -> usize { self.applies.load(std::sync::atomic::Ordering::SeqCst) }
+    }
+
+    impl super::super::arc_sleep_limiter::LimiterIo for RetryIo {
+        fn rtss_ownership(&self) -> Value {
+            let state = self.state();
+            let underlay = super::super::arc_sleep_limiter::RawState { limit: 60, denominator: Some(1), limiter_enabled: false };
+            json!({"ok": true, "state": state.json(), "underlay": underlay.json(), "disableState": state.with_enabled(false).json()})
+        }
+        fn rtss_apply(&self, options: &Value) -> Value {
+            self.applies.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_elevation.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({"ok": false, "used": false, "errorCode": "elevation-required", "error": "elevation required"});
+            }
+            if options.get("expectedState").and_then(super::super::arc_sleep_limiter::parse_raw_state)
+                .is_some_and(|expected| expected != self.state()) {
+                return json!({"ok": false, "used": false, "conflict": true, "errorCode": "external-change"});
+            }
+            let limit = options.get("value").and_then(Value::as_i64).unwrap_or(0);
+            let enabled = options.get("enabled") == Some(&Value::Bool(true));
+            let next = super::super::arc_sleep_limiter::RawState { limit, denominator: Some(1), limiter_enabled: enabled };
+            *self.state.lock().unwrap() = next;
+            json!({"ok": true, "used": true, "observedState": next.json()})
+        }
+        fn rtss_restore_state(&self, options: &Value) -> Value {
+            let target = options.get("state").and_then(super::super::arc_sleep_limiter::parse_raw_state).unwrap();
+            *self.state.lock().unwrap() = target;
+            json!({"ok": true, "observedState": target.json()})
+        }
+        fn rtss_restore(&self, _token: &Value) -> Value { json!({"ok": true}) }
+        fn igcl_read(&self, _device_key: Option<&str>) -> Value {
+            json!({"ok": false, "errorCode": "unavailable", "error": "no IGCL in this fake"})
+        }
+        fn igcl_apply(&self, _request: &Value) -> Value {
+            json!({"ok": false, "used": false, "errorCode": "unavailable", "error": "no IGCL in this fake"})
+        }
+    }
+
+    struct PatchSleepStore(std::sync::Arc<NativeStore>);
+
+    impl super::super::arc_sleep_controller::ArcSleepStore for PatchSleepStore {
+        fn load(&self) -> Result<Value, String> { self.0.settings_store().load_settings() }
+        fn load_cached(&self) -> Option<Value> { self.0.settings_store().load_settings_sync().ok().flatten() }
+        fn save(&self, patch: &Value) -> Result<(), String> { self.0.settings_store().save_arc_sleep_state(patch) }
+    }
+
+    struct IdlePolicySampler;
+
+    impl super::super::arc_sleep_controller::PolicySampler for IdlePolicySampler {
+        fn sample(&self) -> super::super::arc_sleep_controller::Sample {
+            super::super::arc_sleep_controller::Sample { idle_ms: Some(120_000.0), ..Default::default() }
+        }
+    }
+
+    struct FixedPolicyClock;
+
+    impl super::super::arc_sleep_controller::Clock for FixedPolicyClock {
+        fn now_ms(&self) -> f64 { 1_000.0 }
+    }
+
+    fn policy_controller(store: &std::sync::Arc<NativeStore>, io: RetryIo) -> std::sync::Arc<super::super::arc_sleep_controller::ArcSleepController> {
+        std::sync::Arc::new(super::super::arc_sleep_controller::ArcSleepController::new(
+            Box::new(io),
+            Box::new(IdlePolicySampler),
+            Box::new(FixedPolicyClock),
+            Box::new(PatchSleepStore(store.clone())),
+        ))
+    }
+
+    #[test]
+    fn same_value_policy_save_reaches_controller_and_discards_invalid_journal() {
+        let policy = json!({
+            "idleEnabled": false, "adaptiveEnabled": false, "idleAfterSeconds": 300, "idleFps": 30,
+            "adaptiveMinFps": 60, "adaptiveMaxFps": 144, "adaptiveTargetLoadPct": 85,
+        });
+        let initial = json!({
+            "schemaVersion": 3,
+            "arcSleep": policy,
+            "arcSleepJournal": {"version": 2},
+            "arcSleepFrameLimitBase": {"enabled": false, "value": 60},
+        });
+        let fixture = Fixture::new(Some(&initial.to_string()), "[]");
+        let store = std::sync::Arc::new(fixture.store("advanced"));
+        let io = RetryIo::new(false);
+        let controller = policy_controller(&store, io.clone());
+        let before_policy = store.settings_store().load_settings().unwrap()["arcSleep"].clone();
+        assert_eq!(before_policy, policy, "the save is a same-value policy patch");
+
+        let mut synced = Vec::new();
+        let mut registration_calls = 0;
+        let saved = apply_detailed_with_arc_sleep(
+            &store, &json!({"arcSleep": policy}), BuildKind::Dev,
+            |_| { registration_calls += 1; Ok(()) },
+            |saved_policy| {
+                synced.push(saved_policy.clone());
+                controller.with_transaction(None, |tx| tx.set_settings(saved_policy));
+            },
+        ).unwrap();
+        assert_eq!(registration_calls, 1);
+        assert_eq!(saved["arcSleep"], before_policy);
+        assert_eq!(synced, vec![before_policy], "native save delivered the unchanged policy to the controller");
+        assert_eq!(store.settings_store().load_settings().unwrap()["arcSleepJournal"], Value::Null,
+            "the controller discarded the unreadable recovery journal on the same-value save");
+        assert_eq!(controller.get_snapshot()["status"], json!("disabled"));
+        assert_eq!(controller.get_snapshot()["journalProtected"], json!(false));
+        assert_eq!(io.applies(), 0);
+    }
+
+    #[test]
+    fn same_value_policy_save_reaches_controller_and_retries_elevation_required() {
+        let policy = json!({
+            "idleEnabled": true, "adaptiveEnabled": false, "idleAfterSeconds": 60, "idleFps": 30,
+            "adaptiveMinFps": 60, "adaptiveMaxFps": 144, "adaptiveTargetLoadPct": 85,
+        });
+        let initial = json!({
+            "schemaVersion": 3,
+            "arcSleep": policy,
+            "arcSleepFrameLimitBase": {"enabled": false, "value": 60},
+        });
+        let fixture = Fixture::new(Some(&initial.to_string()), "[]");
+        let store = std::sync::Arc::new(fixture.store("advanced"));
+        let io = RetryIo::new(true);
+        let controller = policy_controller(&store, io.clone());
+        controller.start();
+        assert_eq!(controller.get_snapshot()["status"], json!("elevation-required"));
+        assert_eq!(io.applies(), 1);
+        io.fail_elevation.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let before_policy = store.settings_store().load_settings().unwrap()["arcSleep"].clone();
+        assert_eq!(before_policy, policy, "the retry save is the same policy value");
+        let mut synced = Vec::new();
+        apply_detailed_with_arc_sleep(
+            &store, &json!({"arcSleep": policy}), BuildKind::Dev, |_| Ok(()),
+            |saved_policy| {
+                synced.push(saved_policy.clone());
+                controller.with_transaction(None, |tx| tx.set_settings(saved_policy));
+            },
+        ).unwrap();
+        assert_eq!(synced, vec![before_policy], "unchanged save reaches set_settings synchronously");
+        assert_eq!(controller.get_snapshot()["status"], json!("idle"), "elevation refusal retried on save");
+        assert_eq!(io.applies(), 2);
+        assert_eq!(io.state().limit, 30, "the idle cap was applied after the retry");
+    }
+
+    #[test]
+    fn non_arc_sleep_policy_save_does_not_notify_the_controller() {
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"theme":"classic"}"#), "[]");
+        let store = fixture.store("advanced");
+        let mut calls = 0;
+        apply_detailed_with_arc_sleep(
+            &store, &json!({"theme": "dark"}), BuildKind::Dev, |_| Ok(()),
+            |_| calls += 1,
+        ).unwrap();
+        assert_eq!(calls, 0, "only Arc Sleep policy saves invoke the controller");
+    }
+
+    #[test]
+    fn changed_policy_save_notifies_controller_with_the_normalized_policy() {
+        let fixture = Fixture::new(Some(r#"{"schemaVersion":3,"arcSleep":{"idleEnabled":false}}"#), "[]");
+        let store = fixture.store("advanced");
+        let mut synced = Vec::new();
+        apply_detailed_with_arc_sleep(
+            &store, &json!({"arcSleep": {"idleEnabled": true, "idleAfterSeconds": 900}}), BuildKind::Dev,
+            |_| Ok(()),
+            |saved_policy| synced.push(saved_policy.clone()),
+        ).unwrap();
+        assert_eq!(synced.len(), 1, "changed policy save notifies the controller synchronously");
+        assert_eq!(synced[0]["idleEnabled"], json!(true));
+        assert_eq!(synced[0]["idleAfterSeconds"], json!(900));
+        assert_eq!(synced[0]["idleFps"], json!(30), "the controller receives the normalized policy");
     }
 }

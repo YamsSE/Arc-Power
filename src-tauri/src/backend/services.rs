@@ -826,7 +826,14 @@ fn invoke_inner<'a>(
             let rows = devices.as_array().map(Vec::as_slice).unwrap_or(&[]);
             if rows.is_empty() { None } else {
                 Some(super::settings_patch::with_save_queue(|| {
-                    match super::device_selection::device_set_or_none(context.store, rows, args) {
+                    let result = super::device_selection::device_set_or_none(context.store, rows, args);
+                    if result.as_ref().is_some_and(|reply| reply.is_ok()) {
+                        // The selected (deviceId, deviceKey) pair is the Arc
+                        // Sleep routing/cache identity; a selection write
+                        // invalidates the cached target/session immediately.
+                        super::graphics::invalidate_arc_sleep_caches();
+                    }
+                    match result {
                         Some(result) => result.and_then(|value| encode_json(&value)),
                         None => Err("device-set: inventory is unavailable".into()),
                     }
@@ -2365,7 +2372,9 @@ fn invoke_inner<'a>(
         // `arc-sleep-base-cap-get` is the Arc Sleep panel's fast, independent
         // Base FPS Cap read. The native controller owns the limiter in this
         // host; `graphics::base_cap_get` answers from it (RTSS-only when the
-        // controller owns RTSS) and runs inside the controller transaction.
+        // controller owns RTSS, IGCL-only and device-scoped when it owns IGCL)
+        // and runs inside the controller transaction with a forced cheap
+        // provider probe for the page-open/base check.
         "arc-sleep-base-cap-get" if graphics_native_available(context.mock_mode, process_is_elevated()) => {
             let (device_id, key) = match graphics_args(channel, args) {
                 Ok(parsed) => parsed,
@@ -2377,17 +2386,29 @@ fn invoke_inner<'a>(
                 Err(error) => Some(Err(error)),
             }
         }
-        // In-memory controller snapshot. Only a host that actually installed the
-        // native controller answers here; in mock, unelevated or failed-install
-        // runs the arm is absent so Electron's controller - which is started in
-        // exactly those cases - keeps owning Arc Sleep.
+        // Unelevated native runs get an explicit error response instead of a
+        // fail-closed/delegated channel: the Base Cap needs the elevated host's
+        // limiter ownership, so the UI shows the actionable elevation message.
+        "arc-sleep-base-cap-get" if !context.mock_mode && !process_is_elevated() => Some((|| {
+            let (device_id, key) = graphics_args(channel, args)?;
+            let _ = (device_id, key);
+            Err(super::arc_sleep_controller::ELEVATION_REQUIRED_MESSAGE.to_owned())
+        })()),
+        // Live in-memory controller snapshot, refreshed with a cheap forced
+        // provider/selection probe for the page open. Mock runs are served by
+        // the native mock first; unelevated runs get the explicit
+        // elevation-required snapshot below instead of a failed-closed channel.
         "arc-sleep-state-get" if super::arc_sleep_system::controller().is_some() => Some((|| {
             no_payload_exact(channel, args)?;
             let snapshot = match super::arc_sleep_system::controller() {
-                Some(controller) => controller.get_snapshot(),
+                Some(controller) => controller.refresh_for_inspection(),
                 None => super::arc_sleep_controller::unavailable_snapshot(),
             };
             encode_json(&snapshot)
+        })()),
+        "arc-sleep-state-get" if !context.mock_mode && !process_is_elevated() => Some((|| {
+            no_payload_exact(channel, args)?;
+            encode_json(&super::arc_sleep_controller::elevation_required_snapshot())
         })()),
         "vendor-info:get" if !context.mock_mode => Some((|| {
             let items = args_array(channel, args)?;
@@ -13795,8 +13816,20 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let apply = encode_json(&json!([0, {"flipMode": "vsync-on"}])).unwrap();
         assert!(invoke("graphics:get", &get, mock).expect("mock owns graphics reads").is_ok());
         assert!(invoke("graphics:apply", &apply, mock).expect("mock mode claims the channel").is_err());
-        // The Arc Sleep Base FPS Cap read rides the same guard and gate.
-        assert!(invoke("arc-sleep-base-cap-get", &get, mock).expect("mock mode claims the channel").is_err());
+        // The native mock serves a coherent Base Cap state on the mock
+        // graphics fixture; unelevated/real runs get an explicit unavailable
+        // shape instead of a failed-closed channel.
+        let base_cap = invoke("arc-sleep-base-cap-get", &get, mock).expect("mock mode claims the channel").unwrap();
+        let base_cap = crate::backend::wire::decode(&base_cap).unwrap().into_json().unwrap();
+        assert_eq!(base_cap["supported"]["frameLimit"], json!(true));
+        assert_eq!(base_cap["values"]["frameLimit"], json!({"enabled": false, "value": 60}));
+        if !process_is_elevated() {
+            let real = ServiceContext { build_kind: BuildKind::Dev, mock_mode: false, store: &store };
+            let error = invoke("arc-sleep-base-cap-get", &get, real)
+                .expect("unelevated host claims the Base Cap channel")
+                .expect_err("unelevated Base Cap returns an actionable error");
+            assert_eq!(error, crate::backend::arc_sleep_controller::ELEVATION_REQUIRED_MESSAGE);
+        }
         // Delegation must not create or touch any durable state.
         assert!(!root.join("settings.json").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -13806,17 +13839,33 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
     fn arc_sleep_mock_idle_and_nonmock_without_controller() {
         let (root, store) = fixture();
         let empty = encode_json(&json!([])).unwrap();
-        // The isolated native mock explicitly reports a disabled policy.
+        // The isolated native mock explicitly reports a coherent disabled
+        // snapshot (including diagnostics and additive policy/pause fields).
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         let reply = invoke("arc-sleep-state-get", &empty, mock).expect("mock mode claims the channel").unwrap();
-        assert_eq!(crate::backend::wire::decode(&reply).unwrap().into_json().unwrap()["status"], "disabled");
+        let snapshot = crate::backend::wire::decode(&reply).unwrap().into_json().unwrap();
+        assert_eq!(snapshot["status"], "disabled");
+        assert_eq!(snapshot["activeLimiter"], Value::Null);
+        assert_eq!(snapshot["limiterPaused"], json!(false));
+        assert_eq!(snapshot["diagnostics"]["fpsStatus"], "disabled");
         let status = invoke("stability-run-status", &empty, mock).expect("mock mode claims the channel").unwrap();
         assert_eq!(crate::backend::wire::decode(&status).unwrap().into_json().unwrap(), Value::Null);
         let invalid = encode_json(&json!([42])).unwrap();
         assert!(invoke("stability-run-status", &invalid, mock).expect("mock mode claims the channel").is_err());
-        // Lib tests never install the process-wide controller, so the non-mock
-        // native arm must stay absent rather than fabricating a live snapshot.
-        assert!(invoke("arc-sleep-state-get", &empty, context(&store)).is_none());
+        // Lib tests never install the process-wide controller. An unelevated
+        // native host serves the explicit elevation-required snapshot; an
+        // elevated host without a controller still stays absent rather than
+        // fabricating a live snapshot.
+        let real = ServiceContext { build_kind: BuildKind::Dev, mock_mode: false, store: &store };
+        if !process_is_elevated() {
+            let reply = invoke("arc-sleep-state-get", &empty, real).expect("unelevated host serves the snapshot").unwrap();
+            let snapshot = crate::backend::wire::decode(&reply).unwrap().into_json().unwrap();
+            assert_eq!(snapshot["status"], json!("elevation-required"));
+            assert_eq!(snapshot["message"], json!(crate::backend::arc_sleep_controller::ELEVATION_REQUIRED_MESSAGE));
+            assert_eq!(snapshot["idleEnabled"], json!(false));
+        } else {
+            assert!(invoke("arc-sleep-state-get", &empty, real).is_none());
+        }
         // The documented fallback shape still exists for the defensive path.
         assert_eq!(
             crate::backend::arc_sleep_controller::unavailable_snapshot()["status"],

@@ -134,9 +134,12 @@ fn hotkey(value: Option<&Value>, fallback: &str, overlay: bool, insensitive: boo
     json!(valid.unwrap_or(fallback))
 }
 fn arc_sleep(value: Option<&Value>) -> Value {
+    // Bounds/defaults match `arc_sleep_policy::normalize_arc_sleep_settings`
+    // (and src/main/arc-sleep-policy.js): adaptiveMinFps 30..240,
+    // adaptiveMaxFps 31..500, defaults 60/144.
     let get = |key| value.and_then(Value::as_object).and_then(|v| v.get(key));
-    let min = bounded(get("adaptiveMinFps"), 60.0, 30.0, 1000.0);
-    let max = bounded(get("adaptiveMaxFps"), 144.0, 30.0, 1000.0);
+    let min = bounded(get("adaptiveMinFps"), 60.0, 30.0, 240.0);
+    let max = bounded(get("adaptiveMaxFps"), 144.0, 31.0, 500.0);
     json!({"idleEnabled":true_value(get("idleEnabled")), "adaptiveEnabled":true_value(get("adaptiveEnabled")),
         "idleAfterSeconds":bounded(get("idleAfterSeconds"),300.0,60.0,3600.0) as u64,
         "idleFps":bounded(get("idleFps"),30.0,15.0,120.0) as u64,
@@ -239,6 +242,15 @@ mod tests {
             for (key, value) in fixture["overrides"].as_object().unwrap() {
                 expected.as_object_mut().unwrap().insert(key.clone(), value.clone());
             }
+            // The recorded JS fixtures predate the AS-12 alignment: the legacy
+            // ProfileStore reader clamped adaptiveMinFps/adaptiveMaxFps to
+            // 30..1000 instead of the policy's 30..240 / 31..500. Pin every
+            // other key to the JS differential output and the Arc Sleep object
+            // to the current policy normalizer (the aligned contract).
+            let arc_sleep = fixture["input"].get("arcSleep").unwrap_or(&Value::Null);
+            expected["arcSleep"] = serde_json::to_value(
+                super::super::arc_sleep_policy::normalize_arc_sleep_settings(arc_sleep)
+            ).unwrap();
             let actual = normalize_settings(Some(&fixture["input"]), fixture["mode"].as_str().unwrap());
             assert!(equivalent(&actual, &expected), "fixture {index}: input={} actual={} expected={}", fixture["input"], actual, expected);
         }
@@ -314,5 +326,28 @@ mod tests {
         assert_eq!(canonical["overlayRenderer"], "arcpower");
         let garbage = normalize_settings(Some(&json!({"overlayRenderer": "bogus"})), "stock");
         assert_eq!(garbage["overlayRenderer"], "rtss");
+    }
+
+    #[test]
+    fn arc_sleep_read_normalizer_matches_policy_bounds_defaults_and_reset() {
+        use super::super::arc_sleep_policy::normalize_arc_sleep_settings;
+        let cases = [
+            json!({}),
+            json!({"adaptiveMinFps": 10, "adaptiveMaxFps": 999}),
+            json!({"adaptiveMinFps": 300, "adaptiveMaxFps": 100}),
+            json!({"idleAfterSeconds": 10, "idleFps": 500, "adaptiveTargetLoadPct": 120}),
+            json!({"adaptiveMinFps": "80", "adaptiveMaxFps": 240.4, "adaptiveEnabled": true}),
+        ];
+        for input in cases {
+            let read = normalize_settings(Some(&json!({"arcSleep": input.clone()})), "stock");
+            let policy = serde_json::to_value(normalize_arc_sleep_settings(&input)).unwrap();
+            assert_eq!(read["arcSleep"], policy, "input={input}");
+        }
+        let clamped = normalize_settings(Some(&json!({"arcSleep": {"adaptiveMinFps": 10, "adaptiveMaxFps": 999}})), "stock");
+        assert_eq!(clamped["arcSleep"]["adaptiveMinFps"], json!(30));
+        assert_eq!(clamped["arcSleep"]["adaptiveMaxFps"], json!(500));
+        let reset = normalize_settings(Some(&json!({"arcSleep": {"adaptiveMinFps": 300, "adaptiveMaxFps": 100}})), "stock");
+        assert_eq!(reset["arcSleep"]["adaptiveMinFps"], json!(60));
+        assert_eq!(reset["arcSleep"]["adaptiveMaxFps"], json!(144));
     }
 }

@@ -1311,10 +1311,19 @@ export interface ArcSleepSettings {
   adaptiveTargetLoadPct: number;
 }
 
+/** The limiter route/device protected by a paused Arc Sleep recovery journal. */
+export interface ArcSleepProtectedLimiter {
+  source: 'rtss' | 'igcl';
+  deviceKey: string | null;
+  deviceName: string | null;
+}
+
 /** Read-only Arc Sleep runtime state returned by arcSleepStateGet(). */
 export interface ArcSleepSnapshot {
   rtssAvailable: boolean;
   activeLimiter?: 'rtss' | 'igcl' | null;
+  /** Effective controller route, including a paused/protected journal route. */
+  limiterRoute?: 'rtss' | 'igcl' | null;
   limiterDeviceName?: string | null;
   limiterDeviceKey?: string | null;
   liveAdjustmentSupported?: boolean;
@@ -1328,6 +1337,13 @@ export interface ArcSleepSnapshot {
   policy: 'idle' | 'adaptive' | null;
   status: 'disabled' | 'ready' | 'idle' | 'adaptive' | 'rtss-unavailable' | 'limiter-unavailable' | 'igcl-static-only' | 'elevation-required' | 'external-change' | 'recovery-pending' | 'error';
   message: string | null;
+  /** Additive controller flags: persisted policies, base ownership and pause state. */
+  idleEnabled?: boolean;
+  adaptiveEnabled?: boolean;
+  baseCapEnabled?: boolean;
+  limiterPaused?: boolean;
+  journalProtected?: boolean;
+  protectedLimiter?: ArcSleepProtectedLimiter | null;
   diagnostics?: {
     gpuUtilPct: number | null;
     /** Foreground RTSS FPS observed during high selected-GPU load, even if GPU ownership could not be confirmed. */

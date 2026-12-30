@@ -159,13 +159,20 @@ fn dispatch(cmd: &str, args: &Value, store: &NativeStore) -> Option<MockResult> 
             })))
         })),
         // The isolated native mock cannot start a real Arc Sleep policy or
-        // Stability workload. Report that mock-only idle state explicitly;
-        // never infer live-host idleness from a failed read.
+        // Stability workload. Report that mock-only idle state with the full
+        // snapshot shape (including additive policy/pause fields); never infer
+        // live-host idleness from a failed read.
         "arc-sleep-state-get" => Some((|| {
             no_payload(cmd, args)?;
             Ok(MockReply::json(json!({
-                "rtssAvailable": false, "baseCapFps": null, "baseFrameLimit": null,
-                "effectiveCapFps": null, "policy": null, "status": "disabled", "message": null
+                "rtssAvailable": false, "activeLimiter": null, "limiterRoute": null,
+                "limiterDeviceName": null, "limiterDeviceKey": null,
+                "liveAdjustmentSupported": false, "frameLimitEffectiveNow": false,
+                "baseCapFps": null, "baseFrameLimit": null, "currentFrameLimitFps": null,
+                "effectiveCapFps": null, "policy": null, "status": "disabled", "message": null,
+                "idleEnabled": false, "adaptiveEnabled": false, "baseCapEnabled": false,
+                "limiterPaused": false, "journalProtected": false, "protectedLimiter": null,
+                "diagnostics": {"gpuUtilPct": null, "reportedFps": null, "fpsStatus": "disabled", "fastAdjustmentApplied": false}
             })))
         })()),
         "stability-run-status" => Some((|| {
@@ -191,6 +198,22 @@ fn dispatch(cmd: &str, args: &Value, store: &NativeStore) -> Option<MockResult> 
         "waiver-accept" => Some(waiver_accept(cmd, args, store)),
         "graphics:get" => Some(with_session(store, |session| {
             device_id_arg(cmd, args)?;
+            Ok(MockReply::json(graphics_state(session)))
+        })),
+        // Mock Base Cap reads stay coherent with the mock Graphics state
+        // instead of failing as an unserved mock channel.
+        "arc-sleep-base-cap-get" => Some(with_session(store, |session| {
+            let items = wire_args(args)?;
+            if items.is_empty() || items.len() > 2 { return Err(format!("{cmd}: expects a device id and optional expected device key")); }
+            match &items[0] {
+                WireValue::Number(number) if number.as_u64().is_some() => {}
+                _ => return Err(format!("{cmd}: invalid device id")),
+            }
+            match items.get(1) {
+                None | Some(WireValue::Undefined) => {}
+                Some(WireValue::String(key)) if !key.trim().is_empty() => {}
+                Some(_) => return Err("invalid GPU target: expected device key must be a nonempty string".into()),
+            }
             Ok(MockReply::json(graphics_state(session)))
         })),
         "display:get" => Some(with_session(store, |session| {

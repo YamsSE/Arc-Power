@@ -4777,6 +4777,8 @@ input[type="number"] {
 .arc-sleep-summary strong { font-size: 21px; font-variant-numeric: tabular-nums; }
 .arc-sleep-status { font-size: 13px; margin: 14px 0 0; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.07); color: var(--text-muted); }
 .arc-sleep-diagnostics { font-size: 13px; margin: 6px 0 0; color: var(--text-secondary); }
+.arc-sleep-runtime-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.arc-sleep-runtime-actions[hidden] { display: none; }
 /* Start-align grid items so a collapsed Idle Cap / Load Adaptive panel keeps
    its header height instead of stretching to an expanded sibling's row. */
 .arc-sleep-panels { display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 14px; }

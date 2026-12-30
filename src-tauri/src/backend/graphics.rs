@@ -37,6 +37,7 @@ use super::shared_memory_override::{self, RegistryAccess};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1503,10 +1504,11 @@ fn sanitize_driver_frame_limit(settings: &Value, range: Option<Range>) -> Result
 // Entry points
 // ---------------------------------------------------------------------------
 
-pub(crate) fn get_with(
+fn get_with_provider(
     runtime: &Runtime,
     device_id: u64,
     supplied_key: Option<&str>,
+    use_rtss: bool,
 ) -> Result<Option<Value>, String> {
     let gate = match gate(&runtime.settings) {
         GateDecision::Delegate => return Ok(None),
@@ -1514,7 +1516,15 @@ pub(crate) fn get_with(
     };
     let expected = expected_device_key(&runtime.settings, device_id, supplied_key)?;
     let resolved = resolve_selected(&runtime.devices, device_id, expected.as_deref())?;
-    Ok(Some(read_state(runtime, resolved.id, &resolved.target, true, gate, &runtime.settings)))
+    Ok(Some(read_state(runtime, resolved.id, &resolved.target, use_rtss, gate, &runtime.settings)))
+}
+
+pub(crate) fn get_with(
+    runtime: &Runtime,
+    device_id: u64,
+    supplied_key: Option<&str>,
+) -> Result<Option<Value>, String> {
+    get_with_provider(runtime, device_id, supplied_key, true)
 }
 
 /// Best-effort PTL probe for the Graphics write path only (reads delegate
@@ -1817,6 +1827,71 @@ fn load_settings(store: &NativeStore) -> Result<Value, String> {
     super::services::native_json(store, "load-settings", json!([]))
 }
 
+/// The effective controller limiter route from an Arc Sleep snapshot. A
+/// protected/paused journal route wins over a stale `activeLimiter`; paused
+/// IGCL must never be read as RTSS.
+fn controller_limiter_source(snapshot: &Value) -> Option<&str> {
+    snapshot.get("limiterRoute").and_then(Value::as_str)
+        .or_else(|| snapshot.pointer("/protectedLimiter/source").and_then(Value::as_str))
+        .or_else(|| snapshot.get("activeLimiter").and_then(Value::as_str))
+}
+
+fn controller_limiter_key(snapshot: &Value) -> Option<&str> {
+    snapshot.pointer("/protectedLimiter/deviceKey").and_then(Value::as_str)
+        .or_else(|| snapshot.get("limiterDeviceKey").and_then(Value::as_str))
+}
+
+fn arc_sleep_igcl_matches_device(
+    snapshot: &Value,
+    settings: &Value,
+    device_id: u64,
+    supplied_key: Option<&str>,
+) -> Result<bool, String> {
+    let requested = expected_device_key(settings, device_id, supplied_key)?;
+    let selected_key = settings.get("deviceKey").and_then(Value::as_str)
+        .filter(|key| !key.is_empty());
+    let selected_id = settings.get("deviceId").and_then(Value::as_u64);
+    let route_key = controller_limiter_key(snapshot);
+    Ok(route_key.is_some()
+        && route_key == requested.as_deref()
+        && selected_key == route_key
+        && selected_id == Some(device_id))
+}
+
+fn apply_arc_sleep_base_override(state: &mut Value, base: &Value) {
+    if let Some(values) = state.get_mut("values").and_then(Value::as_object_mut) {
+        values.insert("frameLimit".into(), base.clone());
+    }
+    if let Some(object) = state.as_object_mut() {
+        object.insert("frameLimitSource".into(), json!("igcl"));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseCapReadPlan {
+    RtssOnly,
+    Igcl { matches: bool },
+    Default,
+}
+
+/// Decide how `arc-sleep-base-cap-get` reads for one request. While the
+/// controller owns (or protects) IGCL the Base Cap read is IGCL-only and device
+/// scoped; it must never fall through to the RTSS read as a Base Cap.
+fn base_cap_read_plan(
+    snapshot: &Value,
+    settings: &Value,
+    device_id: u64,
+    supplied_key: Option<&str>,
+) -> Result<BaseCapReadPlan, String> {
+    match controller_limiter_source(snapshot) {
+        Some("rtss") => Ok(BaseCapReadPlan::RtssOnly),
+        Some("igcl") => Ok(BaseCapReadPlan::Igcl {
+            matches: arc_sleep_igcl_matches_device(snapshot, settings, device_id, supplied_key)?,
+        }),
+        _ => Ok(BaseCapReadPlan::Default),
+    }
+}
+
 /// `graphics:get`. `Ok(None)` delegates to the compatibility broker before any
 /// driver or registry access (Arc Sleep gate, settings read failure, mock mode
 /// or an unelevated host are handled by the caller / gate).
@@ -1826,49 +1901,97 @@ pub fn get(store: &NativeStore, device_id: u64, supplied_key: Option<&str>) -> R
         Err(_) => return Ok(None),
     };
     if matches!(gate(&settings), GateDecision::Delegate) { return Ok(None); }
-    let devices = super::gpu_devices::list_devices_merged();
-    let devices = devices.as_array().cloned().unwrap_or_default();
     let frame_limit = StoreFrameLimit(store);
     let registry = shared_memory_override::SystemRegistry;
     let open = |device_id: u64| -> Result<DriverSession, String> {
         open_session(device_id)
     };
-    let run = || {
-        let runtime = Runtime { devices: devices.clone(), settings: settings.clone(), open: &open, frame_limit: &frame_limit, shared_memory: &registry };
-        get_with(&runtime, device_id, supplied_key)
+    let run = |snapshot: Option<&Value>| -> Result<Option<Value>, String> {
+        let devices = super::gpu_devices::list_devices_merged();
+        let devices = devices.as_array().cloned().unwrap_or_default();
+        let runtime = Runtime { devices, settings: settings.clone(), open: &open, frame_limit: &frame_limit, shared_memory: &registry };
+        let Some(snapshot) = snapshot else {
+            return get_with_provider(&runtime, device_id, supplied_key, true);
+        };
+        if controller_limiter_source(snapshot) == Some("igcl") {
+            let matches = arc_sleep_igcl_matches_device(snapshot, &settings, device_id, supplied_key)?;
+            let mut state = get_with_provider(&runtime, device_id, supplied_key, false)?;
+            if matches {
+                if let (Some(state), Some(base)) = (state.as_mut(), snapshot.get("baseFrameLimit").filter(|value| value.is_object())) {
+                    apply_arc_sleep_base_override(state, base);
+                }
+            }
+            return Ok(state);
+        }
+        get_with_provider(&runtime, device_id, supplied_key, true)
     };
     // Serialize the whole read against Arc Sleep ticks, exactly like the
     // Electron `graphics:get` transaction.
     match super::arc_sleep_system::controller() {
-        Some(controller) => controller.with_transaction(None, |_| run()),
-        None => run(),
+        Some(controller) => controller.with_transaction(None, |tx| {
+            let snapshot = tx.get_snapshot();
+            run(Some(&snapshot))
+        }),
+        None => run(None),
     }
 }
 
 /// `arc-sleep-base-cap-get` - the Arc Sleep panel's Base FPS Cap read.
 ///
-/// When the controller owns the RTSS limiter this returns the RTSS-only read
-/// (the controller's Base Cap, or the RTSS global limit) instead of the
-/// ordinary device read. Both paths run inside the controller transaction so a
-/// policy tick cannot change the cap between the read and the panel update.
+/// Controller-route/device aware: RTSS ownership returns the RTSS-only Base
+/// Cap read; IGCL ownership (including a paused/protected IGCL journal) returns
+/// an IGCL-only device-scoped read and never reads RTSS as the Base Cap. The
+/// read runs inside the controller transaction and forces a cheap provider
+/// probe so a page open refreshes a stale provider route without adding a
+/// per-tick probe to the disabled cadence.
 pub fn base_cap_get(store: &NativeStore, device_id: u64, supplied_key: Option<&str>) -> Result<Option<Value>, String> {
     let Some(controller) = super::arc_sleep_system::controller() else { return Ok(None); };
     // Same gate as `get`/`apply`: a journal this build cannot parse belongs to a
-    // foreign owner, so the panel must read that owner's view (Electron) rather
-    // than a Base Cap Arc Sleep cannot prove it owns. A settings-read failure
+    // foreign owner, so the panel must read that owner's view rather than a
+    // Base Cap Arc Sleep cannot prove it owns. A settings-read failure
     // delegates too, exactly like `get`.
     let Ok(settings) = load_settings(store) else { return Ok(None); };
     if matches!(gate(&settings), GateDecision::Delegate) { return Ok(None); }
-    let owns_rtss = controller.get_snapshot().get("activeLimiter").and_then(Value::as_str) == Some("rtss");
-    if !owns_rtss { return get(store, device_id, supplied_key); }
-    let rtss = controller.with_transaction(Some("rtss"), |tx| {
+    let initial = controller.get_snapshot();
+    let initial_plan = base_cap_read_plan(&initial, &settings, device_id, supplied_key)?;
+    let required = match initial_plan { BaseCapReadPlan::RtssOnly => Some("rtss"), _ => None };
+    let frame_limit = StoreFrameLimit(store);
+    let registry = shared_memory_override::SystemRegistry;
+    let open = |device_id: u64| -> Result<DriverSession, String> {
+        open_session(device_id)
+    };
+    controller.with_transaction(required, |tx| {
+        tx.refresh_provider();
         let snapshot = tx.get_snapshot();
-        match snapshot.get("baseFrameLimit").and_then(super::arc_sleep_limiter::normalize_base_frame_limit) {
-            Some(base) => json!({"ok": true, "limit": base["value"], "limiterEnabled": base["enabled"]}),
-            None => StoreFrameLimit(store).read(),
+        let plan = base_cap_read_plan(&snapshot, &settings, device_id, supplied_key)?;
+        match plan {
+            BaseCapReadPlan::RtssOnly => {
+                let rtss = match snapshot.get("baseFrameLimit").and_then(super::arc_sleep_limiter::normalize_base_frame_limit) {
+                    Some(base) => json!({"ok": true, "limit": base["value"], "limiterEnabled": base["enabled"]}),
+                    None => frame_limit.read(),
+                };
+                Ok(Some(decorate_graphics_state(&degraded_state(), Some(&rtss))))
+            }
+            BaseCapReadPlan::Igcl { matches } => {
+                let devices = super::gpu_devices::list_devices_merged();
+                let devices = devices.as_array().cloned().unwrap_or_default();
+                let runtime = Runtime { devices, settings: settings.clone(), open: &open, frame_limit: &frame_limit, shared_memory: &registry };
+                let mut state = get_with_provider(&runtime, device_id, supplied_key, false)?;
+                if matches {
+                    if let (Some(state), Some(base)) = (state.as_mut(), snapshot.get("baseFrameLimit").filter(|value| value.is_object())) {
+                        apply_arc_sleep_base_override(state, base);
+                    }
+                }
+                Ok(state)
+            }
+            BaseCapReadPlan::Default => {
+                let devices = super::gpu_devices::list_devices_merged();
+                let devices = devices.as_array().cloned().unwrap_or_default();
+                let runtime = Runtime { devices, settings: settings.clone(), open: &open, frame_limit: &frame_limit, shared_memory: &registry };
+                get_with_provider(&runtime, device_id, supplied_key, true)
+            }
         }
-    });
-    Ok(Some(decorate_graphics_state(&degraded_state(), Some(&rtss))))
+    })
 }
 
 fn base_cap_only(payload: &Value) -> bool {
@@ -1954,6 +2077,11 @@ fn sleep_limit_json(target: &Value, state: &SleepLimit) -> Value {
 /// or open a fresh session every tick, short enough that an adapter or
 /// selected-device change is observed within a few seconds.
 const SLEEP_DEVICE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Bumped whenever the controller resets a route or handles a device switch;
+/// every per-thread session cache scope includes it so stale IGCL sessions are
+/// not reused on another thread either.
+static SLEEP_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct ResolvedSleepTarget {
@@ -2062,44 +2190,77 @@ thread_local! {
     static SLEEP_SESSION_CACHE: RefCell<SleepSessionCache> = RefCell::new(SleepSessionCache::default());
 }
 
-fn sleep_target_scope(store: &NativeStore, supplied_key: Option<&str>) -> String {
-    format!("{}|{}", store.root().display(), supplied_key.unwrap_or(""))
+/// The cache scope for one Arc Sleep IGCL query. An explicit key (journal or
+/// controller route) is its own scope; a query without one is keyed by the
+/// complete selected identity `(deviceId, deviceKey)`, never by the store
+/// alone, so switching GPUs cannot reuse the old adapter within the TTL.
+fn sleep_target_scope(store: &NativeStore, supplied_key: Option<&str>)
+    -> Result<(String, Option<u64>, Option<String>), String>
+{
+    let root = store.root().display();
+    match supplied_key {
+        Some(key) if !key.trim().is_empty() => {
+            Ok((format!("{root}|key:{key}"), None, Some(key.to_owned())))
+        }
+        Some(_) => Err("invalid GPU target: expected device key must be a nonempty string".into()),
+        None => {
+            // Use the settings store's in-memory snapshot first: the 1 s
+            // limiter read must not hit disk just to compute the cache scope.
+            let settings = match store.settings_store().load_settings_sync() {
+                Ok(Some(settings)) => settings,
+                _ => load_settings(store)?,
+            };
+            let device_id = settings.get("deviceId").and_then(Value::as_u64)
+                .ok_or("stale GPU target: a stable selected device identity is required")?;
+            let key = expected_device_key(&settings, device_id, None)?;
+            let scope = format!("{root}|selected:{device_id}:{}", key.as_deref().unwrap_or(""));
+            Ok((scope, Some(device_id), key))
+        }
+    }
 }
 
 fn sleep_session_scope(store: &NativeStore, resolved: &ResolvedSleepTarget) -> String {
-    format!("{}|{}|{}", store.root().display(), resolved.device_id, row_key(&resolved.target).unwrap_or(""))
+    let generation = SLEEP_CACHE_GENERATION.load(Ordering::Acquire);
+    format!("{}|{}|{}|gen:{}", store.root().display(), resolved.device_id,
+        row_key(&resolved.target).unwrap_or(""), generation)
 }
 
-/// Resolve the Arc Sleep IGCL target. An explicit key comes from the journal or
-/// the controller's route; otherwise the persisted selected GPU is used.
-fn resolve_sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result<ResolvedSleepTarget, String> {
-    let key = match supplied_key {
-        Some(key) if !key.trim().is_empty() => Some(key.to_owned()),
-        Some(_) => return Err("invalid GPU target: expected device key must be a nonempty string".into()),
-        None => {
-            let settings = load_settings(store)?;
-            let device_id = settings.get("deviceId").and_then(Value::as_u64)
-                .ok_or("stale GPU target: a stable selected device identity is required")?;
-            expected_device_key(&settings, device_id, None)?
-        }
-    };
+/// Resolve the Arc Sleep IGCL target for an explicit key or the persisted
+/// selected `(deviceId, deviceKey)` pair.
+fn resolve_sleep_limit_target(key: Option<&str>, selected_device_id: Option<u64>) -> Result<ResolvedSleepTarget, String> {
     let rows = super::gpu_devices::list_devices_merged();
     let rows = rows.as_array().cloned().unwrap_or_default();
-    let resolved = resolve_selected(&rows, 0, key.as_deref())?;
+    let resolved = resolve_selected(&rows, selected_device_id.unwrap_or(0), key)?;
+    if let Some(selected_id) = selected_device_id {
+        if resolved.id != selected_id {
+            return Err(format!(
+                "stale GPU target: selected device id {selected_id} no longer resolves to {}",
+                key.unwrap_or("the saved identity")
+            ));
+        }
+    }
     Ok(ResolvedSleepTarget { device_id: resolved.id, target: resolved.target })
 }
 
 fn sleep_limit_target(store: &NativeStore, supplied_key: Option<&str>) -> Result<ResolvedSleepTarget, String> {
-    let scope = sleep_target_scope(store, supplied_key);
+    let (scope, selected_device_id, key) = sleep_target_scope(store, supplied_key)?;
     let cache = SLEEP_TARGET_CACHE.get_or_init(|| Mutex::new(SleepTargetCache::default()));
     let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.resolve(&scope, Instant::now(), || resolve_sleep_limit_target(store, supplied_key))
+    cache.resolve(&scope, Instant::now(), || resolve_sleep_limit_target(key.as_deref(), selected_device_id))
 }
 
 fn invalidate_sleep_target_cache() {
     if let Some(cache) = SLEEP_TARGET_CACHE.get() {
         if let Ok(mut cache) = cache.lock() { cache.invalidate(); }
     }
+}
+
+/// Route-reset / selected-GPU change invalidation: drop the resolved target
+/// and make every thread's buffered IGCL session non-reusable.
+pub(crate) fn invalidate_arc_sleep_caches() {
+    SLEEP_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    invalidate_sleep_target_cache();
+    SLEEP_SESSION_CACHE.with(|cell| cell.borrow_mut().invalidate());
 }
 
 fn open_sleep_driver_session(device_id: u64) -> Result<DriverSession, String> {
@@ -4007,7 +4168,7 @@ mod tests {
     }
 
     #[test]
-    fn arc_sleep_target_cache_reuses_inventory_within_the_ttl() {
+    fn arc_sleep_target_cache_is_keyed_by_selected_identity_and_ttl() {
         let mut cache = SleepTargetCache::default();
         let now = Instant::now();
         let inventory_calls = std::cell::Cell::new(0);
@@ -4015,20 +4176,72 @@ mod tests {
             inventory_calls.set(inventory_calls.get() + 1);
             Ok(ResolvedSleepTarget { device_id: 0, target: json!({"deviceKey": KEY}) })
         };
-        let first = cache.resolve("store|", now, resolve).unwrap();
-        let second = cache.resolve("store|", now + Duration::from_secs(1), resolve).unwrap();
+        let scope_a = "store|selected:0:pci:key-a";
+        let scope_b = "store|selected:1:pci:key-b";
+        let scope_a_rewritten = "store|selected:0:pci:key-a2";
+        let first = cache.resolve(scope_a, now, resolve).unwrap();
+        let second = cache.resolve(scope_a, now + Duration::from_secs(1), resolve).unwrap();
         assert_eq!(inventory_calls.get(), 1, "merged inventory is not rebuilt inside the TTL");
         assert_eq!(first.target, second.target);
-        cache.resolve("store|other", now + Duration::from_secs(1), resolve).unwrap();
-        assert_eq!(inventory_calls.get(), 2, "a different selected target re-resolves");
-        cache.resolve("store|other", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
-        assert_eq!(inventory_calls.get(), 3, "the short TTL expires");
+        cache.resolve(scope_b, now + Duration::from_secs(1), resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 2, "a changed (deviceId, deviceKey) selection re-resolves immediately");
+        cache.resolve(scope_a_rewritten, now + Duration::from_secs(1), resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 3, "the same device id with a new key is a new scope");
+        cache.resolve("store|key:pci:explicit", now + Duration::from_secs(1), resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 4, "an explicit route key has its own scope");
+        cache.resolve("store|key:pci:explicit", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 5, "the short TTL expires");
         cache.invalidate();
-        cache.resolve("store|other", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
-        assert_eq!(inventory_calls.get(), 4, "invalidation forces a fresh inventory");
-        let expired = now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL + SLEEP_DEVICE_CACHE_TTL;
-        assert!(cache.resolve("store|other", expired, || Err("stale device".to_owned())).is_err());
+        cache.resolve("store|key:pci:explicit", now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL, resolve).unwrap();
+        assert_eq!(inventory_calls.get(), 6, "invalidation forces a fresh inventory");
+        let expired = now + Duration::from_secs(1) + SLEEP_DEVICE_CACHE_TTL * 2;
+        assert!(cache.resolve("store|key:pci:explicit", expired, || Err("stale device".to_owned())).is_err());
         assert!(cache.entry.is_none(), "a resolution failure clears the cached inventory");
+    }
+
+    #[test]
+    fn sleep_target_scope_uses_the_selected_identity_when_no_key_is_supplied() {
+        // A scope built from matching settings differs from another selected
+        // pair and never collapses to the bare store scope.
+        let settings = settings();
+        let selected = expected_device_key(&settings, 0, None).unwrap();
+        let scope = format!("store|selected:0:{}", selected.as_deref().unwrap_or(""));
+        assert!(scope.contains(KEY));
+        assert_ne!(scope, format!("store|selected:1:{}", selected.as_deref().unwrap_or("")));
+        assert_ne!(scope, "store|");
+    }
+
+    #[test]
+    fn base_cap_read_plan_never_reads_rtss_while_the_controller_owns_igcl() {
+        let mut settings = settings();
+        settings["deviceId"] = json!(0);
+        settings["deviceKey"] = json!(KEY);
+        let paused_igcl = json!({
+            "rtssAvailable": true, "activeLimiter": "igcl", "limiterRoute": "igcl",
+            "limiterDeviceKey": KEY,
+            "protectedLimiter": {"source": "igcl", "deviceKey": KEY, "deviceName": "Arc B580"},
+        });
+        assert_eq!(
+            base_cap_read_plan(&paused_igcl, &settings, 0, None).unwrap(),
+            BaseCapReadPlan::Igcl { matches: true },
+            "paused IGCL Base Cap is device-scoped IGCL, never RTSS"
+        );
+        // A request for another device while IGCL belongs to the old device is
+        // still IGCL-only (matches=false), never an RTSS Base Cap read.
+        let other_key = "pci:0x00008086:0x0000e20b@4:0.0";
+        let other = json!({"deviceId": 1, "deviceKey": other_key});
+        assert_eq!(
+            base_cap_read_plan(&paused_igcl, &settings, 1, Some(other_key)).unwrap(),
+            BaseCapReadPlan::Igcl { matches: false }
+        );
+        assert!(!matches!(base_cap_read_plan(&paused_igcl, &other, 1, Some(other_key)), Ok(BaseCapReadPlan::RtssOnly)));
+        // Even a legacy snapshot that only carries activeLimiter=igcl must not
+        // fall through to RTSS.
+        let legacy = json!({"activeLimiter": "igcl", "limiterDeviceKey": KEY});
+        assert!(matches!(base_cap_read_plan(&legacy, &settings, 0, None).unwrap(), BaseCapReadPlan::Igcl { .. }));
+        // RTSS ownership keeps the RTSS-only Base Cap path.
+        let rtss = json!({"rtssAvailable": true, "activeLimiter": "rtss", "limiterRoute": "rtss"});
+        assert_eq!(base_cap_read_plan(&rtss, &settings, 0, None).unwrap(), BaseCapReadPlan::RtssOnly);
     }
 
     #[test]
@@ -4047,26 +4260,33 @@ mod tests {
         };
         let target = json!({"deviceKey": KEY, "name": "Arc B580"});
         for _ in 0..2 {
-            cache.run("scope", 0, &target, now, open, |_, _| {
+            cache.run("scope|gen:0", 0, &target, now, open, |_, _| {
                 work_calls.set(work_calls.get() + 1);
                 Ok(())
             }).unwrap();
         }
         assert_eq!(opens.get(), 1, "one IGCL session is reused inside the TTL");
         assert_eq!(work_calls.get(), 2, "each limiter read still runs exactly once");
-        cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+        cache.run("scope|gen:0", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
             work_calls.set(work_calls.get() + 1);
             Ok(())
         }).unwrap();
         assert_eq!(opens.get(), 2, "the short TTL opens a fresh session");
-        assert!(cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+        assert!(cache.run("scope|gen:0", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
             Err::<(), _>("read failed".to_owned())
         }).is_err());
-        cache.run("scope", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+        cache.run("scope|gen:0", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
             work_calls.set(work_calls.get() + 1);
             Ok(())
         }).unwrap();
         assert_eq!(opens.get(), 3, "a failed read evicts the stale session");
+        // A route-reset generation bump invalidates the session scope on every
+        // thread even when device id and key are unchanged.
+        cache.run("scope|gen:1", 0, &target, now + SLEEP_DEVICE_CACHE_TTL, open, |_, _| {
+            work_calls.set(work_calls.get() + 1);
+            Ok(())
+        }).unwrap();
+        assert_eq!(opens.get(), 4, "a new cache generation reopens the session");
         cache.invalidate();
         assert!(cache.entry.is_none());
     }

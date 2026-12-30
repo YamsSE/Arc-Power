@@ -114,12 +114,16 @@ impl TelemetryHub {
         }
     }
 
-    /// Read-only latest composed sample for a main telemetry lane. Stability
-    /// Lab uses this without taking ownership of the renderer's lane.
+    /// Read-only latest composed sample for a main telemetry lane, while it
+    /// is fresh. Stability Lab and Arc Sleep's adaptive load sampler use this
+    /// without taking ownership of the renderer's lane; a stopped or stalled
+    /// lane must not keep feeding a stale utilization value (adaptive load
+    /// treats anything older than five seconds as unavailable).
     pub fn latest_for_device(&self, device_id: u64) -> Option<Value> {
-        self.main.lock().ok()?
+        let sample = self.main.lock().ok()?
             .get(&Some(device_id))
-            .and_then(|lane| lane.latest.lock().ok().and_then(|value| value.clone()))
+            .and_then(|lane| lane.latest.lock().ok().and_then(|value| value.clone()))?;
+        sample_is_fresh(&sample, now_ms()).then_some(sample)
     }
 
     /// Ensure the selected device has a live main telemetry lane. Stability
@@ -690,6 +694,20 @@ fn apply_gpu_utilization(
     }
 }
 
+/// Maximum age of a composed sample accepted by feature consumers. The
+/// policy's unavailable-load grace is the same five seconds, so a lane that
+/// stops publishing expires on the same cadence.
+pub const TELEMETRY_FRESH_MAX_AGE_MS: f64 = 5000.0;
+
+fn sample_is_fresh(sample: &Value, now_ms: f64) -> bool {
+    match sample.get("t").and_then(Value::as_f64) {
+        Some(sampled_at) if sampled_at.is_finite() => now_ms - sampled_at <= TELEMETRY_FRESH_MAX_AGE_MS,
+        // A timestamp is not required by every synthetic sample consumer; only
+        // a provably older timestamp is rejected.
+        _ => true,
+    }
+}
+
 fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as f64).unwrap_or(0.0)
 }
@@ -777,18 +795,31 @@ mod tests {
     }
 
     #[test]
-    fn latest_for_device_reads_only_the_matching_main_lane() {
+    fn latest_for_device_reads_only_a_fresh_matching_main_lane_sample() {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let hub = TelemetryHub::new(sender);
         assert!(hub.latest_for_device(7).is_none());
+        let fresh = json!({"deviceId":7,"gpuUtilPct":88.0,"t": now_ms()});
         let lane = Lane {
-            latest: Arc::new(Mutex::new(Some(json!({"deviceId":7,"gpuUtilPct":88.0})))),
+            latest: Arc::new(Mutex::new(Some(fresh))),
             stop: Arc::new(AtomicBool::new(false)),
             started: true,
         };
         hub.main.lock().unwrap().insert(Some(7), lane);
         assert_eq!(hub.latest_for_device(7).unwrap()["gpuUtilPct"], 88.0);
         assert!(hub.latest_for_device(8).is_none());
+
+        // A lane that stopped publishing must not keep feeding adaptive load:
+        // the sample expires once it is older than the freshness window.
+        let stale = json!({"deviceId":7,"gpuUtilPct":88.0,"t": now_ms() - TELEMETRY_FRESH_MAX_AGE_MS - 1000.0});
+        *hub.main.lock().unwrap().get(&Some(7)).unwrap().latest.lock().unwrap() = Some(stale);
+        assert!(hub.latest_for_device(7).is_none(), "a stale sample is rejected");
+        let missing_timestamp = json!({"deviceId":7,"gpuUtilPct":88.0});
+        *hub.main.lock().unwrap().get(&Some(7)).unwrap().latest.lock().unwrap() = Some(missing_timestamp);
+        assert_eq!(hub.latest_for_device(7).unwrap()["gpuUtilPct"], 88.0, "a sample without a timestamp is not age-gated");
+        let within = json!({"deviceId":7,"gpuUtilPct":72.0,"t": now_ms() - TELEMETRY_FRESH_MAX_AGE_MS + 1000.0});
+        *hub.main.lock().unwrap().get(&Some(7)).unwrap().latest.lock().unwrap() = Some(within);
+        assert_eq!(hub.latest_for_device(7).unwrap()["gpuUtilPct"], 72.0);
     }
 
     #[test]

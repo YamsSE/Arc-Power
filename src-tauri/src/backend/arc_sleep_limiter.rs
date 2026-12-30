@@ -316,6 +316,20 @@ impl Limiter {
     /// resolved to the physical device key).
     pub fn take_route_rewrite(&mut self) -> Option<Route> { self.route_rewrite.take() }
 
+    /// Forget the selected provider route so the next read resolves the
+    /// current selection (device switch or journal route reset). RTSS's own
+    /// availability cache is deliberately kept: it is a global provider probe.
+    pub fn reset_route(&mut self) {
+        self.route = None;
+        self.device_name = None;
+        self.range = None;
+        self.live_change = false;
+        self.last_raw = None;
+        self.last_known_raw = None;
+        self.route_rewrite = None;
+        self.igcl_read_error = None;
+    }
+
     /// Read-only RTSS presence probe, throttled like the JS controller.
     pub fn refresh_rtss_availability(&mut self, io: &dyn LimiterIo, now_ms: f64, force: bool) -> bool {
         if !force && self.rtss_checked_at_ms.is_some_and(|at| now_ms - at < RTSS_AVAILABILITY_REFRESH_MS) {
@@ -720,6 +734,38 @@ mod tests {
         let (_, disable, request) = limiter.disable_target(&io, RawState { limit: 100, denominator: Some(1), limiter_enabled: true }, 60);
         assert_eq!(disable.limit, 100);
         assert_eq!(request["value"], json!(100));
+    }
+
+    #[test]
+    fn restore_accepts_a_deferred_flag_restoration_and_reset_route_forgets_igcl_state() {
+        struct DeferredIo(FakeIo);
+        impl LimiterIo for DeferredIo {
+            fn rtss_ownership(&self) -> Value { self.0.rtss_ownership() }
+            fn rtss_apply(&self, options: &Value) -> Value { self.0.rtss_apply(options) }
+            fn rtss_restore_state(&self, options: &Value) -> Value {
+                let mut reply = self.0.rtss_restore_state(options);
+                reply["flagRestorationDeferred"] = json!(true);
+                reply
+            }
+            fn rtss_restore(&self, token: &Value) -> Value { self.0.rtss_restore(token) }
+            fn igcl_read(&self, device_key: Option<&str>) -> Value { self.0.igcl_read(device_key) }
+            fn igcl_apply(&self, request: &Value) -> Value { self.0.igcl_apply(request) }
+        }
+        // The provider restored the limit fields but reported that the enable
+        // flag restoration is deferred; an enabled observed flag is accepted.
+        let io = DeferredIo(FakeIo::new(RTSS));
+        let mut limiter = Limiter::new();
+        let target = BASE.with_enabled(false);
+        let outcome = limiter.restore(&io, &Route::Rtss, RTSS, target, true, true);
+        assert_eq!(outcome, RestoreOutcome::Ok { observed: target, flag_restoration_deferred: true });
+
+        limiter.read_from(&FakeIo::new(RTSS), &Route::Igcl { device_key: "gpu-a".into() }).unwrap();
+        assert!(limiter.route().is_some());
+        limiter.reset_route();
+        assert_eq!(limiter.route(), None);
+        assert_eq!(limiter.range(), None);
+        assert_eq!(limiter.last_raw(), None);
+        assert_eq!(limiter.last_known_raw(), None);
     }
 
     #[test]

@@ -508,6 +508,8 @@ async function renderPage({
   graphicsState = defaultGraphicsState(),
   settings = {},
   profilesListImpl,
+  graphicsApplyImpl,
+  baseCapGetImpl,
 } = {}) {
   for (const id of collapsed) {
     const card = CARDS.find((candidate) => candidate.id === id);
@@ -515,7 +517,7 @@ async function renderPage({
   }
   const restoreStorage = installStorage(storage);
   const calls = { profilesSettingsSave: [], graphicsApply: [], baseCapGet: [] };
-  api.arcSleepStateGet = async () => snapshot;
+  api.arcSleepStateGet = async () => (typeof snapshot === 'function' ? snapshot() : snapshot);
   api.profilesList = profilesListImpl ?? (async () => ({ settings: { arcSleep: { ...settings } } }));
   api.profilesSettingsSave = async (patch) => {
     calls.profilesSettingsSave.push(patch);
@@ -523,10 +525,12 @@ async function renderPage({
   };
   api.arcSleepBaseCapGet = async (deviceId, deviceKey) => {
     calls.baseCapGet.push([deviceId, deviceKey]);
+    if (baseCapGetImpl) return baseCapGetImpl(deviceId, deviceKey);
     return graphicsState;
   };
   api.graphicsApply = async (...args) => {
     calls.graphicsApply.push(args);
+    if (graphicsApplyImpl) return graphicsApplyImpl(...args);
     return {
       perControl: { frameLimit: { ok: true } },
       graphicsState: { values: { frameLimit: { enabled: true, value: 74 } } },
@@ -635,9 +639,9 @@ test('Runtime summary card uses the exact title and keeps summary, status, and d
     assert.equal(body.hidden, false);
     assert.equal(body.hasAttribute('hidden'), false);
     assert.equal(body.classList.contains('is-hidden'), false);
-    assert.equal(body.children.length, 3);
+    assert.equal(body.children.length, 4);
 
-    const [summary, status, diagnostics] = body.children;
+    const [summary, status, diagnostics, actions] = body.children;
     assert.equal(summary.className, 'arc-sleep-summary');
     assert.equal(summary.getAttribute('data-arc-sleep-caps'), '');
     assert.equal(summary.children.length, 3);
@@ -650,7 +654,17 @@ test('Runtime summary card uses the exact title and keeps summary, status, and d
 
     assert.equal(diagnostics.className, 'arc-sleep-diagnostics');
     assert.equal(diagnostics.getAttribute('data-arc-sleep-diagnostics'), '');
+    assert.equal(diagnostics.getAttribute('role'), null, 'static diagnostics are not a live region');
+    assert.equal(diagnostics.getAttribute('aria-live'), 'off');
     assert.match(diagnostics.textContent, /^GPU 50\.0% · RTSS 60 FPS - /);
+
+    assert.equal(actions.className, 'arc-sleep-runtime-actions');
+    assert.equal(actions.getAttribute('data-arc-sleep-runtime-actions'), '');
+    assert.equal(actions.hidden, true, 'retry action stays hidden for a healthy ready snapshot');
+    const retry = actions.querySelector('[data-arc-sleep-retry]');
+    assert.ok(retry);
+    assert.equal(retry.hidden, true);
+    assert.equal(retry.textContent, 'Save policies to retry');
 
     assert.equal(storage.writes.length, 0);
   });
@@ -1013,6 +1027,69 @@ test('no heading or toggle contains interactive controls besides the toggle itse
   });
 });
 
+test('save and runtime status keep status announcements while static diagnostics stay quiet', async () => {
+  await withPage({}, async ({ container }) => {
+    const save = container.querySelector('[data-arc-sleep-save-state]');
+    const status = container.querySelector('[data-arc-sleep-status]');
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    const baseStatus = container.querySelector('[data-arc-sleep-base-cap-status]');
+    assert.equal(save.getAttribute('role'), 'status');
+    assert.equal(status.getAttribute('role'), 'status');
+    assert.equal(baseStatus.getAttribute('role'), 'status');
+    assert.equal(diagnostics.getAttribute('role'), null);
+    assert.equal(diagnostics.getAttribute('aria-live'), 'off');
+  });
+});
+
+test('repeated identical status polls do not rewrite the status live region', async () => {
+  const originalSetTimeout = fakeWindow.setTimeout;
+  let poll = null;
+  fakeWindow.setTimeout = (callback, delay) => {
+    if (delay === 2500) poll = callback;
+    return 1;
+  };
+  try {
+    await withPage({}, async ({ container }) => {
+      const status = container.querySelector('[data-arc-sleep-status]');
+      assert.ok(status);
+      assert.ok(poll, 'initial poll scheduled the next refresh');
+      let writes = 0;
+      const initial = status.textContent;
+      Object.defineProperty(status, 'textContent', {
+        configurable: true,
+        get: () => initial,
+        set: () => { writes += 1; },
+      });
+      await poll();
+      assert.equal(writes, 0, 'identical status text is not written again');
+      await poll();
+      assert.equal(writes, 0, 'poll keeps the status live region quiet');
+    });
+  } finally {
+    fakeWindow.setTimeout = originalSetTimeout;
+  }
+});
+
+test('Idle Cap copy explains controller input and next-tick resume of the normal cap', async () => {
+  await withPage({}, async ({ container }) => {
+    const note = container.querySelector('#arcsleep-idle-collapse-body .arc-sleep-panel-note');
+    assert.ok(note);
+    assert.match(note.textContent, /Controller input does not reset idle/);
+    assert.match(note.textContent, /Keyboard or mouse input resumes your normal cap on the next policy tick\./);
+    assert.match(note.textContent, /Idle Cap takes priority over Load Adaptive\./);
+  });
+});
+
+test('Base Cap footer notes the RTSS global limiter is application-wide as well as the IGCL profile scope', async () => {
+  await withPage({}, async ({ container }) => {
+    const footerNote = container.querySelector('.arc-sleep-footer .card-note');
+    assert.ok(footerNote);
+    assert.match(footerNote.textContent, /RTSS global frame limiter is application-wide\./);
+    assert.match(footerNote.textContent, /adapter-wide 3D profile/);
+    assert.match(footerNote.textContent, /Base FPS Cap is shared with Graphics\./);
+  });
+});
+
 test('existing Arc Sleep layout classes and live selectors are preserved', async () => {
   await withPage({}, async ({ container }) => {
     assert.ok(container.querySelector('[data-arc-sleep-save-state]'));
@@ -1065,4 +1142,352 @@ test('every card animates in the shared animated mode and restores hidden only a
       assert.equal(body.style.height, '', cardSpec.id);
     }
   }));
+});
+
+function externalChangeSnapshot(overrides = {}) {
+  return defaultSnapshot({
+    status: 'external-change',
+    message: 'The IGCL frame limit changed outside Arc Power; Arc Sleep paused; the saved recovery journal is protected. Apply the Base FPS Cap or Resume to reclaim control.',
+    activeLimiter: 'igcl',
+    limiterRoute: 'igcl',
+    rtssAvailable: true,
+    limiterDeviceName: 'Mock Arc B580 Graphics (fixture) 12GB GDDR6',
+    limiterDeviceKey: 'gpu-a',
+    baseFrameLimit: { enabled: true, value: 60 },
+    baseCapFps: 60,
+    effectiveCapFps: 60,
+    currentFrameLimitFps: 90,
+    frameLimitEffectiveNow: false,
+    policy: 'idle',
+    idleEnabled: true,
+    adaptiveEnabled: false,
+    baseCapEnabled: true,
+    limiterPaused: true,
+    journalProtected: true,
+    protectedLimiter: {
+      source: 'igcl',
+      deviceKey: 'gpu-a',
+      deviceName: 'Mock Arc B580 Graphics (fixture) 12GB GDDR6',
+    },
+    diagnostics: { gpuUtilPct: 50, reportedFps: 60, fpsStatus: 'idle-priority', fastAdjustmentApplied: false },
+    ...overrides,
+  });
+}
+
+test('Base-only enabled says Base FPS Cap is active with Idle and Load Adaptive off', async () => {
+  const snapshot = defaultSnapshot({
+    status: 'ready',
+    policy: null,
+    idleEnabled: false,
+    adaptiveEnabled: false,
+    baseCapEnabled: true,
+    limiterRoute: 'igcl',
+    limiterPaused: false,
+    journalProtected: false,
+    protectedLimiter: null,
+  });
+  await withPage({ snapshot, settings: { idleEnabled: false, adaptiveEnabled: false } }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.equal(status.textContent, 'Base FPS Cap is active. Idle Cap and Load Adaptive are off.');
+    assert.doesNotMatch(status.textContent, /Arc Sleep is disabled|Ready for input inactivity/);
+    const summary = container.querySelector('.arc-sleep-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map((node) => node.textContent), ['IGCL', '60 FPS', '60 FPS']);
+  });
+});
+
+test('legacy disabled snapshot with an enabled Base Cap also reports Base FPS Cap active', async () => {
+  const snapshot = defaultSnapshot({
+    status: 'disabled',
+    policy: null,
+    baseFrameLimit: { enabled: true, value: 90 },
+    baseCapFps: 90,
+    effectiveCapFps: 90,
+    currentFrameLimitFps: 90,
+  });
+  await withPage({ snapshot, settings: { idleEnabled: false, adaptiveEnabled: false } }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.equal(status.textContent, 'Base FPS Cap is active. Idle Cap and Load Adaptive are off.');
+  });
+});
+
+test('paused IGCL external-change identifies IGCL + protectedLimiter and offers a clean Resume', async () => {
+  let current = externalChangeSnapshot();
+  let appliedArgs = null;
+  await withPage({
+    snapshot: () => current,
+    graphicsState: defaultGraphicsState({ values: { frameLimit: { enabled: true, value: 60 } } }),
+    graphicsApplyImpl: (...args) => {
+      appliedArgs = args;
+      current = defaultSnapshot({
+        status: 'idle',
+        policy: 'idle',
+        idleEnabled: true,
+        adaptiveEnabled: false,
+        baseCapEnabled: true,
+        limiterRoute: 'igcl',
+        limiterPaused: false,
+        journalProtected: false,
+        protectedLimiter: null,
+      });
+      return {
+        perControl: { frameLimit: { ok: true, source: 'igcl' } },
+        graphicsState: { values: { frameLimit: { enabled: true, value: 60 } } },
+      };
+    },
+  }, async ({ container, calls }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    const statusText = status.textContent;
+    assert.ok(statusText.includes('The IGCL frame limit changed outside Arc Power (Mock Arc B580 Graphics (fixture) 12GB GDDR6); Arc Sleep paused; the saved recovery journal is protected. Apply the Base FPS Cap or Resume to reclaim control.'), statusText);
+    assert.ok(!statusText.includes('released control'));
+    const summary = container.querySelector('.arc-sleep-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map((node) => node.textContent), ['IGCL · Paused', '60 FPS', 'Paused']);
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    assert.ok(diagnostics.textContent.includes('Control paused for Mock Arc B580 Graphics (fixture) 12GB GDDR6'));
+    assert.ok(diagnostics.textContent.includes('the IGCL frame limit changed outside Arc Power'));
+    assert.ok(diagnostics.textContent.includes('The recovery journal is protected. Apply the Base FPS Cap or Resume to reclaim control.'));
+
+    const baseStatus = container.querySelector('[data-arc-sleep-base-cap-status]');
+    assert.ok(baseStatus.textContent.includes('The IGCL frame limit is paused on Mock Arc B580 Graphics (fixture) 12GB GDDR6'));
+    assert.ok(baseStatus.textContent.includes('Resume Arc Sleep to reclaim control.'));
+
+    const apply = container.querySelector('.arc-sleep-base-apply');
+    assert.ok(apply);
+    assert.equal(apply.hidden, false, 'Resume stays visible even when the Base panel has no draft changes');
+    assert.equal(apply.disabled, false);
+    assert.equal(apply.textContent, 'Resume Arc Sleep');
+
+    apply.click();
+    await flush();
+    assert.equal(calls.graphicsApply.length, 1);
+    assert.deepEqual(appliedArgs, [0, { frameLimit: { enabled: true, value: 60 } }, 'B580']);
+    assert.equal(status.textContent, 'Idle Cap is active.');
+    assert.equal(apply.hidden, true, 'Resume hides once control is reclaimed');
+    assert.equal(container.querySelector('[data-arc-sleep-base-cap-status]').textContent, 'Arc Sleep resumed control.');
+  });
+});
+
+test('paused RTSS external-change reports RTSS · Paused and Reclaim Control', async () => {
+  const snapshot = externalChangeSnapshot({
+    activeLimiter: 'rtss',
+    limiterRoute: 'rtss',
+    limiterDeviceName: null,
+    limiterDeviceKey: null,
+    protectedLimiter: { source: 'rtss', deviceKey: null, deviceName: null },
+    rtssAvailable: true,
+    policy: 'idle',
+    idleEnabled: true,
+  });
+  await withPage({
+    snapshot,
+    graphicsState: defaultGraphicsState({
+      frameLimitSource: 'rtss',
+      values: { frameLimit: { enabled: true, value: 60 } },
+    }),
+  }, async ({ container }) => {
+    const summary = container.querySelector('.arc-sleep-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map((node) => node.textContent), ['RTSS · Paused', '60 FPS', 'Paused']);
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.ok(status.textContent.includes('The RTSS frame limit changed outside Arc Power; Arc Sleep paused; the saved recovery journal is protected. Apply the Base FPS Cap or Resume to reclaim control.'), status.textContent);
+    assert.ok(!status.textContent.includes('IGCL'));
+    const baseStatus = container.querySelector('[data-arc-sleep-base-cap-status]');
+    assert.ok(baseStatus.textContent.includes('The RTSS frame limit is paused; the recovery journal is protected. Resume Arc Sleep to reclaim control.'), baseStatus.textContent);
+    const apply = container.querySelector('.arc-sleep-base-apply');
+    assert.equal(apply.hidden, false);
+    assert.equal(apply.disabled, false);
+    assert.equal(apply.textContent, 'Resume Arc Sleep');
+  });
+});
+
+test('invalid recovery-pending journal gives honest copy and retry affordances', async () => {
+  const snapshot = defaultSnapshot({
+    status: 'recovery-pending',
+    message: 'The saved FPS limiter recovery record is invalid; Arc Sleep paused to avoid changing an unverified cap.',
+    activeLimiter: 'igcl',
+    limiterRoute: 'igcl',
+    rtssAvailable: true,
+    limiterDeviceName: 'Arc B580',
+    limiterDeviceKey: 'gpu-a',
+    baseFrameLimit: { enabled: true, value: 60 },
+    baseCapFps: 60,
+    effectiveCapFps: 60,
+    policy: null,
+    idleEnabled: false,
+    adaptiveEnabled: false,
+    baseCapEnabled: true,
+    limiterPaused: true,
+    journalProtected: true,
+    protectedLimiter: { source: 'igcl', deviceKey: 'gpu-a', deviceName: 'Arc B580' },
+    diagnostics: { gpuUtilPct: null, reportedFps: null, fpsStatus: 'disabled', fastAdjustmentApplied: false },
+  });
+  await withPage({ snapshot, settings: { idleEnabled: false, adaptiveEnabled: false } }, async ({ container, calls }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.ok(status.textContent.startsWith('The saved FPS limiter recovery record is invalid; Arc Sleep paused to avoid changing an unverified cap.'), status.textContent);
+    assert.ok(status.textContent.includes('Save policies or Apply the Base FPS Cap to retry.'));
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    assert.ok(diagnostics.textContent.includes('The saved recovery record is invalid'));
+    assert.ok(diagnostics.textContent.includes('Save policies or Apply the Base FPS Cap to discard it and retry.'));
+
+    const runtimeActions = container.querySelector('[data-arc-sleep-runtime-actions]');
+    assert.equal(runtimeActions.hidden, false);
+    const retry = container.querySelector('[data-arc-sleep-retry]');
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.disabled, false);
+    assert.equal(retry.textContent, 'Save policies to retry');
+
+    const apply = container.querySelector('.arc-sleep-base-apply');
+    assert.equal(apply.hidden, false, 'explicit Base Cap Apply is visible for recovery retry');
+    assert.equal(apply.disabled, false);
+    assert.equal(apply.textContent, 'Apply Base Cap');
+    const baseStatus = container.querySelector('[data-arc-sleep-base-cap-status]');
+    assert.ok(baseStatus.textContent.includes('Recovery is pending for the IGCL frame limit on Arc B580'));
+    assert.ok(baseStatus.textContent.includes('Apply the Base FPS Cap or Save policies to retry.'));
+
+    retry.click();
+    await flush();
+    assert.equal(calls.profilesSettingsSave.length, 1, 'retry saves the current policies');
+    assert.deepEqual(calls.profilesSettingsSave[0].arcSleep, {
+      idleEnabled: false,
+      adaptiveEnabled: false,
+      idleAfterSeconds: 300,
+      idleFps: 30,
+      adaptiveMinFps: 60,
+      adaptiveMaxFps: 144,
+      adaptiveTargetLoadPct: 85,
+    });
+    assert.equal(calls.graphicsApply.length, 0);
+    assert.equal(container.querySelector('[data-arc-sleep-save-state]').textContent, 'Saved');
+  });
+});
+
+test('recovery-pending without a controller message still says journal protected and offers retry', async () => {
+  const snapshot = defaultSnapshot({
+    status: 'recovery-pending',
+    message: null,
+    activeLimiter: 'rtss',
+    limiterRoute: 'rtss',
+    limiterPaused: true,
+    journalProtected: true,
+    protectedLimiter: { source: 'rtss', deviceKey: null, deviceName: null },
+    policy: null,
+    idleEnabled: false,
+    adaptiveEnabled: false,
+    baseCapEnabled: false,
+    baseFrameLimit: null,
+    baseCapFps: null,
+    effectiveCapFps: null,
+    diagnostics: { gpuUtilPct: null, reportedFps: null, fpsStatus: 'disabled', fastAdjustmentApplied: false },
+  });
+  await withPage({ snapshot }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.ok(status.textContent.includes('Arc Sleep is recovering the previous frame limit; the recovery journal is protected. Save policies or Apply the Base FPS Cap to retry.'), status.textContent);
+    assert.ok(!status.textContent.includes('Restoring the previous frame limit...'));
+    assert.equal(container.querySelector('[data-arc-sleep-retry]').hidden, false);
+    assert.equal(container.querySelector('.arc-sleep-base-apply').hidden, false);
+  });
+});
+
+test('elevation-required explains administrator access and keeps controller retry when available', async () => {
+  const unelevated = defaultSnapshot({
+    status: 'elevation-required',
+    message: 'Arc Power needs administrator access to manage Arc Sleep and the Base FPS Cap. Restart Arc Power as administrator.',
+    activeLimiter: null,
+    limiterRoute: null,
+    rtssAvailable: false,
+    limiterDeviceName: null,
+    limiterDeviceKey: null,
+    baseFrameLimit: null,
+    baseCapFps: null,
+    effectiveCapFps: null,
+    currentFrameLimitFps: null,
+    frameLimitEffectiveNow: false,
+    policy: null,
+    idleEnabled: false,
+    adaptiveEnabled: false,
+    baseCapEnabled: false,
+    limiterPaused: false,
+    journalProtected: false,
+    protectedLimiter: null,
+    diagnostics: { gpuUtilPct: null, reportedFps: null, fpsStatus: 'gpu-unavailable', fastAdjustmentApplied: false },
+  });
+  await withPage({
+    snapshot: unelevated,
+    baseCapGetImpl: async () => { throw new Error('Arc Power needs administrator access to manage Arc Sleep and the Base FPS Cap. Restart Arc Power as administrator.'); },
+  }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.ok(status.textContent.includes('administrator access'));
+    assert.ok(status.textContent.includes('Restart Arc Power as administrator.'));
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    assert.equal(diagnostics.textContent, 'Restart Arc Power as administrator to manage Arc Sleep and the Base FPS Cap.');
+    assert.equal(container.querySelector('[data-arc-sleep-runtime-actions]').hidden, true, 'unelevated host has no controller retry');
+    const baseStatus = container.querySelector('[data-arc-sleep-base-cap-status]');
+    assert.ok(baseStatus.textContent.includes('FPS limiter status unavailable: Arc Power needs administrator access'));
+    assert.equal(container.querySelector('.arc-sleep-base-cap-actions button').textContent, 'Retry check');
+    assert.equal(container.querySelector('.arc-sleep-base-cap-actions button').hidden, false);
+  });
+
+  const transient = defaultSnapshot({
+    ...unelevated,
+    idleEnabled: true,
+    limiterPaused: true,
+    activeLimiter: 'igcl',
+    limiterRoute: 'igcl',
+    rtssAvailable: true,
+    baseFrameLimit: { enabled: true, value: 60 },
+    baseCapFps: 60,
+    effectiveCapFps: 60,
+    baseCapEnabled: true,
+  });
+  await withPage({
+    snapshot: transient,
+    settings: { idleEnabled: true, adaptiveEnabled: false },
+    graphicsState: defaultGraphicsState({ values: { frameLimit: { enabled: true, value: 60 } } }),
+  }, async ({ container, calls }) => {
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    assert.ok(diagnostics.textContent.includes('Restart Arc Power as administrator; if already elevated, Save policies or Apply the Base FPS Cap to retry.'), diagnostics.textContent);
+    const runtimeActions = container.querySelector('[data-arc-sleep-runtime-actions]');
+    assert.equal(runtimeActions.hidden, false);
+    const retry = container.querySelector('[data-arc-sleep-retry]');
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.disabled, false);
+    const apply = container.querySelector('.arc-sleep-base-apply');
+    assert.equal(apply.hidden, false);
+    assert.equal(apply.disabled, false);
+    assert.equal(apply.textContent, 'Apply Base Cap');
+    assert.ok(container.querySelector('[data-arc-sleep-base-cap-status]').textContent.includes('Administrator access is required. Restart Arc Power as administrator, or Apply the Base FPS Cap to retry.'));
+    retry.click();
+    await flush();
+    assert.equal(calls.profilesSettingsSave.length, 1);
+  });
+});
+
+test('error status shows the controller error and actionable diagnostics', async () => {
+  await withPage({
+    snapshot: defaultSnapshot({
+      status: 'error',
+      message: 'Could not save the limiter state.',
+      activeLimiter: 'igcl',
+      limiterRoute: 'igcl',
+      idleEnabled: false,
+      adaptiveEnabled: false,
+      baseCapEnabled: false,
+      limiterPaused: false,
+      journalProtected: false,
+      protectedLimiter: null,
+    }),
+  }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.equal(status.textContent, 'Could not save the limiter state.');
+    const diagnostics = container.querySelector('[data-arc-sleep-diagnostics]');
+    assert.ok(diagnostics.textContent.includes('paused after an error'));
+    assert.ok(diagnostics.textContent.includes('Save policies or Apply the Base FPS Cap to retry.'));
+    assert.equal(container.querySelector('[data-arc-sleep-runtime-actions]').hidden, true);
+  });
+
+  await withPage({
+    snapshot: defaultSnapshot({ status: 'error', message: null }),
+  }, async ({ container }) => {
+    const status = container.querySelector('[data-arc-sleep-status]');
+    assert.ok(status.textContent.includes('Arc Sleep encountered an error.'));
+    assert.ok(status.textContent.includes('save policies or apply the Base FPS Cap to retry.'));
+  });
 });

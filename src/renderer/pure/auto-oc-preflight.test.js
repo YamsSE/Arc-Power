@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, autoOcPreflight, composeAutoOcAdmissionRefusal, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, readAutoOcFreshInputs, } from './auto-oc.ts';
+import { autoOcArcSleepGate, autoOcCoreOffsetCapability, autoOcCoreOffsetUsable, autoOcRowBlocks, autoOcPreflight, composeAutoOcAdmissionRefusal, evaluateAutoOcSharedPreflight, evaluateAutoOcStageRows, readAutoOcFreshInputs, } from './auto-oc.ts';
 import { autoOcLiveRunAllowed } from './auto-oc-gate.ts';
 import { evaluateVfCurveTables, vfCurveRangeValid, vfRestoreMatches, } from './vf-scan.ts';
 import { matchesVfCurveReference } from './vf-curve.ts';
@@ -51,6 +51,7 @@ function baseInput(overrides = {}) {
         fanMode: 'auto',
         activeProfile: false,
         arcSleepActive: false,
+        arcSleepError: false,
         stabilityRunning: false,
         gate: { enabled: true, elevated: true },
         preview: false,
@@ -130,7 +131,7 @@ test('fresh admission fails closed on rejected reads and changed voltage or curv
     }
     for (const [method, value] of [
         ['stabilityRunStatus', { state: 'unknown' }],
-        ['arcSleepStateGet', { status: 'error', policy: null }],
+        ['arcSleepStateGet', { status: 'unavailable', policy: null }],
         ['arcSleepStateGet', { policy: null }],
     ]) {
         const api = makeApi();
@@ -150,6 +151,70 @@ test('fresh admission fails closed on rejected reads and changed voltage or curv
     }
     const fresh = await readAutoOcFreshInputs(makeApi(), 0);
     assert.equal(evaluateAutoOcSharedPreflight(baseInput({ freqOffsetMhz: fresh.state.gpuFreqOffsetMhz, voltOffsetV: fresh.state.gpuVoltOffsetV, stockCurve: fresh.state.vfCurveDefault, liveCurve: fresh.state.vfCurve })).refusal, null);
+});
+test('Arc Sleep error status is accepted by the fresh read so admission can refuse clearly', async () => {
+    const api = {
+        getCurrentSettings: async () => ({ gpuFreqOffsetMhz: 0, gpuVoltOffsetV: 0, vfCurveDefault: STOCK, vfCurve: LIVE }),
+        getCapabilities: async () => ({ vfCurveRange: RANGE }),
+        autoOcGate: async () => ({ enabled: true, elevated: true }),
+        profilesList: async () => ({ settings: { arcSleep: { idleEnabled: false, adaptiveEnabled: false }, arcSleepJournal: null }, profiles: [] }),
+        arcSleepStateGet: async () => ({ status: 'error', policy: null, message: 'Restore failed' }),
+        stabilityRunStatus: async () => null,
+        health: async () => ({ backend: 'mock' }),
+        autoOcJournalGet: async () => null,
+    };
+    const fresh = await readAutoOcFreshInputs(api, 0);
+    assert.equal(fresh.arcSleep.status, 'error');
+    const gate = autoOcArcSleepGate({ snapshot: fresh.arcSleep, settings: fresh.profiles.settings });
+    assert.deepEqual(gate, { active: false, error: true });
+});
+test('any enabled Arc Sleep policy, recovery state, or journal blocks even when released', () => {
+    const disabledSettings = { arcSleep: { idleEnabled: false, adaptiveEnabled: false }, arcSleepJournal: null };
+    const cases = [
+        [{ snapshot: { status: 'ready', policy: null }, settings: { arcSleep: { idleEnabled: true } } }, true, false],
+        [{ snapshot: { status: 'ready', policy: null }, settings: { arcSleep: { adaptiveEnabled: true } } }, true, false],
+        [{ snapshot: { status: 'idle', policy: 'idle' }, settings: disabledSettings }, true, false],
+        [{ snapshot: { status: 'adaptive', policy: 'adaptive' }, settings: null }, true, false],
+        [{ snapshot: { status: 'ready', policy: null }, settings: { arcSleepJournal: { pending: null } } }, true, false],
+        [{ snapshot: { status: 'recovery-pending', policy: null }, settings: disabledSettings }, true, false],
+        [{ snapshot: { status: 'external-change', policy: null }, settings: null }, true, false],
+        [{ snapshot: { status: 'error', policy: null }, settings: disabledSettings }, false, true],
+        [{ snapshot: { status: 'disabled', policy: null }, settings: disabledSettings }, false, false],
+        [{ snapshot: { status: 'ready', policy: null }, settings: disabledSettings }, false, false],
+        [{ snapshot: null, settings: null }, false, false],
+    ];
+    for (const [input, active, error] of cases) {
+        const gate = autoOcArcSleepGate(input);
+        assert.deepEqual(gate, { active, error }, JSON.stringify(input));
+    }
+});
+test('Arc Sleep error and active statuses are distinct refusals in both preflights', () => {
+    const coreFacts = {
+        battlemage: true, autoTuningModel: 'B580', integrated: false, mobile: false,
+        offsetSupported: true, offsetRange: { min: -100, max: 200 }, liveOffsetMhz: 0,
+        fanControl: true, fanMode: 'auto', activeProfile: false,
+        arcSleepActive: false, arcSleepError: false, stabilityRunning: false,
+    };
+    const errorRefusal = autoOcPreflight({ ...coreFacts, arcSleepError: true });
+    assert.equal(errorRefusal?.code, 'arc-sleep-error');
+    assert.match(errorRefusal?.message ?? '', /^Arc Sleep reported an error\./);
+    assert.ok((errorRefusal?.message ?? '').length <= 90, 'error refusal stays within the short-summary limit');
+    assert.equal(autoOcPreflight({ ...coreFacts, arcSleepActive: true })?.code, 'arc-sleep-active');
+    assert.equal(autoOcPreflight(coreFacts), null);
+
+    const errorInput = baseInput({ arcSleepError: true });
+    const errorShared = evaluateAutoOcSharedPreflight(errorInput);
+    assert.equal(errorShared.refusal?.code, 'arc-sleep-error');
+    assert.match(errorShared.refusal?.message ?? '', /^Arc Sleep reported an error\./);
+    const errorRow = errorShared.rows.find((entry) => entry.id === 'arc-sleep-idle');
+    assert.equal(errorRow?.state, 'not-ready');
+    assert.equal(errorRow?.label, 'Arc Sleep error');
+
+    const activeInput = baseInput({ arcSleepActive: true });
+    const activeShared = evaluateAutoOcSharedPreflight(activeInput);
+    assert.equal(activeShared.refusal?.code, 'arc-sleep-active');
+    assert.equal(activeShared.rows.find((entry) => entry.id === 'arc-sleep-idle')?.state, 'not-ready');
+    assert.equal(activeShared.rows.find((entry) => entry.id === 'arc-sleep-idle')?.label, 'Arc Sleep idle');
 });
 test('the shared checklist is exactly the fourteen rows in order and can all pass', () => {
     const result = evaluateAutoOcSharedPreflight(baseInput());

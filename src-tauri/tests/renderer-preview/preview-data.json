@@ -152,6 +152,7 @@
   "arcSleepSnapshot": {
     "rtssAvailable": true,
     "activeLimiter": "igcl",
+    "limiterRoute": "igcl",
     "limiterDeviceName": "Mock Arc B580 Graphics (fixture) 12GB GDDR6",
     "limiterDeviceKey": "pci:0x8086:0xe20b@0000:03:00.0",
     "liveAdjustmentSupported": false,
@@ -163,6 +164,12 @@
     "policy": null,
     "status": "ready",
     "message": null,
+    "idleEnabled": false,
+    "adaptiveEnabled": false,
+    "baseCapEnabled": true,
+    "limiterPaused": false,
+    "journalProtected": false,
+    "protectedLimiter": null,
     "diagnostics": {
       "gpuUtilPct": 42,
       "reportedFps": null,
