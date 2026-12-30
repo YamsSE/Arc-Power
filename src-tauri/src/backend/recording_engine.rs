@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const IDLE_MESSAGE: &str = "Capture engine idle until recording is requested";
+pub const IDLE_MESSAGE: &str = "Capture engine is idle until you start recording.";
 const ASCENT_SHUTDOWN: u64 = 1;
 const ASCENT_QUERY_MACHINE_INFO: u64 = 2;
 const ASCENT_START: u64 = 3;

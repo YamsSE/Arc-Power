@@ -231,7 +231,7 @@ export function profileLoadTargetDetail(
   profile: Pick<Profile, 'deviceKey' | 'deviceName'>,
 ): string {
   if (profileBindsViaAlias(state, profile)) {
-    return `This profile is bound to ${profileOwnerLabel(profile, state.devices)} through an old GPU alias that could not be pinned to exactly one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
+    return `This profile is bound to ${profileOwnerLabel(profile, state.devices)} through an old GPU alias that matches more than one adapter, so nothing was applied. Re-save it from this GPU's current settings.`;
   }
   return `This profile belongs to ${profileOwnerLabel(profile, state.devices)}, which is not currently available.`;
 }
@@ -695,7 +695,7 @@ export const profilesPage: Page = {
       pageHero({
         kicker: 'PROFILE CONTROL',
         title: 'Profiles',
-        subtitle: 'Save and load named tuning presets. Loading applies the profile immediately; the active profile can start at boot.',
+        subtitle: 'Save and load named tuning presets. Loading applies it right away; the active profile can start at boot.',
         subtitleId: 'profiles-subtitle',
         heroClass: 'arc-page-hero profiles-page-hero',
         sideClass: 'arc-page-hero-side',
@@ -704,7 +704,7 @@ export const profilesPage: Page = {
           el('span', { class: 'arc-hero-value', text: 'Tuning and game presets' }),
         ],
       }),
-      el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles…' })]),
+      el('div', { id: 'profiles-root', class: 'profiles-root' }, [el('p', { class: 'page-subtitle', text: 'Loading profiles...' })]),
     );
     void mount(ctx, container, visit);
   },
@@ -796,7 +796,7 @@ function mountDeviceStateGuard(ctx: PageContext, container: HTMLElement, root: H
     }
     clear(root);
     const noGpu = live.noIntel === true;
-    const title = noGpu ? 'No GPU available' : busy ? 'Loading device state…' : 'Device state not loaded yet';
+    const title = noGpu ? 'No GPU available' : busy ? 'Loading device state...' : 'Device state not loaded yet';
     // A failed retry wins; otherwise surface a boot failure verbatim (the
     // boot owner returns early and leaves caps/state null), so the guard
     // explains WHY it cannot render instead of repeating "try again".
@@ -804,11 +804,11 @@ function mountDeviceStateGuard(ctx: PageContext, container: HTMLElement, root: H
     const body = problem
       ? problem
       : noGpu
-        ? 'Arc Power could not find a selectable GPU on this machine.'
+        ? 'Arc Power found no selectable GPU on this machine.'
         : live.devices.length === 0
-          ? 'Waiting for the GPU inventory before the profile cards can render.'
+          ? 'Waiting for the GPU inventory before profiles can show.'
           : live.deviceId === null
-            ? 'No GPU is focused yet. Retry once the GPU inventory has settled.'
+            ? 'No GPU is focused yet. Retry once the GPU list is ready.'
             : 'The selected GPU\'s capabilities and settings are still loading.';
     root.append(el('section', { class: 'card profiles-device-guard', dataset: { profilesDeviceGuard: 'true' } }, [
       el('h2', { class: 'card-title', text: title }),
@@ -816,7 +816,7 @@ function mountDeviceStateGuard(ctx: PageContext, container: HTMLElement, root: H
       el('div', { class: 'profile-browser-actions' }, [
         el('button', {
           class: 'btn btn-primary btn-sm profiles-device-retry',
-          text: busy ? 'Retrying…' : 'Retry',
+          text: busy ? 'Retrying...' : 'Retry',
           disabled: busy,
           onClick: () => void retry(),
         }),
@@ -1158,7 +1158,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           ? el('p', { class: 'text-error game-catalog-empty', text: gameCatalogError })
           : gameCatalog.length
             ? el('div', { class: 'game-catalog-grid' }, cards)
-            : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games…' : 'No installed games were found.' }),
+            : el('p', { class: 'card-note game-catalog-empty', text: gameCatalogLoading || gameCatalogSession.loading || gameCatalogSession.scanLoading ? 'Loading installed games...' : 'No installed games were found.' }),
       ],
     });
     const gamesToggle = collapsibleSectionToggleButton({
@@ -1307,9 +1307,9 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('section', { class: 'profile-settings-section game-igs-settings' }, [
         el('h3', { class: 'profile-section-title', text: 'Frame Delivery' }),
         ...(gameProfileCapabilities.xeFg ? [settingRow('XeFG multiplier', 'Per-game frame-generation multiplier.', xeFg)] : []),
-        settingRow('Frame Synchronization', 'Sets the method used for vertically syncing the rendered image to the display.', frame),
+        settingRow('Frame Synchronization', 'Sets how the rendered image is synced vertically to the display.', frame),
         settingRow('FPS Limiter', 'Uses RTSS when available and the Intel driver limiter otherwise.', el('span', { class: 'profile-inline-control' }, [fps, fpsValue])),
-        settingRow('Low Latency Mode', 'Improves the responsiveness between user input and graphics rendering for a better gaming experience.', latency),
+        settingRow('Low Latency Mode', 'Reduces delay between your input and the rendered image.', latency),
       ]),
       el('p', { class: 'profile-capability-note', text: `When Use Profile is enabled for ${gameGpuLabel(targetDevice)}, its tuning preset and driver Graphics values apply to that GPU. Arc Image Sharpening and Arc Super Resolution are configured globally in Graphics and started with Scale.` }),
     ]);
@@ -1938,7 +1938,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
             },
           }));
           modeContent.append(
-            el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it; click to edit fan speed or temperature. Drag points or use Add/Remove and presets.' }),
+            el('p', { class: 'card-note fan-curve-help', text: 'Hover a point to inspect it. Click a point to edit fan speed or temperature.' }),
             stage,
             el('div', { class: 'fan-axis' }, [
               el('span', { text: `${domain.minT} °C` }),
@@ -2237,7 +2237,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         gameSettings = [...gameSettings.filter((item) => item.exePath !== game.exePath), result.settings];
         gameCatalogSession.settings = gameSettings;
         if (result.apply && result.apply.ok === false) {
-          toast('warn', 'Game settings saved, driver apply failed', result.apply.message ?? 'The per-game sidecar was saved, but the driver rejected one or more per-application settings.');
+          toast('warn', 'Game settings saved, driver apply failed', result.apply.message ?? 'The game settings were saved, but the driver rejected one or more per-application settings.');
         } else if (result.apply?.skipped === true) {
           toast('info', 'Game settings saved', result.apply.message ?? 'Enable Use Profile to apply these settings to the executable.');
         } else {
@@ -2319,7 +2319,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (!capture) return;
     const { settings, gpu: currentGpu } = capture;
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Could not save profile', 'The settings payload failed validation - this is a bug.');
+      toast('error', 'Could not save profile', 'Settings failed validation - this is a bug.');
       return;
     }
     try {
@@ -2342,7 +2342,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (!capture) return;
     const settings = capture.settings;
     if (!validateSettingsPayload(settings)) {
-      toast('error', 'Could not save profile', 'The settings payload failed validation - this is a bug.');
+      toast('error', 'Could not save profile', 'Settings failed validation - this is a bug.');
       return;
     }
     try {
@@ -2428,7 +2428,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // administrator access; retain the workerApply path for development and
       // legacy non-elevated sessions.
       if (ctx.store.get().workerApply && !ctx.store.get().elevated) {
-        toast('info', 'Administrator approval needed', 'Administrator approval is needed to apply GPU settings.');
+        toast('info', 'Administrator approval needed', 'You need administrator approval to apply GPU settings.');
       }
 
       let appliedResponse: Awaited<ReturnType<typeof api.applySettings>> | null = null;
@@ -2440,7 +2440,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       // A profile starts from stock: an old offset cannot conflict with a
       // saved VF curve, and the apply is a clean two-step transaction.
       if (!tuningStateIsStock(targetState, targetCaps)) {
-        toast('info', 'Resetting to stock before applying…', p.name);
+        toast('info', 'Resetting to stock before applying...', p.name);
         const resetState = await verifiedStockResetForProfile({
           deviceId: targetDeviceId, caps: targetCaps, state: targetState,
           isStock: tuningStateIsStock, resetToDefaults: api.resetToDefaults,
@@ -2574,7 +2574,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           toast('success', 'Profile activated',
             activation.message || 'Activated with the driver\'s re-solved curve within the ±50 MHz allowance.');
         } else if (activation?.status === 'normalized-divergent') {
-          toast('warn', 'Profile applied — revalidation needed',
+          toast('warn', 'Profile applied - revalidation needed',
             vfDivergenceMessage(
               activation.effectiveCurve?.map((point) => point.freqMhz) ?? null,
               activation.frequencyDeltas ?? null,
@@ -2590,7 +2590,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
           toast('warn', 'Profile activation not updated', activationFailureDetail(activation));
         }
       } else if (outcome.toast) {
-        const title = outcome.tone === 'error' ? 'Profile not activated' : 'Profile applied — revalidation needed';
+        const title = outcome.tone === 'error' ? 'Profile not activated' : 'Profile applied - revalidation needed';
         toast(outcome.tone, title, outcome.toast, rerunAction);
       }
       await refresh();
@@ -2646,7 +2646,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     if (profileWriteGuard.inFlight) return;
     control.disabled = true;
     control.setAttribute('aria-busy', 'true');
-    copy.textContent = wantActive ? 'Applying…' : 'Deactivating…';
+    copy.textContent = wantActive ? 'Applying...' : 'Deactivating...';
     // The runner acquires the guard, releases it before its final repaint and
     // repaints; the page never resets a guard it may not own.
     await runActiveProfileToggle(wantActive, {

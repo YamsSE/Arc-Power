@@ -394,7 +394,7 @@ function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
       tone: 'idle',
       head: 'Ready',
       sub: input.message
-        || (input.preview ? 'Preview run — no GPU writes.' : 'Plan ready — start when you are.'),
+        || (input.preview ? 'Preview run - no GPU writes.' : 'Plan ready - start when you are.'),
     };
   }
   if (input.running || status?.phase === 'running') {
@@ -424,10 +424,10 @@ function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
       // the step is under test the moment it owns the dial.
       return { tone: 'running', head: 'Testing ' + label, sub: input.message };
     }
-    return { tone: 'running', head: 'Tuning', sub: input.message || 'Running the staged sweep.' };
+    return { tone: 'running', head: 'Tuning', sub: input.message || 'Running the tuning steps.' };
   }
   if (status?.phase === 'restoring') {
-    return { tone: 'neutral', head: 'Restoring', sub: status.message || 'Returning to the pre-sweep settings.' };
+    return { tone: 'neutral', head: 'Restoring', sub: status.message || 'Restoring the pre-sweep settings.' };
   }
   if (status?.phase === 'cancelled') {
     return { tone: 'neutral', head: 'Cancelled', sub: status.message || 'The pre-sweep settings were restored.' };
@@ -436,14 +436,14 @@ function autoOcDialStateRaw(input: AutoOcDialInput): AutoOcDialState {
     return {
       tone: 'error',
       head: 'Stopped',
-      sub: status.failure?.detail || status.message || 'The sweep did not finish.',
+      sub: status.failure?.detail || status.message || 'The run did not finish.',
     };
   }
   if (status?.applied) {
-    return { tone: 'success', head: 'Complete', sub: 'Applied and verified; the profile is active.' };
+    return { tone: 'success', head: 'Complete', sub: 'Applied and verified. The profile is active.' };
   }
   if (status?.phase === 'completed') {
     return { tone: 'neutral', head: 'Finished', sub: status.message || 'No tuned settings were kept.' };
   }
-  return { tone: 'idle', head: 'Ready', sub: input.message || 'Plan ready — start when you are.' };
+  return { tone: 'idle', head: 'Ready', sub: input.message || 'Plan ready - start when you are.' };
 }

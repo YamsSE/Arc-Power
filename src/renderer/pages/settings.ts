@@ -83,7 +83,7 @@ export const settingsPage: Page = {
   render(container: HTMLElement, ctx: PageContext) {
     clear(container);
     const visit = ++settingsVisit;
-    container.append(el('div', { id: 'settings-root', class: 'settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings…' })]));
+    container.append(el('div', { id: 'settings-root', class: 'settings-root' }, [el('p', { class: 'page-subtitle', text: 'Loading settings...' })]));
     void mount(ctx, container, visit);
   },
 
@@ -209,7 +209,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('p', { class: 'card-note', text: 'Start with Windows only launches Arc Power. Start at boot (Profiles) is a separate setting that applies the active profile once Arc Power starts; either can keep the shared Windows startup registration active.' }),
       el('p', { class: 'card-note settings-state', role: 'status', text: !startupIntentKnown
         ? 'Could not read the saved launch preference. Retry to check it.'
-        : startupCheckPending ? 'Checking the saved preference and startup registration…'
+        : startupCheckPending ? 'Checking the saved preference and startup registration...'
         : launch.status === 'unknown' ? 'The saved preference is shown, but Windows startup registration could not be verified.'
         : launch.status === 'blocked' && bootState?.warning ? startupWarningText(bootState.warning)
         : launch.status === 'stale' && bootState?.warning ? startupWarningText(bootState.warning)
@@ -217,7 +217,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         : launch.status === 'profile-unverified' ? 'Profile boot apply is enabled, but its startup registration or active profile could not be verified. Check Profiles.'
         : launch.status === 'launch' ? 'Launch is enabled and its Windows startup registration is verified.'
         : launch.status === 'profile' ? 'Launch is disabled, but profile boot apply keeps the shared startup registration active.'
-        : 'Launch is disabled. No enabled preference is verified as owning the startup registration.' }),
+        : 'Launch is off, and no enabled setting is verified as owning the startup registration.' }),
       // Retiring the legacy ArcPowerBootApply task can fail once. That is a hint
       // whose copy names the administrator action, never a reason to disable the
       // toggle.
@@ -371,7 +371,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         save: (value) => api.profilesSettingsSave({ advancedOverlayHotkeyLetter: value }) },
       { key: 'scale', label: 'Post-process scale', short: 'Scaling', description: 'Start or stop selected-window scaling from any window.', off: 'None', modifier: true,
         save: (value) => api.postprocessSharpeningHotkeySet(value).then(() => undefined) },
-      { key: 'toggle', label: 'Start / stop recording', short: 'Record', description: 'Begin or finish video capture. Instant Replay continues independently.', off: '', modifier: false,
+      { key: 'toggle', label: 'Start / stop recording', short: 'Record', description: 'Start or stop video capture. Instant Replay continues independently.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { toggle: value } }) },
       { key: 'saveClip', label: 'Save Instant Replay', short: 'Replay', description: 'Export the configured Instant Replay window.', off: '', modifier: false,
         save: (value) => api.recordingSettingsSave({ hotkeys: { saveClip: value } }) },
@@ -426,7 +426,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
         el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'SHORTCUTS' }), el('h2', { class: 'recording-panel-title', text: 'Hotkeys' })]),
         el('span', { class: 'recording-panel-badge', text: 'Global' }),
       ]),
-      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to swap it, or NONE to turn it off.' }),
+      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to change it, or NONE to turn it off.' }),
       ...hotkeyRows.map(hotkeyRow),
     ]);
     const hiddenTabs = readHiddenTabs();
@@ -494,7 +494,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
           el('h2', { text: 'Maintenance & version' }),
-          el('p', { text: 'Manage local app data and check the installed version.' }),
+          el('p', { text: 'Clear or reset local data, and check the installed version.' }),
         ]),
         el('span', { class: 'settings-group-index', text: '03' }),
       ]),
@@ -504,7 +504,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
           el('h2', { text: 'Hotkeys' }),
-          el('p', { text: 'Review, swap, or disable every global shortcut.' }),
+          el('p', { text: 'Set, swap, or turn off global shortcuts.' }),
         ]),
         el('span', { class: 'settings-group-index', text: '04' }),
       ]),
@@ -514,7 +514,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
       el('div', { class: 'settings-group-heading' }, [
         el('div', {}, [
           el('h2', { text: 'Navigation' }),
-          el('p', { text: 'Hide sidebar tabs that are not part of your workflow.' }),
+          el('p', { text: 'Hide sidebar tabs you do not use.' }),
         ]),
         el('span', { class: 'settings-group-index', text: '05' }),
       ]),
@@ -534,7 +534,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const settingsHero = pageHero({
       kicker: 'SYSTEM CONTROL',
       title: 'Settings',
-      subtitle: 'Configure startup behavior, appearance, and local Arc Power maintenance.',
+      subtitle: 'Set startup behavior, appearance, and local Arc Power maintenance.',
       heroClass: 'arc-page-hero settings-page-hero',
       sideClass: 'arc-page-hero-side',
       side: [
@@ -545,7 +545,7 @@ async function mount(ctx: PageContext, container: HTMLElement, visit: number): P
     const search = el('input', {
       class: 'settings-search',
       type: 'search',
-      placeholder: 'Search settings…',
+      placeholder: 'Search settings...',
       'aria-label': 'Search settings',
     }) as HTMLInputElement;
     const resultCount = el('span', { class: 'settings-search-count', text: `${settingCards.length} sections` });

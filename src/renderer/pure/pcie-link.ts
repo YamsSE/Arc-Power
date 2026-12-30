@@ -98,7 +98,7 @@ export function pcieLinkTooltip(value: PcieLinkInfo | null | undefined): string 
   const source = typeof value?.source === 'string' && value.source ? value.source : 'parent';
   const attribution = endpoint ? '' : ' reported by ' + source + ' (ancestor link may differ from the GPU endpoint)';
   const current = 'Current: PCIe ' + link.currentSpeed.toFixed(1) + ' x' + link.currentWidth + attribution;
-  return current + '. Last system-info snapshot; the link may downtrain at idle and is not polled live.';
+  return current + '. From the last system-info snapshot. The link may downtrain at idle and is not polled live.';
 }
 
 /** Neutral, user-facing explanation for a missing link. It never asserts a cause. */
@@ -551,5 +551,5 @@ export function pcieDriverLinkTooltip(link: PcieDriverLink | null | undefined): 
   const reporter = link.source === 'mock' ? 'Mock Intel driver' : 'Intel driver';
   const current = reporter + ' reports PCIe ' + link.current.gen.toFixed(1) + ' x' + link.current.width
     + ' (link status: ' + status + ')';
-  return current + '. One-shot snapshot; not polled live.';
+  return current + '. One-shot snapshot. It is not polled live.';
 }

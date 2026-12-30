@@ -111,8 +111,8 @@ export function defaultRgbZonesState(): RgbZonesState {
 export type RgbEffectId = 'breathe' | 'rainbow';
 export type RgbEffectState = 'stopped' | 'playing' | 'failed';
 
-export const RGB_EFFECT_PLAYING_COPY = 'Effect playing — colours are streaming to the controller now. Stop restores the lighting from before Play.';
-export const RGB_EFFECT_FAILED_COPY = 'The effect stopped because a colour could not be sent to the RGB controller. It may already be partly applied — check the lighting, then try again.';
+export const RGB_EFFECT_PLAYING_COPY = 'Effect playing - colours are streaming to the controller now. Stop restores the lighting from before Play.';
+export const RGB_EFFECT_FAILED_COPY = 'The effect stopped because a colour could not be sent to the RGB controller. It may already be partly applied - check the lighting and try again.';
 
 /** Local page mode for the effect panel; 'static' never enters any payload. */
 export type RgbEffectArmed = 'static' | 'breathe' | 'rainbow';
@@ -681,7 +681,7 @@ export function rgbView(
       state: 'supported',
       title: board.vendorApp,
       board: board.name,
-      description: 'Colours are sent directly to the graphics-card controller — the Intel app is not needed. They are not stored on the card and may not survive a restart. Effects are not stored on the card either. Saved profiles are stored in Arc Power on this PC. The logo LED is white-only. In effects it stays white and changes only in brightness.',
+      description: 'Colours are sent directly to the graphics-card controller - the Intel app is not needed. They are not stored on the card and may not survive a restart. Effects are not stored on the card either. Saved profiles are stored in Arc Power on this PC. The logo LED is white-only; in effects it stays white and changes only in brightness.',
       actions: [
         { id: 'intel-apply-zones', label: 'Apply zones' },
         { id: 'intel-off', label: 'Off' },

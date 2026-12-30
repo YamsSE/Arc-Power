@@ -310,7 +310,7 @@ export const OC_MODES = [OC_MODE_STOCK, OC_MODE_ADVANCED];
 
 /** Stock-mode refusal: the value is beyond Intel's standard limit. */
 export const OC_MODE_REFUSAL_MSG =
-  'This value is beyond the standard Intel limit and Advanced OC Mode is off. Enable Advanced OC Mode to apply extended power/temperature limits. Nothing was changed.';
+  'This value is above the standard Intel limit and Advanced OC Mode is off. Turn on Advanced OC Mode to apply extended power and temperature limits. Nothing was changed.';
 /** Advanced-mode refusal: above the extended ceiling (never clamps). */
 export const OC_CEILING_REFUSAL_MSG =
   'This value is above the maximum the GPU can accept. Nothing was changed.';

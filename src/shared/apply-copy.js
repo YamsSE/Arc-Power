@@ -6,7 +6,7 @@
 // write min-pins instead of unlocking and resetToDefaults does not clear a
 // held lock), so the honest guidance is the reboot.
 export const LOCKED_MODE_GUIDANCE =
-  'Overclocking is locked on this GPU (voltage locked mode). The GPU lock is held - reboot to clear it, then apply changes.';
+  'Overclocking is locked on this GPU (voltage locked mode). The GPU lock is held - reboot to clear it, then apply again.';
 
 // A policy note is NOT a failure: the app's device-limits row disagrees with
 // the driver's own default (e.g. a policy PL cap below the driver default).

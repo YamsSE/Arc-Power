@@ -12,7 +12,7 @@ export const ASCENT_EVENTS = Object.freeze({ QUERY_MACHINE_INFO: 1, ERR: 2, READ
 export const ASCENT_ENCODER_START_ERROR_CODES = Object.freeze([-6, -8]);
 export const ASCENT_QSV_ENCODER_PREFERENCE = Object.freeze(['obs_qsv11_av1', 'obs_qsv11_hevc', 'obs_qsv11_v2']);
 export const RECORDING_GPU_ENCODER_SELECTION_PREFIX = 'arc-gpu-encoder:v1:';
-export const RECORDING_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
+export const RECORDING_ENGINE_IDLE_MESSAGE = 'Capture engine is idle until you start recording.';
 const DEFAULT_SHUTDOWN_MS = 1500;
 const DEFAULT_PROBE_MS = 15000;
 // The native replay muxer can signal replay_ready before Windows releases the

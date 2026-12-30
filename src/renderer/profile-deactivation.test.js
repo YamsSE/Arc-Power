@@ -167,8 +167,8 @@ test('the switch is checked only when the target GPU resolves to this row', () =
   assert.equal(onA.action, 'deactivate');
   assert.equal(onA.disabled, false);
   assert.equal(onA.ariaLabel, 'Deactivate A on Arc A770');
-  assert.equal(onA.title, 'Deactivate on Arc A770; GPU settings stay as they are.');
-  assert.equal(onA.busyLabel, 'Deactivating…');
+  assert.equal(onA.title, 'Deactivate on Arc A770 - GPU settings stay as they are.');
+  assert.equal(onA.busyLabel, 'Deactivating...');
 
   // GPU B's row is resolved against GPU B, never the focused GPU.
   const onB = activeProfileSwitchState(switchInput({ settings, profile: twoGpus[1], targetDeviceKey: 'gpuB' }));
@@ -181,7 +181,7 @@ test('the switch is checked only when the target GPU resolves to this row', () =
   assert.equal(wrongGpu.action, 'activate');
   assert.equal(wrongGpu.title, 'Apply this profile and make it active on Arc A770');
   assert.equal(wrongGpu.ariaLabel, 'Activate B on Arc A770');
-  assert.equal(wrongGpu.busyLabel, 'Applying…');
+  assert.equal(wrongGpu.busyLabel, 'Applying...');
 });
 
 test('a missing target GPU and duplicate IDs disable the switch with their own copy', () => {

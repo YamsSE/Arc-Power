@@ -33,7 +33,7 @@ export interface RecoveredRetestNotice {
 /** A notice asks the host again; it is never evidence that a candidate exists. */
 export function recoveredRetestMessage(status: RecoveredRetestStatus): string {
   switch (status.state) {
-    case 'available': return 'Recovered settings are ready to re-apply and test. The saved candidate is applied again and validated by a new test.';
+    case 'available': return 'Recovered settings are ready to re-apply and test. A new test re-applies the saved candidate and validates it.';
     case 'blocked':
       switch (status.reason) {
         case 'recovery_pending': return 'Retesting is blocked while recovery is pending.';
@@ -41,7 +41,7 @@ export function recoveredRetestMessage(status: RecoveredRetestStatus): string {
         case 'reconciliation_required': return 'Retesting is blocked until recovery is reconciled.';
         case 'device_unavailable': return 'Retesting is blocked because the device is unavailable.';
       }
-      return 'Retesting is blocked until the host proves every safety gate.';
+      return 'Retesting is blocked until every safety gate is proven.';
     case 'unavailable':
       switch (status.reason) {
         case 'no_proven_candidate': return 'No proven settings are available for retesting.';
@@ -51,12 +51,12 @@ export function recoveredRetestMessage(status: RecoveredRetestStatus): string {
     case 'consumed': return 'The recovered settings retest is no longer available.';
     case 'stale': return 'Recovered settings information is out of date.';
     case 'committed': return 'The recovered settings test passed; the candidate was kept.';
-    case 'restored': return 'The recovered settings test did not keep the candidate; the previous settings were restored and verified.';
+    case 'restored': return 'The recovered settings test did not keep the candidate. The previous settings were restored and verified.';
     case 'in_progress': return 'The recovered settings test is running.';
     case 'recovery_blocked':
       return status.reason === 'restore_verified_pending_clear'
-        ? 'The previous settings were restored and verified; the recovery record is still being cleared.'
-        : 'The recovered settings test did not finish; recovery is still pending.';
+        ? 'The previous settings were restored and verified. The recovery record is still being cleared.'
+        : 'The recovered settings test did not finish. Recovery is still pending.';
   }
   return 'Recovered settings status is unavailable.';
 }
@@ -75,7 +75,7 @@ export function createRecoveredRetestNotice(
       const silentUnsupportedStartup = !payload && status.state === 'unavailable' && status.reason === 'not_supported';
       if (current === generation && !silentUnsupportedStartup) render(recoveredRetestMessage(status));
     } catch {
-      if (current === generation) render('Recovered settings status could not be read.');
+      if (current === generation) render('Could not read recovered settings status.');
     }
   };
 }
@@ -125,7 +125,7 @@ export function createRecoveredRetestFlow(deps: RecoveredRetestFlowDeps) {
     try {
       status = await deps.read();
     } catch {
-      if (current === generation) deps.render({ message: 'Recovered settings status could not be read.' });
+      if (current === generation) deps.render({ message: 'Could not read recovered settings status.' });
       return;
     }
     // A stale async reply changes nothing: a newer refresh owns the surface.

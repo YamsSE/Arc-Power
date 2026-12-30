@@ -21,8 +21,8 @@
 // in postprocessSelectionAvailabilityUntilKnown: it is readiness, not a second
 // reading of the payload's absent member.
 
-export const CAPTURE_PAUSED_SCALE_NOTE = "Screen capture isn't included in this build, so Scale is unavailable.";
-export const CAPTURE_PAUSED_ASR_NOTE = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
+export const CAPTURE_PAUSED_SCALE_NOTE = "Screen capture is not included in this build, so Scale is unavailable.";
+export const CAPTURE_PAUSED_ASR_NOTE = "Screen capture is not included in this build, so Arc Super Resolution is unavailable.";
 
 export interface PostprocessCaptureStatus {
   capturePaused?: boolean | null;

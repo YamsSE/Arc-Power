@@ -41,29 +41,29 @@ pub fn run_portable_update_if_requested(args: &[String]) -> Result<Option<i32>, 
         return Err("Invalid portable update paths or digest".into());
     }
     if !target.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| extension.eq_ignore_ascii_case("exe")) {
-        return Err("Portable update target is not an executable".into());
+        return Err("The portable update target is not an executable.".into());
     }
     let inherited_target = std::env::var_os("PORTABLE_EXECUTABLE_FILE").map(PathBuf::from)
-        .ok_or("Portable wrapper identity is unavailable")?;
+        .ok_or("The portable wrapper identity is unavailable")?;
     if !same_windows_path(&target, &inherited_target) {
-        return Err("Portable update target does not match the active wrapper".into());
+        return Err("The portable update target does not match the active wrapper.".into());
     }
     let staging_root_path = std::env::temp_dir().join("arc-power-updates");
     reject_update_reparse(&staging_root_path)?;
     let staging_root = staging_root_path.canonicalize()
-        .map_err(|_| "Portable update staging directory is unavailable")?;
+        .map_err(|_| "The portable update staging folder is unavailable.")?;
     reject_update_reparse(&downloaded)?;
-    let downloaded = downloaded.canonicalize().map_err(|_| "Downloaded portable update is unavailable")?;
+    let downloaded = downloaded.canonicalize().map_err(|_| "The downloaded portable update is unavailable.")?;
     if !downloaded.starts_with(&staging_root)
         || downloaded.file_name().and_then(|name| name.to_str()).is_none_or(|name| !name.eq_ignore_ascii_case("Arc-Power_Portable.exe")) {
-        return Err("Downloaded portable update is outside its fixed staging directory".into());
+        return Err("The downloaded portable update is outside its fixed staging folder.".into());
     }
     reject_update_reparse(&target)?;
-    let target = target.canonicalize().map_err(|error| format!("Cannot resolve portable wrapper: {error}"))?;
-    if downloaded == target { return Err("Downloaded portable update cannot replace itself".into()); }
-    if hash_file(&downloaded)? != expected_digest { return Err("Downloaded update SHA-256 does not match its receipt".into()); }
+    let target = target.canonicalize().map_err(|error| format!("Could not resolve the portable wrapper: {error}"))?;
+    if downloaded == target { return Err("The downloaded portable update cannot replace itself.".into()); }
+    if hash_file(&downloaded)? != expected_digest { return Err("The downloaded update SHA-256 does not match its receipt.".into()); }
     let downloaded_size = fs::metadata(&downloaded).map_err(|error| error.to_string())?.len();
-    if downloaded_size == 0 || downloaded_size > 1024 * 1024 * 1024 { return Err("Downloaded portable update has an invalid size".into()); }
+    if downloaded_size == 0 || downloaded_size > 1024 * 1024 * 1024 { return Err("The downloaded portable update has an invalid size.".into()); }
 
     if let Some(wrapper_pid) = wrapper_pid {
         // The NSIS script uses ExecWait for the host and exits only after that
@@ -75,37 +75,37 @@ pub fn run_portable_update_if_requested(args: &[String]) -> Result<Option<i32>, 
         // their own PID; those launchers do not keep their image open.
         crate::lifecycle::wait_process_exit(parent_pid, Duration::from_secs(60))?;
     }
-    let parent = target.parent().ok_or("Portable wrapper has no parent directory")?;
+    let parent = target.parent().ok_or("The portable wrapper has no parent folder.")?;
     reject_update_reparse(parent)?;
-    let stem = target.file_name().ok_or("Portable wrapper name is invalid")?.to_string_lossy();
+    let stem = target.file_name().ok_or("The portable wrapper name is invalid.")?.to_string_lossy();
     let staged = parent.join(format!("{stem}.arc-power-update-{parent_pid}.tmp"));
     let backup = parent.join(format!("{stem}.arc-power-backup-{parent_pid}.tmp"));
-    if staged.exists() || backup.exists() { return Err("A previous portable update recovery file needs attention".into()); }
+    if staged.exists() || backup.exists() { return Err("A previous portable update recovery file is still present.".into()); }
     let mut source = File::open(&downloaded).map_err(|error| error.to_string())?;
     let mut stage_file = OpenOptions::new().write(true).create_new(true).open(&staged)
-        .map_err(|error| format!("Cannot stage portable update: {error}"))?;
+        .map_err(|error| format!("Could not stage the portable update: {error}"))?;
     if let Err(error) = std::io::copy(&mut source, &mut stage_file) {
         let _ = fs::remove_file(&staged);
-        return Err(format!("Cannot copy portable update: {error}"));
+        return Err(format!("Could not copy the portable update: {error}"));
     }
-    stage_file.sync_all().map_err(|error| format!("Cannot flush portable update: {error}"))?;
+    stage_file.sync_all().map_err(|error| format!("Could not flush the portable update: {error}"))?;
     drop(stage_file);
     if hash_file(&staged)? != expected_digest {
         let _ = fs::remove_file(&staged);
-        return Err("Staged portable update failed SHA-256 verification".into());
+        return Err("The staged portable update failed SHA-256 verification.".into());
     }
 
     if let Err(error) = fs::rename(&target, &backup) {
         let _ = fs::remove_file(&staged);
-        return Err(format!("Cannot preserve the current portable wrapper: {error}"));
+        return Err(format!("Could not keep the current portable wrapper: {error}"));
     }
     if let Err(error) = fs::rename(&staged, &target) {
         let restored = fs::rename(&backup, &target).is_ok();
         let _ = fs::remove_file(&staged);
         return Err(if restored {
-            format!("Cannot install portable update; the previous wrapper was restored: {error}")
+            format!("Could not install the portable update. The previous wrapper was restored: {error}")
         } else {
-            format!("Cannot install portable update and could not restore the previous wrapper; recovery file: {}", backup.display())
+            format!("Could not install the portable update and could not restore the previous wrapper. Recovery file: {}", backup.display())
         });
     }
     let target_matches = hash_file(&target).is_ok_and(|digest| digest == expected_digest)
@@ -114,9 +114,9 @@ pub fn run_portable_update_if_requested(args: &[String]) -> Result<Option<i32>, 
         let _ = fs::remove_file(&target);
         let restored = fs::rename(&backup, &target).is_ok();
         return Err(if restored {
-            "Portable update replacement failed verification; the previous wrapper was restored".into()
+            "The portable update replacement failed verification. The previous wrapper was restored.".into()
         } else {
-            format!("Portable update replacement failed verification; recovery file: {}", backup.display())
+            format!("The portable update replacement failed verification. Recovery file: {}", backup.display())
         });
     }
 
@@ -131,12 +131,12 @@ pub fn run_portable_update_if_requested(args: &[String]) -> Result<Option<i32>, 
         let _ = fs::remove_file(&target);
         let restored = fs::rename(&backup, &target).is_ok();
         return Err(if restored {
-            format!("Updated portable wrapper could not be relaunched; the previous wrapper was restored: {error}")
+            format!("The updated portable wrapper could not be relaunched. The previous wrapper was restored: {error}")
         } else {
-            format!("Updated portable wrapper could not be relaunched; recovery file: {} ({error})", backup.display())
+            format!("The updated portable wrapper could not be relaunched. Recovery file: {} ({error})", backup.display())
         });
     }
-    fs::remove_file(&backup).map_err(|error| format!("Update succeeded, but the previous wrapper backup remains at {}: {error}", backup.display()))?;
+    fs::remove_file(&backup).map_err(|error| format!("The update succeeded, but the previous wrapper backup remains at {}: {error}", backup.display()))?;
     Ok(Some(0))
 }
 
@@ -150,7 +150,7 @@ fn same_windows_path(left: &Path, right: &Path) -> bool {
 fn reject_update_reparse(path: &Path) -> Result<(), String> {
     for ancestor in path.ancestors() {
         if !ancestor.exists() { continue; }
-        let metadata = fs::symlink_metadata(ancestor).map_err(|error| format!("Cannot inspect update path: {error}"))?;
+        let metadata = fs::symlink_metadata(ancestor).map_err(|error| format!("Could not inspect the update path: {error}"))?;
         #[cfg(windows)]
         let reparse = {
             use std::os::windows::fs::MetadataExt;
@@ -158,7 +158,7 @@ fn reject_update_reparse(path: &Path) -> Result<(), String> {
         };
         #[cfg(not(windows))]
         let reparse = metadata.file_type().is_symlink();
-        if reparse { return Err(format!("Update path contains a link or reparse point: {}", ancestor.display())); }
+        if reparse { return Err(format!("The update path contains a link or reparse point: {}", ancestor.display())); }
     }
     Ok(())
 }
@@ -175,29 +175,29 @@ fn wait_portable_wrapper_exit(pid: u32, expected_executable: &Path, timeout: Dur
         let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             if GetLastError() == ERROR_INVALID_PARAMETER { return Ok(()); }
-            return Err(format!("Cannot observe portable launcher process: {}", std::io::Error::last_os_error()));
+            return Err(format!("Could not observe the portable launcher process: {}", std::io::Error::last_os_error()));
         }
         let mut buffer = vec![0u16; 32768];
         let mut length = buffer.len() as u32;
         if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) == 0 {
             CloseHandle(process);
-            return Err(format!("Cannot verify portable launcher process: {}", std::io::Error::last_os_error()));
+            return Err(format!("Could not verify the portable launcher process: {}", std::io::Error::last_os_error()));
         }
         let image = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
         if !same_windows_path(&image, expected_executable) {
             CloseHandle(process);
-            return Err("Portable launcher process does not match the active wrapper".into());
+            return Err("The portable launcher process does not match the active wrapper.".into());
         }
         let result = WaitForSingleObject(process, timeout.as_millis().min(u32::MAX as u128) as u32);
         CloseHandle(process);
         if result == WAIT_OBJECT_0 { Ok(()) }
-        else { Err("Portable launcher did not exit within 60 seconds; update cancelled".into()) }
+        else { Err("The portable launcher did not exit within 60 seconds. The update was cancelled.".into()) }
     }
 }
 
 #[cfg(not(windows))]
 fn wait_portable_wrapper_exit(_pid: u32, _expected_executable: &Path, _timeout: Duration) -> Result<(), String> {
-    Err("Portable wrapper updates require Windows".into())
+    Err("Portable wrapper updates require Windows.".into())
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
@@ -218,7 +218,7 @@ pub fn run_installer_if_requested(args: &[String]) -> Result<Option<i32>, String
     // A legacy registration may still invoke this host with `--uninstall`; do
     // not treat that as a normal launch, and point at the shipped uninstaller.
     if args.len() == 1 && args[0] == "--uninstall" {
-        return Err("Arc Power is removed by uninstall.exe from its install folder, or from Apps & features".into());
+        return Err("Remove Arc Power with uninstall.exe from its install folder, or from Apps & features.".into());
     }
     let Some(mode) = crate::lifecycle::installer_mode(args)? else { return Ok(None); };
     match mode {
@@ -260,9 +260,9 @@ fn apply_nsis_installed_update(parent_pid: u32, setup: &Path, install_dir: &Path
     validate_installed_update_setup(setup)?;
     reject_update_reparse(install_dir)?;
     let install_dir = install_dir.canonicalize()
-        .map_err(|error| format!("Cannot resolve the registered Arc Power install folder: {error}"))?;
+        .map_err(|error| format!("Could not resolve the registered Arc Power install folder: {error}"))?;
     if !install_dir.join("Arc Power.exe").is_file() {
-        return Err(format!("Arc Power is not installed in the registered folder: {}", install_dir.display()));
+        return Err(format!("Arc Power is not installed in the registered folder: {}.", install_dir.display()));
     }
     crate::lifecycle::wait_process_exit(parent_pid, Duration::from_secs(60))?;
     let command_line = nsis_update_command_line(setup, &install_dir)?;
@@ -286,14 +286,14 @@ fn validate_installed_update_setup(setup: &Path) -> Result<(), String> {
     let root = std::env::temp_dir().join("arc-power-updates");
     reject_update_reparse(&root)?;
     let root = root.canonicalize()
-        .map_err(|_| "The update staging folder is unavailable; download the update again")?;
+        .map_err(|_| "The update staging folder is unavailable. Download the update again.")?;
     reject_update_reparse(setup)?;
-    let setup = setup.canonicalize().map_err(|_| "The downloaded update setup is unavailable")?;
+    let setup = setup.canonicalize().map_err(|_| "The downloaded update setup is unavailable.")?;
     if !setup.starts_with(&root) {
-        return Err("The downloaded update setup is outside the fixed update staging folder".into());
+        return Err("The downloaded update setup is outside the fixed update staging folder.".into());
     }
     if !setup.is_file() {
-        return Err("The downloaded update setup is not a file".into());
+        return Err("The downloaded update setup is not a file.".into());
     }
     Ok(())
 }
@@ -303,9 +303,9 @@ fn validate_installed_update_setup(setup: &Path) -> Result<(), String> {
 /// quote such a path, so the caller appends this argument with `raw_arg`.
 #[cfg(windows)]
 fn nsis_update_arguments(install_dir: &Path) -> Result<Vec<String>, String> {
-    let install_dir = install_dir.to_str().ok_or("Arc Power install folder is not representable on the command line")?;
+    let install_dir = install_dir.to_str().ok_or("The Arc Power install folder cannot be passed on the command line.")?;
     if install_dir.chars().any(|character| matches!(character, '\0' | '\r' | '\n' | '"')) {
-        return Err("Arc Power install folder cannot be passed to the setup".into());
+        return Err("The Arc Power install folder cannot be passed to the setup.".into());
     }
     Ok(vec!["/S".to_owned(), format!("/D={install_dir}")])
 }
@@ -342,22 +342,22 @@ fn complete_installed_update(
     relaunch: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let Some(code) = exit_code else {
-        return Err("Arc Power Setup ended without an exit code; the update was not completed and Arc Power was not restarted".into());
+        return Err("Arc Power Setup ended without an exit code. The update was not completed and Arc Power was not restarted.".into());
     };
     if code != 0 {
         return Err(format!(
-            "Arc Power Setup failed with exit code {code}; the update was not completed and Arc Power was not restarted. Run Arc-Power_Installer.exe again."
+            "Arc Power Setup failed with exit code {code}. The update was not completed and Arc Power was not restarted. Run Arc-Power_Installer.exe again."
         ));
     }
     let executable = install_dir.join("Arc Power.exe");
     if !executable.is_file() {
         return Err(format!(
-            "Arc Power Setup reported success but {} is missing; Arc Power was not restarted. Run Arc-Power_Installer.exe again.",
+            "Arc Power Setup reported success, but {} is missing. Arc Power was not restarted. Run Arc-Power_Installer.exe again.",
             executable.display()
         ));
     }
     relaunch(&executable).map_err(|error| format!(
-        "Arc Power was updated but could not be restarted automatically: {error}. Start Arc Power from {}.",
+        "Arc Power was updated, but it could not be restarted automatically: {error}. Start Arc Power from {}.",
         install_dir.display()
     ))
 }

@@ -3,7 +3,7 @@
 use super::{display_color_capabilities::ColorCapabilityClassification, display_color_state::ColorState};
 use serde_json::{json, Value};
 
-const MANAGED_REASON: &str = "Values shown are Arc Power settings, starting from defaults. Applying replaces the corresponding IGS color adjustments; changes made in IGS are not read here.";
+const MANAGED_REASON: &str = "These values are Arc Power settings, starting from defaults. Applying replaces the matching IGS color adjustments. Changes made in IGS are not read here.";
 const NO_SETTER: &str = "Display color adjustment is not available in this driver runtime.";
 const NO_BLOCK: &str = "The required display color block is unavailable or ambiguous.";
 

@@ -295,7 +295,7 @@ export function rebarState(controller: Pick<VideoControllerInfo, 'rebarActive' |
     typeof controller?.rebarBarBytes === 'number' ? `BAR: ${controller.rebarBarBytes} bytes` : null,
     controller?.rebarDriver ? `driver: ${controller.rebarDriver}` : null,
   ].filter(Boolean);
-  return { label: 'ReBAR ?', level: 'unknown', title: details.length ? `ReBAR unknown — ${details.join('; ')}` : 'ReBAR unknown — not yet read or unavailable' };
+  return { label: 'ReBAR ?', level: 'unknown', title: details.length ? `ReBAR unknown - ${details.join('; ')}` : 'ReBAR unknown - not yet read or unavailable' };
 }
 
 /**

@@ -75,7 +75,7 @@ export async function resolveDisplayState(
     return { state: await displayGet(selectedDeviceId), deviceId: selectedDeviceId };
   }
   if (firstError !== undefined) throw firstError;
-  throw new Error('No graphics adapter is available; refresh Graphics and try again.');
+  throw new Error('No graphics adapter is available. Refresh Graphics and try again.');
 }
 
 export const DISPLAY_NO_DISPLAYS_MESSAGE = 'No display settings are available on this GPU.';

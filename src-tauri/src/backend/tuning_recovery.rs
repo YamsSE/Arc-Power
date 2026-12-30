@@ -1332,7 +1332,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
         StockVerdict::Stock => return match confirmation_stock_prove(hw, t, &witness, log.as_deref_mut())? {
             (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
             (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
-            (StockVerdict::NotStock(reason), _) => Err(format!("recovery: {reason}; the confirmation read did not prove stock")),
+            (StockVerdict::NotStock(reason), _) => Err(format!("recovery: {reason}. The confirmation read did not prove stock")),
         },
         StockVerdict::Unprovable(reason) => {
             if !a380_unknown_pair_reset_eligible(&witness, &state, t) { return Err(unprovable_restore(&reason)); }
@@ -1354,16 +1354,16 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
     let reset = reset?;
     if unknown_pair_reset {
         if matches!(reset, DriverReset::Unavailable) {
-            return Err("recovery: driver reset unavailable; full stock unverified; no corrective power write was sent".into());
+            return Err("recovery: the driver reset is unavailable. Full stock is unverified. No corrective power write was sent.".into());
         }
         if let Err(error) = revalidate_with(hw, t) {
-            let message = format!("recovery: reset attempted; full stock unverified; the GPU may be partly reset: {error}");
+            let message = format!("recovery: reset attempted. Full stock is unverified. The GPU may be partly reset: {error}");
             return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
         }
         let (post_state, _, seq) = match read_state_logged(hw, t, RecoveryReadPhase::PostReset, Some(&witness), log.as_deref_mut()) {
             Ok(read) => read,
             Err(error) => {
-                let message = format!("recovery: reset attempted; full stock unverified; the GPU may be partly reset: {error}");
+                let message = format!("recovery: reset attempted. Full stock is unverified. The GPU may be partly reset: {error}");
                 return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
             }
         };
@@ -1373,7 +1373,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
             else if matches!(witness.prove(&post_state, t.device_key()), StockVerdict::NotStock(_)) { "one or more controls remain away from their defaults" }
             else if a380_lock_indeterminate(&witness, &state) || a380_lock_indeterminate(&witness, &post_state) { "GPU lock state is indeterminate and factory sustained/burst defaults lack trusted provenance" }
             else { "factory sustained/burst defaults lack trusted provenance" };
-        let message = format!("recovery: reset attempted; full stock unverified ({reason}); the GPU may be partly reset");
+        let message = format!("recovery: reset attempted. Full stock is unverified ({reason}). The GPU may be partly reset");
         return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, seq.into_iter().collect(), if seq.is_some() { Some(RecoveryWarningStockVerdict::Unprovable) } else { None }));
     }
     match reset {
@@ -1399,7 +1399,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                                 if a380_power_triple_differs(hw, t, &witness, &state) {
                                     power_patched = true;
                                     if let Err(error) = hw.restore_a380_stock_power(t, &stock) {
-                                        let message = format!("recovery: the A380 stock power patch failed: {error}; no further power write was sent");
+                                        let message = format!("recovery: the A380 stock power patch failed: {error}. No further power write was sent");
                                         return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Unprovable, message, vec![], None));
                                     }
                                     revalidate_with(hw, t)?;
@@ -1409,7 +1409,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                                             (StockVerdict::Stock, _) => return settle_stock(hw, t, &witness, log),
                                             (StockVerdict::Unprovable(reason), _) => return Err(unprovable_restore(&reason)),
                                             (StockVerdict::NotStock(reason), seq) => {
-                                                let message = format!("recovery: {reason}; the GPU may be partly reset");
+                                                let message = format!("recovery: {reason}. The GPU may be partly reset");
                                                 return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
                                             }
                                         },
@@ -1429,7 +1429,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                         if sole_fan_curve_mismatch(t, &witness, &state) {
                             revalidate_with(hw, t)?;
                             if let Err(error) = hw.patch_reset(t, &json!({"fanMode": "auto"})) {
-                                let message = format!("recovery: the driver reset succeeded, but the guarded fan Auto patch failed: {error}; the GPU may be partly reset and the fan state is unverified");
+                                let message = format!("recovery: the driver reset succeeded, but the guarded fan Auto patch failed: {error}. The GPU may be partly reset and the fan state is unverified");
                                 return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Unprovable, message, vec![], None));
                             }
                             revalidate_with(hw, t)?;
@@ -1439,13 +1439,13 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                                     (StockVerdict::Stock, _) => return settle_stock(hw, t, &witness, log),
                                     (StockVerdict::Unprovable(reason), _) => return Err(unprovable_restore(&reason)),
                                     (StockVerdict::NotStock(reason), seq) => {
-                                        let message = format!("recovery: the confirmation read after the fan Auto patch did not prove stock ({reason}); the GPU may be partly reset");
+                                        let message = format!("recovery: the confirmation read after the fan Auto patch did not prove stock ({reason}). The GPU may be partly reset");
                                         return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
                                     }
                                 },
                                 StockVerdict::Unprovable(reason) => return Err(unprovable_restore(&reason)),
                                 StockVerdict::NotStock(reason) => {
-                                    let message = format!("recovery: the fan Auto patch did not prove full stock ({reason}); the GPU may be partly reset");
+                                    let message = format!("recovery: the fan Auto patch did not prove full stock ({reason}). The GPU may be partly reset");
                                     return Err(record_warning_error(log.as_deref_mut(), RecoveryWarningState::Possible, message, after_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)));
                                 }
                             }
@@ -1454,7 +1454,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                     }
                 }
             }
-            let message = format!("recovery: stock was not proven after the driver reset ({last}); the GPU may be partly reset");
+            let message = format!("recovery: stock was not proven after the driver reset ({last}). The GPU may be partly reset");
             Err(record_warning_error(log, RecoveryWarningState::Possible, message, last_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
         }
         DriverReset::Unavailable => {
@@ -1466,7 +1466,7 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
             let state = hw.patch_reset(t, &settings)?;
             if let Some(stock) = a380_power {
                 if let Err(error) = hw.restore_a380_stock_power(t, &stock) {
-                    let message = format!("recovery: the A380 stock power patch failed: {error}; no further power write was sent");
+                    let message = format!("recovery: the A380 stock power patch failed: {error}. No further power write was sent");
                     return Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None));
                 }
                 revalidate_with(hw, t)?;
@@ -1476,13 +1476,13 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                         (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
                         (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
                         (StockVerdict::NotStock(reason), seq) => {
-                            let message = format!("recovery: {reason}; the GPU may be partly reset");
+                            let message = format!("recovery: {reason}. The GPU may be partly reset");
                             Err(record_warning_error(log, RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
                         }
                     },
                     StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                     StockVerdict::NotStock(reason) => {
-                        let message = format!("recovery: {reason}; the GPU may be partly reset");
+                        let message = format!("recovery: {reason}. The GPU may be partly reset");
                         Err(record_warning_error(log, RecoveryWarningState::Possible, message, after_seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
                     }
                 };
@@ -1492,13 +1492,13 @@ fn restore_stock_inner(hw: &dyn RecoveryHardware, t: &RecoveryTarget, mut log: O
                     (StockVerdict::Stock, _) => settle_stock(hw, t, &witness, log),
                     (StockVerdict::Unprovable(reason), _) => Err(unprovable_restore(&reason)),
                     (StockVerdict::NotStock(reason), seq) => {
-                        let message = format!("recovery: {reason}; the GPU may be partly reset");
+                        let message = format!("recovery: {reason}. The GPU may be partly reset");
                         Err(record_warning_error(log, RecoveryWarningState::Possible, message, seq.into_iter().collect(), Some(RecoveryWarningStockVerdict::NotStock)))
                     }
                 },
                 StockVerdict::Unprovable(reason) => Err(unprovable_restore(&reason)),
                 StockVerdict::NotStock(reason) => {
-                    let message = format!("recovery: {reason}; the GPU may be partly reset");
+                    let message = format!("recovery: {reason}. The GPU may be partly reset");
                     Err(record_warning_error(log, RecoveryWarningState::Unprovable, message, vec![], None))
                 }
             }
@@ -2807,20 +2807,20 @@ mod tests {
     #[test]
     fn partial_reset_warning_uses_direct_branch_evidence_and_validates_read_seqs() {
         let (mut hw, target) = a770_fan_setup("curve"); hw.patch_error = Some("the driver refused the fan write".into()); let mut log1 = RecoveryEvidenceLog::new();
-        let reason1 = "recovery: the driver reset succeeded, but the guarded fan Auto patch failed: the driver refused the fan write; the GPU may be partly reset and the fan state is unverified";
+        let reason1 = "recovery: the driver reset succeeded, but the guarded fan Auto patch failed: the driver refused the fan write. The GPU may be partly reset and the fan state is unverified";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log1), Err(reason1.into())); assert_warning(&log1, reason1, warning(RecoveryWarningState::Unprovable, reason1, vec![], None));
         let original = log1.partial_reset_warning().cloned(); assert!(log1.record_warning(warning(RecoveryWarningState::Possible, "second", vec![1], Some(RecoveryWarningStockVerdict::NotStock))).is_err()); assert_eq!(log1.partial_reset_warning(), original.as_ref());
         let (hw, target) = a770_fan_setup("curve"); let curve = hw.reset_state.clone(); let mut auto = curve.clone(); auto["fanMode"] = json!("auto"); *hw.patch_state.lock().unwrap() = Some(auto.clone()); hw.read_states.lock().unwrap().extend([Ok(curve.clone()), Ok(auto), Ok(curve)]);
-        let mut log = RecoveryEvidenceLog::new(); let reason2 = "recovery: the confirmation read after the fan Auto patch did not prove stock (fan mode is curve, stock is auto); the GPU may be partly reset";
+        let mut log = RecoveryEvidenceLog::new(); let reason2 = "recovery: the confirmation read after the fan Auto patch did not prove stock (fan mode is curve, stock is auto). The GPU may be partly reset";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason2.into())); assert_eq!(log.reads()[3].phase, RecoveryReadPhase::Confirmation); assert_warning(&log, reason2, warning(RecoveryWarningState::Possible, reason2, vec![4], Some(RecoveryWarningStockVerdict::NotStock)));
-        let (hw, target) = a770_fan_setup("curve"); let mut log = RecoveryEvidenceLog::new(); let reason3 = "recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto); the GPU may be partly reset";
+        let (hw, target) = a770_fan_setup("curve"); let mut log = RecoveryEvidenceLog::new(); let reason3 = "recovery: the fan Auto patch did not prove full stock (fan mode is curve, stock is auto). The GPU may be partly reset";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason3.into())); assert_eq!(log.reads()[2].phase, RecoveryReadPhase::FanPatch); assert_warning(&log, reason3, warning(RecoveryWarningState::Possible, reason3, vec![3], Some(RecoveryWarningStockVerdict::NotStock)));
         let (row, target) = log_target(48); let hw = FakeHardware::new(&row); let (stock, raised) = (hw.reset_state.clone(), hw.evidence.state.clone()); for _ in 0..6 { hw.read_states.lock().unwrap().extend([Ok(stock.clone()), Ok(raised.clone())]); }
-        let mut log = RecoveryEvidenceLog::new(); let reason4 = "recovery: stock was not proven after the driver reset (powerLimitW is 140, stock default is 100); the GPU may be partly reset";
+        let mut log = RecoveryEvidenceLog::new(); let reason4 = "recovery: stock was not proven after the driver reset (powerLimitW is 140, stock default is 100). The GPU may be partly reset";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason4.into())); assert_eq!(log.reads()[12].phase, RecoveryReadPhase::Confirmation); assert_warning(&log, reason4, warning(RecoveryWarningState::Possible, reason4, vec![13], Some(RecoveryWarningStockVerdict::NotStock)));
-        let (row, target) = log_target(49); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; hw.read_states.lock().unwrap().push(Ok(hw.evidence.state.clone())); let mut log = RecoveryEvidenceLog::new(); let reason5 = "recovery: powerLimitW is 140, stock default is 100; the GPU may be partly reset";
+        let (row, target) = log_target(49); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; hw.read_states.lock().unwrap().push(Ok(hw.evidence.state.clone())); let mut log = RecoveryEvidenceLog::new(); let reason5 = "recovery: powerLimitW is 140, stock default is 100. The GPU may be partly reset";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason5.into())); assert_eq!(log.reads().len(), 2); assert_warning(&log, reason5, warning(RecoveryWarningState::Possible, reason5, vec![2], Some(RecoveryWarningStockVerdict::NotStock)));
-        let (row, target) = log_target(50); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; let mut notstock = hw.reset_state.clone(); notstock["fanMode"] = json!("fixed"); *hw.patch_state.lock().unwrap() = Some(notstock); let mut log = RecoveryEvidenceLog::new(); let reason6 = "recovery: fan mode is fixed, stock is auto; the GPU may be partly reset";
+        let (row, target) = log_target(50); let mut hw = FakeHardware::new(&row); hw.reset = DriverReset::Unavailable; let mut notstock = hw.reset_state.clone(); notstock["fanMode"] = json!("fixed"); *hw.patch_state.lock().unwrap() = Some(notstock); let mut log = RecoveryEvidenceLog::new(); let reason6 = "recovery: fan mode is fixed, stock is auto. The GPU may be partly reset";
         assert_eq!(restore_stock_logged(&hw, &target, &mut log), Err(reason6.into())); assert_eq!(seqs(&log), vec![1]); assert_warning(&log, reason6, warning(RecoveryWarningState::Unprovable, reason6, vec![], None));
         let (row, target) = log_target(51); let mut reads = RecoveryEvidenceLog::new(); assert!(prove_stock_logged(&FakeHardware::new(&row), &target, &mut reads).is_ok());
         assert!(validate_partial_reset_warning(&warning(RecoveryWarningState::Unprovable, "r", vec![], None), reads.reads()).is_ok());

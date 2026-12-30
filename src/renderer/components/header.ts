@@ -130,7 +130,7 @@ export class GpuHeader {
     // now lives in the titlebar-left next to the corner icon. The gpu-meta
     // shows the boot error when present, otherwise empty.
     const gpuMeta = noIntelPresentation
-      ? 'Non supported GPU'
+      ? 'Unsupported GPU'
       : s.bootError ?? '';
     // M162: show every detected GPU in the global shell header without making
     // any one adapter look globally focused. Tuning and Graphics own focus.

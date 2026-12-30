@@ -17,7 +17,7 @@ function finite(value: number | null | undefined): number | null {
 export function coreTempCell(coreC: number | null | undefined): TempCell {
   const core = finite(coreC);
   if (core === null) return { text: '—', title: '' };
-  return { text: Math.round(core) + '°C', title: 'core °C' };
+  return { text: Math.round(core) + '°C', title: 'Core temperature' };
 }
 
 /**
@@ -33,15 +33,15 @@ export function coreVramTempCell(
 ): TempCell {
   const core = finite(coreC);
   const vram = finite(vramC);
-  const title = 'core °C | VRAM °C';
+  const title = 'Core | VRAM temperature';
   if (vram !== null && core !== null) {
     return { text: Math.round(core) + '°C | ' + Math.round(vram) + '°C', title };
   }
   if (vram !== null) {
-    return { text: '— | ' + Math.round(vram) + '°C', title: title + ' (core unavailable)' };
+    return { text: '— | ' + Math.round(vram) + '°C', title: title + ' (core temperature unavailable)' };
   }
   if (core !== null) {
-    return { text: Math.round(core) + '°C', title: 'core °C (VRAM unavailable)' };
+    return { text: Math.round(core) + '°C', title: 'Core temperature (VRAM temperature unavailable)' };
   }
   return { text: '—', title: '' };
 }

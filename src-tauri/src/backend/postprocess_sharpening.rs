@@ -37,8 +37,8 @@ pub const IDLE_SCALE_COMMAND: &str = "SCALE 0 0 0 0";
 // pause copy must describe the BUILD, never the user's system. A diagnostic
 // build may open one gate; the sentences below stay effect-scoped so the other
 // effect still tells the truth.
-pub const SHARPENING_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Scale is unavailable.";
-pub const ASR_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
+pub const SHARPENING_PAUSED_REASON: &str = "Screen capture is not included in this build, so Scale is unavailable.";
+pub const ASR_PAUSED_REASON: &str = "Screen capture is not included in this build, so Arc Super Resolution is unavailable.";
 pub const TURN_ON_FIRST: &str = "Turn on Arc Image Sharpening or Arc Super Resolution before pressing Scale.";
 pub const NO_GAME_SELECTED: &str = "No game window was selected. Focus a game first, then press Scale again.";
 pub const HELPER_MISSING: &str = "The included screen sharpening helper is missing or damaged.";
@@ -2749,7 +2749,7 @@ mod tests {
     #[test]
     fn pause_copy_never_blames_the_users_system() {
         assert_eq!(SHARPENING_PAUSED_REASON,
-            "Screen capture isn't included in this build, so Scale is unavailable.");
+            "Screen capture is not included in this build, so Scale is unavailable.");
         assert!(!SHARPENING_PAUSED_REASON.contains("on this system"), "{SHARPENING_PAUSED_REASON}");
         assert!(!ASR_PAUSED_REASON.contains("on this system"), "{ASR_PAUSED_REASON}");
     }

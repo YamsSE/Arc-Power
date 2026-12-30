@@ -191,7 +191,7 @@ export function classifyVfApplyOutcome(
   if (latched) {
     return {
       adopt: false,
-      rejectText: 'VF cleanup pending — verified stock recovery required before applying VF changes.',
+      rejectText: 'VF cleanup pending - verified stock recovery required before applying VF changes.',
       latched: true,
       diagnostic,
     };
@@ -238,8 +238,8 @@ export function classifyVfApplyOutcome(
       const stockFreq = effective?.[point.idx]?.freqMhz
         ?? (requested?.[point.idx] ? requested[point.idx].freqMhz - point.reqNormFMhz : 0);
       rejectText = point.idx === 0
-        ? 'Point 1 is at the ' + stockFreq + ' MHz stock frequency — Intel kept stock frequency; your edit was not applied.'
-        : 'Point ' + (point.idx + 1) + ' is at the ' + stockFreq + ' MHz maximum — Intel kept stock frequency; your edit was not applied.';
+        ? 'Point 1 is at the ' + stockFreq + ' MHz stock frequency - Intel kept stock frequency; your edit was not applied.'
+        : 'Point ' + (point.idx + 1) + ' is at the ' + stockFreq + ' MHz maximum - Intel kept stock frequency; your edit was not applied.';
     } else {
       rejectText = 'Intel kept stock frequency; your edit was not applied.';
     }

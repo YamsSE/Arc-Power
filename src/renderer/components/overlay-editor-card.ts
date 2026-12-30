@@ -286,7 +286,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     }
     if (dirtyStatus) {
       dirtyStatus.textContent = dirty
-        ? 'Unsaved layout changes.'
+        ? 'Unsaved changes to this layout.'
         : editing ? 'Layout matches the saved version.' : '';
     }
     if (cancelButton) {
@@ -298,7 +298,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
 
   function updateFooter(): void {
     if (saveButton) {
-      saveButton.textContent = busy ? 'Saving…' : 'Save layout';
+      saveButton.textContent = busy ? 'Saving...' : 'Save layout';
       saveButton.disabled = busy || !editing;
     }
     if (cancelButton) cancelButton.disabled = busy;
@@ -340,7 +340,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       syncVisualSelection();
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay appearance could not be changed', errorText(error));
+      toast('error', 'Could not change overlay appearance.', errorText(error));
     }
   }
 
@@ -370,7 +370,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       visuals = { ...visuals, monitoredDeviceKeys: previous };
       paintVisuals();
       updatePreview();
-      toast('error', 'Overlay GPU monitoring could not be changed', errorText(error));
+      toast('error', 'Could not change overlay GPU monitoring.', errorText(error));
     }
   }
 
@@ -409,7 +409,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
 
   function beginEdit(layout: OverlayLayout): void {
     if (isDirty()) {
-      saveError = 'Save or discard your current changes before opening another layout.';
+      saveError = 'Save or discard your changes before opening another layout.';
       updateFooter();
       return;
     }
@@ -521,7 +521,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       host.onApplied();
     } catch (error) {
       saveError = errorText(error);
-      toast('error', 'Overlay layout could not be saved', saveError);
+      toast('error', 'Could not save the overlay layout.', saveError);
     } finally {
       // Clear the in-flight flag BEFORE repainting. paintShell()/paintList()
       // build every layout action with disabled: busy; painting while busy was
@@ -540,7 +540,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
   async function use(id: string): Promise<void> {
     if (busy) return;
     if (isDirty()) {
-      saveError = 'Save or discard your current changes before applying another layout.';
+      saveError = 'Save or discard your changes before applying another layout.';
       updateFooter();
       return;
     }
@@ -558,7 +558,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       toast('success', 'Overlay layout applied', 'The HUD re-renders with the selected sections.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be applied', errorText(error));
+      toast('error', 'Could not apply the overlay layout.', errorText(error));
     } finally {
       busy = false;
       paintList();
@@ -580,10 +580,10 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       pendingDelete = null;
       if (editing?.id === id) closeEditor();
       baseStats = [...(doc.layouts.find((layout) => layout.id === doc?.activeId)?.stats ?? baseStats)];
-      toast('success', 'Overlay layout deleted', 'The remaining layouts are unchanged.');
+      toast('success', 'Overlay layout deleted', 'Your other layouts are unchanged.');
       host.onApplied();
     } catch (error) {
-      toast('error', 'Overlay layout could not be deleted', errorText(error));
+      toast('error', 'Could not delete the overlay layout.', errorText(error));
     } finally {
       busy = false;
       paintShell();
@@ -608,7 +608,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         paintVisuals();
         updatePreview();
       }
-      toast('error', 'Overlay provider could not be changed', errorText(error));
+      toast('error', 'Could not change the overlay provider.', errorText(error));
     }
   }
 
@@ -669,7 +669,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         dataset: { overlayAction: 'new-layout' },
         onClick: () => {
           if (isDirty()) {
-            saveError = 'Save or discard your current changes before creating another layout.';
+            saveError = 'Save or discard your changes before creating another layout.';
             updateFooter();
             return;
           }
@@ -686,7 +686,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       return;
     }
     if (!doc) {
-      listHost.append(el('p', { class: 'card-note', text: 'Loading layouts…' }));
+      listHost.append(el('p', { class: 'card-note', text: 'Loading layouts...' }));
       placeShortcuts();
       return;
     }
@@ -734,7 +734,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
     }
     listHost.append(
       list,
-      el('p', { class: 'card-note', text: 'Older layouts open as the legacy line stack and migrate when saved.' }),
+      el('p', { class: 'card-note', text: 'Older layouts open as the legacy line stack. They migrate when you save them.' }),
     );
     placeShortcuts();
   }
@@ -1068,7 +1068,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
 
   function buildAddSection(metrics: boolean): HTMLElement {
     const present = new Set(draftRows.flatMap((row) => overlayRowCategories(row)));
-    const options: Array<{ value: string; label: string }> = [{ value: '', label: 'Add or restore section…' }];
+    const options: Array<{ value: string; label: string }> = [{ value: '', label: 'Add or restore section...' }];
     const usedRemoved = new Set<string>();
     for (const category of Object.keys(CATEGORY_LABELS) as OverlayRowCategory[]) {
       if (present.has(category)) continue;
@@ -1334,7 +1334,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
               : selected.filter((key) => key !== device.key);
             if (next.length === 0) {
               (event.target as HTMLInputElement).checked = true;
-              toast('info', 'Keep one GPU selected', 'The overlay needs at least one monitored GPU.');
+              toast('info', 'Keep one GPU selected', 'Select at least one GPU for the overlay to monitor.');
               return;
             }
             void commitDeviceKeys(next);
@@ -1621,7 +1621,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
       } else {
         editorHost.append(el('div', { class: 'overlay-editor-placeholder' }, [
           el('h3', { class: 'overlay-editor-subtitle', text: 'No layout selected' }),
-          el('p', { class: 'card-note', text: 'Edit a saved layout, or create a new one to start from the current HUD.' }),
+          el('p', { class: 'card-note', text: 'Edit a saved layout, or create a new one from the current HUD.' }),
         ]));
       }
       placeShortcuts();
@@ -1707,7 +1707,7 @@ export function createOverlayEditorCard(host: OverlayEditorHost): OverlayEditorC
         el('div', { class: 'overlay-editor-shell-head' }, [
           el('div', {}, [
             el('h3', { class: 'overlay-editor-subtitle', text: 'Layout editor' }),
-            el('p', { class: 'card-note', text: 'One surface for the section plan, metrics, and visuals.' }),
+            el('p', { class: 'card-note', text: 'One place for the section plan, metrics, and visuals.' }),
           ]),
         ]),
         nameRow,

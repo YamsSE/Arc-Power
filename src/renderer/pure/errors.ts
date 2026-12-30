@@ -43,23 +43,23 @@ export const CONTROL_LABELS: Record<string, string> = {
 };
 
 const ERROR_MESSAGES: Record<OcErrorCode, string> = {
-  'waiver-not-set': 'The warranty waiver is not accepted for this GPU. Accept the waiver and apply again.',
-  'out-of-range': 'The value is outside the range supported by this GPU - the slider clamps to the supported range.',
+  'waiver-not-set': 'The warranty waiver is not accepted for this GPU. Accept it and apply again.',
+  'out-of-range': 'The value is outside the range this GPU supports - the slider clamps to the supported range.',
   // M22: the sentence lives in src/shared/apply-copy.js so the tray and the
   // boot path say the same thing as the renderer.
   'locked-mode': LOCKED_MODE_GUIDANCE,
-  'reset-required': 'This GPU requires a reset before the value can be applied. Reset the device and apply again.',
+  'reset-required': 'This GPU needs a reset before it can apply the value. Reset the device, then apply again.',
   unsupported: 'This control is not supported on this GPU.',
-  'unavailable-symbol': 'The IGCL runtime on this driver is missing the API for this control - update the Intel graphics driver.',
-  'invalid-argument': 'The driver rejected the value as invalid - update the Intel graphics driver and try again.',
-  'permission-denied': 'The driver denied this global setting. Update the Intel graphics driver or apply it from Intel Graphics Software; no value was changed.',
+  'unavailable-symbol': "This driver's IGCL runtime has no API for this control. Update the Intel graphics driver.",
+  'invalid-argument': 'The driver rejected the value as invalid. Update the Intel graphics driver, then try again.',
+  'permission-denied': 'The driver denied this global setting. Update the Intel graphics driver or apply it from Intel Graphics Software. No value was changed.',
   'driver-adjustment-out-of-range': 'The driver changed the VF curve beyond the supported normalization range. The editor shows the live curve, but the apply was not accepted.',
-  'driver-noop': 'IGCL returned success, but the live VF curve stayed unchanged during verification, so the apply was not accepted.',
+  'driver-noop': 'IGCL returned success, but the live VF curve stayed unchanged during verification. The apply was not accepted.',
   'io-failed': 'The GPU driver did not accept the value (read-back mismatch).',
-  'driver-adjusted': 'The GPU driver returned a VF curve beyond one reported driver step. The apply was not accepted, and the requested draft remains available for editing.',
+  'driver-adjusted': 'The GPU driver returned a VF curve beyond one reported driver step. The apply was not accepted; your requested draft is still editable.',
   'readback-unverified': 'The current LIVE VF curve could not be verified before the write, so no curve write was sent.',
   'readback-unstable': 'The LIVE VF curve could not be read consistently, so the write could not be verified. Wait for the driver to settle, then read the curve again before another apply.',
-  'readback-upward': 'The driver returned a point above the requested curve, so the apply was not accepted. The previous LIVE curve was restored; re-apply within the supported curve.',
+  'readback-upward': 'The driver returned a point above the requested curve, so the apply was not accepted. The previous LIVE curve was restored. Re-apply within the supported curve.',
   'driver-invalid-readback': 'The driver returned an invalid LIVE VF curve.',
   'cleanup-pending': 'The previous state could not be fully verified after the apply. Refresh, then re-check this setting before applying again.',
   'dependency-failed': 'This control was skipped because a required tuning change did not verify.',
@@ -118,7 +118,7 @@ export function voltageNotRestoredText(per: import('../types.ts').PerControlResu
   const strong = rollbackProvenClear
     || (per.igclOffsetCleared === true && per.rollback?.attempted !== true && baselineProvenClear);
   if (strong) {
-    return `Voltage offset is currently 0 mV (stock); the profile's ${requestedMv} mV was not restored. `
+    return `The voltage offset is 0 mV (stock); the profile's ${requestedMv} mV was not restored. `
       + 'The driver did not accept the write. Refresh, then apply again.';
   }
   if (per.stateMayHaveChanged === true) {
@@ -164,7 +164,7 @@ export function unverifiedApplyText(per: import('../types.ts').PerControlResult 
   const message = typeof per?.message === 'string' ? per.message.trim() : '';
   if (message && !/^The GPU driver refused the change/.test(message)) return message;
   return 'The driver accepted the change, but its read-back could not confirm it. '
-    + 'The value may or may not be applied; refresh after the driver settles, then re-check this setting.';
+    + 'The value may or may not be applied. Refresh after the driver settles, then re-check this setting.';
 }
 
 export interface ResetFailureEvidence {

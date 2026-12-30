@@ -168,7 +168,7 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
   if (parsedBody.truncated) {
     bodyRegion.append(el('p', {
       class: 'changelog-truncated',
-      text: 'Release notes were truncated because they were too long.',
+      text: 'Release notes were truncated - they were too long.',
     }));
   }
 
@@ -209,7 +209,7 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
 
   let subtitle: string;
   if (opts.mode === 'preview') {
-    subtitle = 'Example preview — sample release notes below';
+    subtitle = 'Example preview - sample release notes below';
   } else if (typeof opts.errorText === 'string' && opts.errorText.trim() !== '') {
     subtitle = 'Release notes could not be loaded.';
   } else if (typeof opts.previousVersion === 'string' && opts.previousVersion.trim() !== '') {
@@ -233,7 +233,7 @@ export function openChangelogDialog(opts: ChangelogDialogOptions): Promise<void>
     const href = validHtmlUrl;
     footer.append(el('button', {
       class: 'btn btn-ghost changelog-github', type: 'button',
-      text: 'View full release on GitHub ↗',
+      text: 'View full release on GitHub',
       onClick: () => { openLink(href); },
     }));
   }

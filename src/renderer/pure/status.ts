@@ -114,13 +114,13 @@ export function worstLevel(levels: HealthLevel[]): HealthLevel {
  */
 export function driverRow(input: HealthInput): HealthRow {
   if (input.hasIntelGpu === false) {
-    return { id: 'driver', label: 'Driver installed', level: 'warn', detail: 'No Intel Driver Found' };
+    return { id: 'driver', label: 'Driver installed', level: 'warn', detail: 'No Intel driver found' };
   }
   const h = input.health;
   if (!h) {
     return input.bootError
       ? { id: 'driver', label: 'Driver installed', level: 'error', detail: input.bootError }
-      : { id: 'driver', label: 'Driver installed', level: 'unknown', detail: 'Waiting for the health report…' };
+      : { id: 'driver', label: 'Driver installed', level: 'unknown', detail: 'Waiting for the health report...' };
   }
   if (h.error || !h.igclLoaded) {
     return { id: 'driver', label: 'Driver installed', level: 'error', detail: h.error ?? 'IGCL runtime not loaded' };
@@ -154,7 +154,7 @@ export function deviceRow(input: HealthInput): HealthRow {
   if (input.bootError) {
     return { id: 'device', label: 'GPU 1 Detected', level: 'error', detail: input.bootError };
   }
-  return { id: 'device', label: 'GPU 1 Detected', level: 'unknown', detail: 'Searching for a graphics device…' };
+  return { id: 'device', label: 'GPU 1 Detected', level: 'unknown', detail: 'Searching for a graphics device...' };
 }
 
 /**
@@ -241,15 +241,15 @@ export function isStockState(state: DeviceState | null, caps: Capabilities | nul
  */
 export function ocRow(input: HealthInput): HealthRow {
   if (input.hasIntelGpu === false) {
-    return { id: 'oc', label: 'OC status', level: 'ok', detail: 'No Overclock Applied' };
+    return { id: 'oc', label: 'OC status', level: 'ok', detail: 'No overclock applied' };
   }
   const stock = isStockState(input.state, input.caps);
   if (stock === null) {
-    return { id: 'oc', label: 'OC status', level: 'unknown', detail: 'Waiting for device…' };
+    return { id: 'oc', label: 'OC status', level: 'unknown', detail: 'Waiting for device...' };
   }
   return stock
-    ? { id: 'oc', label: 'OC status', level: 'ok', detail: 'No Overclock Applied' }
-    : { id: 'oc', label: 'OC status', level: 'ok', detail: 'Overclock Applied' };
+    ? { id: 'oc', label: 'OC status', level: 'ok', detail: 'No overclock applied' }
+    : { id: 'oc', label: 'OC status', level: 'ok', detail: 'Overclock applied' };
 }
 
 /**
@@ -264,14 +264,14 @@ export function ocRow(input: HealthInput): HealthRow {
  */
 export function waiverRow(input: HealthInput): HealthRow {
   if (input.overclockingSupported === false) {
-    return { id: 'waiver', label: 'OC waiver', level: 'ok', detail: 'No OC Capabilities = No OC Waiver' };
+    return { id: 'waiver', label: 'OC waiver', level: 'ok', detail: 'No OC capabilities, so no OC waiver.' };
   }
   if (input.waiverAccepted === null) {
-    return { id: 'waiver', label: 'OC waiver', level: 'unknown', detail: 'Waiting for device…' };
+    return { id: 'waiver', label: 'OC waiver', level: 'unknown', detail: 'Waiting for device...' };
   }
   return input.waiverAccepted
     ? { id: 'waiver', label: 'OC waiver', level: 'ok', detail: 'Accepted' }
-    : { id: 'waiver', label: 'OC waiver', level: 'error', detail: 'Not Accepted' };
+    : { id: 'waiver', label: 'OC waiver', level: 'error', detail: 'Not accepted' };
 }
 
 /**
@@ -282,12 +282,12 @@ export function waiverRow(input: HealthInput): HealthRow {
  */
 export function appRow(input: HealthInput): HealthRow {
   if (input.health) {
-    return { id: 'app', label: 'Arc Power working', level: 'ok', detail: 'App & Service Running' };
+    return { id: 'app', label: 'Arc Power working', level: 'ok', detail: 'App and service running' };
   }
   if (input.bootError) {
     return { id: 'app', label: 'Arc Power working', level: 'error', detail: input.bootError };
   }
-  return { id: 'app', label: 'Arc Power working', level: 'unknown', detail: 'Booting…' };
+  return { id: 'app', label: 'Arc Power working', level: 'unknown', detail: 'Booting...' };
 }
 
 /** All health rows in display order (M3-C-I: the clocks row is removed;

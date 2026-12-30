@@ -65,7 +65,7 @@ function reasonFor(unavailable: GraphicsUnavailable, adapterName: string): strin
   const message = oneLine(unavailable.message);
   switch (unavailable.code) {
     case 'os-only-row':
-      return `${subject} is listed by Windows, but it exposes no Intel graphics driver controls.`;
+      return `${subject} is listed by Windows but exposes no Intel graphics driver controls.`;
     case 'unsupported-vendor':
       return `${subject} is not managed by the Intel graphics driver.`;
     case 'igcl-open-failed':

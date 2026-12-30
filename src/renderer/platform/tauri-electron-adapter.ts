@@ -27,7 +27,7 @@ export async function initializeBridge(): Promise<void> {
     const failure = document.createElement('div');
     failure.setAttribute('role', 'alert');
     failure.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#101522;color:#f4f7ff;padding:32px;font:16px system-ui;white-space:pre-wrap';
-    failure.textContent = `Arc Power lost its background service.\n${payload}\nClose and restart Arc Power before making further changes.`;
+    failure.textContent = `Arc Power lost its background service.\n${payload}\nClose and restart Arc Power before you make any more changes.`;
     document.body.append(failure);
   });
   window.addEventListener('unload', () => { stopEvents?.(); stopFailures?.(); stopEvents = null; listeners.clear(); }, { once: true });

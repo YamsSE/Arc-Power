@@ -56,7 +56,7 @@ let rgbEffectPollTimer: ReturnType<typeof setTimeout> | null = null;
 let rgbLeaveEffectPlaying = false;
 const rgbPlayCoordinator = createRgbPlayCoordinator({ invokeStop: () => api.intelRgbEffectStop() });
 
-const NATIVE_SEND_FAILED = 'The colour could not be sent to the RGB controller. It may already be partly applied — check the lighting, then try again.';
+const NATIVE_SEND_FAILED = 'The colour could not be sent to the RGB controller. It may already be partly applied - check the lighting and try again.';
 
 type RgbTabId = 'themes' | 'fans' | 'ring' | 'back' | 'logo';
 
@@ -402,7 +402,7 @@ export const rgbPage: Page = {
       });
       const def = RGB_ZONES.find((z) => z.id === zone);
       const tabLabel = zone === 'fan1' || zone === 'fan2' ? 'Fans' : def?.label ?? zone;
-      node.append(svgEl('title', { textContent: `${def?.label ?? zone} — show ${tabLabel} tab` }));
+      node.append(svgEl('title', { textContent: `${def?.label ?? zone} - open the ${tabLabel} tab` }));
       node.addEventListener('click', () => activateZone(zone));
       node.addEventListener('mouseenter', () => setHotZone(zone));
       node.addEventListener('mouseleave', () => setHotZone(null));
@@ -610,8 +610,8 @@ export const rgbPage: Page = {
             el('span', { text: 'On' }),
           ]),
         ]),
-        ...(def.id === 'ring' ? [el('p', { class: 'rgb-native-note', text: 'Ring — 50 LEDs around the card edge.' })] : []),
-        ...(def.id === 'back' ? [el('p', { class: 'rgb-native-note', text: 'Back — 8 LEDs on the rear strip.' })] : []),
+        ...(def.id === 'ring' ? [el('p', { class: 'rgb-native-note', text: 'Ring: 50 LEDs around the card edge.' })] : []),
+        ...(def.id === 'back' ? [el('p', { class: 'rgb-native-note', text: 'Back: 8 LEDs on the rear strip.' })] : []),
         ...(def.kind === 'rgb' ? [
           el('div', { class: 'rgb-zone-row' }, [
             el('span', { class: 'rgb-zone-label', text: 'Colour' }),
@@ -633,7 +633,7 @@ export const rgbPage: Page = {
             el('span', { class: 'rgb-zone-hex', text: rgbZone!.colourHex.toUpperCase() }),
           ]),
         ] : [
-          el('p', { class: 'rgb-native-note', text: 'The logo LED is white-only — it has no colour control, and stays white in effects.' }),
+          el('p', { class: 'rgb-native-note', text: 'The logo LED is white-only: it has no colour control and stays white in effects.' }),
         ]),
         el('div', { class: 'rgb-zone-row' }, [
           el('span', { class: 'rgb-zone-label', text: def.kind === 'white' ? 'Intensity' : 'Brightness' }),
@@ -674,7 +674,7 @@ export const rgbPage: Page = {
               draw();
             },
           }),
-          el('span', { text: def.kind === 'white' ? 'Include in effect — brightness only, stays white' : 'Include in effect' }),
+          el('span', { text: def.kind === 'white' ? 'Include in effect - brightness only, stays white' : 'Include in effect' }),
         ]),
       ]);
     }
@@ -755,14 +755,14 @@ export const rgbPage: Page = {
             selectedProfileId = env.profile.id;
             formMode = null;
             overwriteCandidate = null;
-            toast('success', 'Profile saved', `“${validation.name}” is stored in Arc Power on this PC.`);
+            toast('success', 'Profile saved', `"${validation.name}" is stored in Arc Power on this PC.`);
             draw();
             focusAfter(`[data-profile-row="${env.profile.id}"]`);
           } else {
             const env = await api.rgbProfileRename({ id: mode.id, name: validation.name });
             applyEnvelope(env);
             formMode = null;
-            toast('success', 'Profile renamed', `“${validation.name}”`);
+            toast('success', 'Profile renamed', `"${validation.name}"`);
             draw();
           }
         } catch (err) {
@@ -790,7 +790,7 @@ export const rgbPage: Page = {
           applyEnvelope(env);
           if (selectedProfileId === profile.id) selectedProfileId = null;
           deleteCandidateId = null;
-          toast('success', 'Profile deleted', `“${profile.name}” was removed from Arc Power on this PC.`);
+          toast('success', 'Profile deleted', `"${profile.name}" was removed from Arc Power on this PC.`);
           draw();
           focusAfter('.rgb-profiles-heading');
         } catch (err) {
@@ -811,8 +811,8 @@ export const rgbPage: Page = {
           if (id && profile) {
             const streams = profile.effectArmed !== 'static' && profile.effect.targets.length > 0;
             toast('success', 'Startup profile set', streams
-              ? `“${profile.name}” will be applied and its effect will start playing when Arc Power starts.`
-              : `“${profile.name}” static colours will be sent when Arc Power starts.`);
+              ? `"${profile.name}" will be applied and its effect will start playing when Arc Power starts.`
+              : `"${profile.name}" static colours will be sent when Arc Power starts.`);
           } else {
             toast('success', 'Startup profile off', 'No RGB profile will be applied when Arc Power starts.');
           }
@@ -827,8 +827,8 @@ export const rgbPage: Page = {
       }
       const stagedMatchesApplied = ackedZones !== null && rgbZonesEqual(zoneState, ackedZones);
       const saveHint = stagedMatchesApplied
-        ? 'These are the colours currently shown in the controls — and on the card.'
-        : 'Save stores the colours and effect currently shown in the controls — not what is on the card right now. Press Apply zones first if you want this profile to match the card.';
+        ? 'The controls and the card show the same colours.'
+        : 'Save stores the colours and effect shown in the controls, not what is on the card now. Press Apply zones first to match the card.';
       const formEl = formMode ? el('div', { class: 'rgb-profile-form' }, [
         el('input', {
           class: 'rgb-profile-input',
@@ -850,14 +850,14 @@ export const rgbPage: Page = {
             }
           },
         }),
-        el('p', { class: 'rgb-native-note', text: formMode.mode === 'rename' ? 'Renaming only changes the name — colours, effect and startup setting stay the same.' : saveHint }),
+        el('p', { class: 'rgb-native-note', text: formMode.mode === 'rename' ? 'Renaming changes only the name. Colours, effect and the startup setting stay the same.' : saveHint }),
         ...(formError ? [el('p', { class: 'rgb-profile-form-error', role: 'alert', text: formError })] : []),
         ...(formMode.mode === 'save' && overwriteCandidate ? [
           el('div', { class: 'rgb-confirm-box' }, [
-            el('p', { class: 'rgb-confirm-title', text: `Overwrite “${overwriteCandidate.name}”?` }),
+            el('p', { class: 'rgb-confirm-title', text: `Overwrite "${overwriteCandidate.name}"?` }),
             el('p', {
               class: 'rgb-native-note',
-              text: `A profile called “${overwriteCandidate.name}” already exists. Saving will replace its colours and effect with the colours currently shown in the controls. This cannot be undone.` + (startupRgbProfileId === overwriteCandidate.id ? ' This is your startup profile.' : ''),
+              text: `A profile called "${overwriteCandidate.name}" already exists. Saving replaces its colours and effect with the controls as shown. This cannot be undone.` + (startupRgbProfileId === overwriteCandidate.id ? ' This is your startup profile.' : ''),
             }),
             el('div', { class: 'rgb-zone-row' }, [
               el('button', {
@@ -916,15 +916,15 @@ export const rgbPage: Page = {
             ]),
             el('p', { class: 'rgb-profile-summary', text: rgbProfileSummary(profile) }),
             ...(isStartup && profile.effectArmed !== 'static' && profile.effect.targets.length > 0
-              ? [el('p', { class: 'rgb-effect-hint', text: 'Startup sends its static colours and starts its effect. Press Stop on this page to stop it.' })]
+              ? [el('p', { class: 'rgb-effect-hint', text: 'At startup, Arc Power sends its static colours and starts its effect. Press Stop on this page to stop it.' })]
               : []),
           ]),
           ...(deleteCandidateId === profile.id ? [
             el('div', { class: 'rgb-confirm-box' }, [
-              el('p', { class: 'rgb-confirm-title', text: `Delete “${profile.name}”?` }),
+              el('p', { class: 'rgb-confirm-title', text: `Delete "${profile.name}"?` }),
               el('p', {
                 class: 'rgb-native-note',
-                text: 'It will be removed from Arc Power on this PC. This cannot be undone.' + (isStartup ? ' It is also your startup profile — startup apply will be turned off.' : ''),
+                text: 'It will be removed from Arc Power on this PC. This cannot be undone.' + (isStartup ? ' It is also your startup profile - startup apply will be turned off.' : ''),
               }),
               el('div', { class: 'rgb-zone-row' }, [
                 el('button', {
@@ -987,14 +987,14 @@ export const rgbPage: Page = {
           el('h3', { class: 'rgb-panel-heading rgb-profiles-heading', tabindex: '-1', text: 'Your profiles' }),
           el('span', { class: 'badge', text: 'Yours' }),
         ]),
-        el('p', { class: 'rgb-native-note', text: 'Saved looks are stored in Arc Power on this PC — not on your graphics card. Colours are sent directly to the card when you press Apply or Play, so the Intel app is not needed.' }),
-        el('p', { class: 'rgb-native-note', text: 'When Arc Power starts, the startup profile is applied once — its static colours are sent, and its effect starts playing if it has one. Press Stop on this page to stop the effect. This does not start Arc Power with Windows; that is the separate Start with Windows setting.' }),
+        el('p', { class: 'rgb-native-note', text: 'Saved looks are stored in Arc Power on this PC, not on your graphics card. Press Apply or Play to send colours directly to the card; the Intel app is not needed.' }),
+        el('p', { class: 'rgb-native-note', text: 'When Arc Power starts, the startup profile is applied once: its static colours are sent and its effect starts playing if it has one. Press Stop on this page to stop the effect. This does not start Arc Power with Windows; that is the separate Start with Windows setting.' }),
         ...(startupProfile ? [
           el('p', {
             class: 'rgb-native-note',
             text: startupIsEffect
-              ? `Startup profile: ${startupProfile.name} — it will be applied and its effect will start playing when Arc Power starts.`
-              : `Startup profile: ${startupProfile.name} — its static colours will be sent when Arc Power starts.`,
+              ? `Startup profile: ${startupProfile.name}. Applied when Arc Power starts, and its effect will start playing.`
+              : `Startup profile: ${startupProfile.name}. Its static colours will be sent when Arc Power starts.`,
           }),
         ] : []),
         ...(bootFailureLine ? [
@@ -1004,13 +1004,13 @@ export const rgbPage: Page = {
           }),
         ] : []),
         ...(profilesLoadState === 'failed'
-          ? [el('p', { class: 'rgb-native-note', text: 'Saved profiles are unavailable right now — your colours and effects still work from the controls.' })]
+          ? [el('p', { class: 'rgb-native-note', text: 'Saved profiles are unavailable right now. Your colours and effects still work from the controls.' })]
           : profilesLoadState === 'unavailable'
             ? [el('p', { class: 'rgb-native-note', text: 'Saved profiles are not available in mock mode.' })]
             : profilesLoadState === 'loading'
-              ? [el('p', { class: 'rgb-native-note', text: 'Loading profiles…' })]
+              ? [el('p', { class: 'rgb-native-note', text: 'Loading profiles...' })]
               : profilesList.length === 0
-                ? [el('p', { class: 'rgb-profile-empty', text: 'No saved profiles yet. Set colours or an effect in the controls, then press “Save staged colours as profile”.' })]
+                ? [el('p', { class: 'rgb-profile-empty', text: 'No saved profiles yet. Set colours or an effect in the controls, then press "Save staged colours as profile".' })]
                 : [el('ul', { class: 'rgb-profile-list' }, profilesList.map(rowFor))]),
         ...(formEl ? [formEl] : []),
         ...(formMode === null ? [
@@ -1033,21 +1033,21 @@ export const rgbPage: Page = {
     function computeStatusText(): string {
       const stagedText = ackedZones !== null && rgbZonesEqual(zoneState, ackedZones)
         ? 'Applied to controller.'
-        : 'Staged changes — not sent yet. Press Apply zones or Play.';
+        : 'Staged changes - not sent yet. Press Apply zones or Play.';
       const selected = selectedProfileId ? profilesList.find((p) => p.id === selectedProfileId) : undefined;
       const profileText = !selected
         ? stagedText
         : ackedZones !== null && stagedEqualsProfile(ackedZones, selected) && stagedEqualsProfile(zoneState, selected)
-          ? `Profile applied — “${selected.name}” colours are on the card.`
+          ? `Profile applied - "${selected.name}" colours are on the card.`
           : selected.effectArmed !== 'static'
-            ? `Profile staged — “${selected.name}” is ready. Press Play to stream its effect.`
-            : `Profile staged — “${selected.name}” is shown in the controls, not sent yet. Press Apply zones or Play.`;
+            ? `Profile staged - "${selected.name}" is ready. Press Play to stream its effect.`
+            : `Profile staged - "${selected.name}" is shown in the controls, not sent yet. Press Apply zones or Play.`;
       return nativeBusy
-        ? 'Sending…'
+        ? 'Sending...'
         : effectUiState === 'playing'
-          ? (selected ? `Playing “${selected.name}” — inputs locked until Stop.` : 'Playing preview — inputs locked until Stop.')
+          ? (selected ? `Playing "${selected.name}" - inputs locked until Stop.` : 'Playing preview - inputs locked until Stop.')
           : effectUiState === 'failed' || playFailedCopy
-            ? 'Last send failed — check the lighting, then try again.'
+            ? 'Last send failed - check the lighting and try again.'
             : profileText;
     }
     function draw(): void {
@@ -1107,7 +1107,7 @@ export const rgbPage: Page = {
               el('div', { class: 'card rgb-preview-card' }, [
                 el('div', { class: 'rgb-preview-head' }, [
                   el('span', { class: 'rgb-preview-label', text: 'Preview' }),
-                  el('span', { class: 'rgb-preview-head-note', text: 'Preview only — shows your staged colours, not the card\u2019s current lighting.' }),
+                  el('span', { class: 'rgb-preview-head-note', text: "Preview only - shows your staged colours, not the card's current lighting." }),
                 ]),
                 previewViews(playing),
                 el('p', { class: 'rgb-status-line', 'aria-live': 'polite', text: statusText }),
@@ -1140,7 +1140,7 @@ export const rgbPage: Page = {
                     class: 'rgb-preset-tile' + (selectedPresetId === preset.id ? ' is-selected' : ''),
                     type: 'button',
                     'aria-pressed': String(selectedPresetId === preset.id),
-                    'aria-label': preset.name + ' preset — ' + preset.sub,
+                    'aria-label': preset.name + ' preset - ' + preset.sub,
                     disabled: inputsOff,
                     onClick: () => applyPreset(preset),
                   }, [
@@ -1180,7 +1180,7 @@ export const rgbPage: Page = {
                         },
                       }),
                       el('span', { class: 'rgb-zone-hex', text: effectColourHex.toUpperCase() }),
-                      ...(effectKind === 'rainbow' && effectArmed === 'rainbow' ? [el('span', { class: 'rgb-effect-hint', text: 'Rainbow uses the full spectrum — no colour to pick.' })] : []),
+                      ...(effectKind === 'rainbow' && effectArmed === 'rainbow' ? [el('span', { class: 'rgb-effect-hint', text: 'Rainbow uses the full spectrum - no colour to pick.' })] : []),
                     ]),
                     el('div', { class: 'rgb-zone-row' }, [
                       el('span', { class: 'rgb-zone-label', text: 'Speed' }),

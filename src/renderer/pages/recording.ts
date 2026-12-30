@@ -17,12 +17,12 @@ import { clampRecordingEditorRange, normalizeRecordingEditorClipName, recordingE
 import { readRecordingSectionCollapsed, writeRecordingSectionCollapsed, type RecordingSectionId } from '../pure/recording-sections.ts';
 
 const TABS: Array<[RecordingTab, string, string]> = [
-  ['manual', 'Manual Recording', 'Capture a full video when you choose.'],
-  ['clips', 'Instant Replay', 'Keep a rolling buffer and save the last moments.'],
-  ['audio', 'Audio', 'Configure microphone and sound capture.'],
+  ['manual', 'Manual Recording', 'Record a full video when you choose.'],
+  ['clips', 'Instant Replay', 'Keep a rolling buffer. Save the last moments.'],
+  ['audio', 'Audio', 'Set up microphone and sound capture.'],
 ];
 const DEFAULT_REPLAY_LENGTH_SEC = 30;
-const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine idle until recording is requested';
+const CAPTURE_ENGINE_IDLE_MESSAGE = 'Capture engine is idle until you start recording.';
 type ClipLibraryFilter = 'all' | 'clips' | 'recordings';
 type ClipLibrarySort = 'newest' | 'oldest';
 
@@ -206,7 +206,7 @@ function disposePlayerVideo(): void {
 function recordingDeleteError(reason: RecordingClipDeleteResult['reason']): string {
   switch (reason) {
     case 'unsupported-platform': return 'The clip could not be deleted safely.';
-    case 'unsafe-path': return 'The clip path failed safety checks.';
+    case 'unsafe-path': return 'The clip path did not pass safety checks.';
     case 'delete-failed': return 'The clip could not be deleted.';
     case 'unavailable': return 'Clip deletion is unavailable.';
     default: return 'The clip could not be deleted.';
@@ -293,7 +293,7 @@ function formatBytes(bytes: number | null): string {
 function compactPath(value: string): string {
   if (!value) return 'Choose a folder';
   if (value.length <= 54) return value;
-  return `${value.slice(0, 24)}…${value.slice(-27)}`;
+  return `${value.slice(0, 24)}...${value.slice(-27)}`;
 }
 
 function selectedEncoderLabel(id: string): string {
@@ -324,7 +324,7 @@ function updateRecordingApplyButton(): void {
   if (!applySettingsButton) return;
   applySettingsButton.hidden = !settingsDirty && !applyingSettings;
   applySettingsButton.disabled = applyingSettings || !settingsDirty;
-  applySettingsButton.textContent = applyingSettings ? 'Applying…' : 'Apply settings';
+  applySettingsButton.textContent = applyingSettings ? 'Applying...' : 'Apply settings';
 }
 
 function stagePatch(patch: RecordingSettingsPatch, rerender = true): void {
@@ -421,7 +421,7 @@ function migrateLegacyEncoderSelection(): void {
       settings = { ...settings, encoderId: originalId };
       draftSettings = cloneRecordingSettings(settings);
     }
-    toast('error', 'Recording settings', `The dedicated encoder selection could not be saved: ${messageOf(err)}`);
+    toast('error', 'Recording settings', `Could not save the dedicated encoder selection: ${messageOf(err)}`);
   }).finally(() => {
     if (recordingEncoderMigrationId === normalized) recordingEncoderMigrationId = null;
     if (renderContainer) render();
@@ -448,7 +448,7 @@ function renderGpuEncoderInventory(): HTMLElement {
 }
 
 function renderRecordingHeadingActions(): HTMLElement {
-  const stateLabel = !settings ? 'Loading…' : settingsDirty ? 'Unsaved' : 'Applied';
+  const stateLabel = !settings ? 'Loading...' : settingsDirty ? 'Unsaved' : 'Applied';
   return el('div', { class: 'recording-heading-actions' }, [
     el('span', { class: `recording-settings-state${settingsDirty ? ' is-unsaved' : ''}`, text: stateLabel }),
     el('span', { class: 'recording-settings-dirty', text: 'Unsaved changes', hidden: !settingsDirty }),
@@ -484,7 +484,7 @@ function renderCaptureActions(): HTMLElement {
   const recordingRunning = status.activeModes?.video === true || (!status.activeModes && status.running && status.mode === 'video');
   const replayRunning = status.activeModes?.replay === true || (!status.activeModes && status.running && status.mode === 'replay');
   const instantReplaySaving = status.instantReplaySave?.status === 'saving';
-  const instantReplaySaveLabel = instantReplaySaving ? 'Saving Instant Replay…' : 'Save Instant Replay';
+  const instantReplaySaveLabel = instantReplaySaving ? 'Saving Instant Replay...' : 'Save Instant Replay';
   const instantReplaySaveError = status.instantReplaySave?.status === 'error';
   const captureNeedsApply = settingsDirty || applyingSettings;
   return el('div', { class: 'recording-capture-actions' }, [
@@ -492,10 +492,10 @@ function renderCaptureActions(): HTMLElement {
     button(replayRunning ? 'Stop Instant Replay' : 'Start Instant Replay', () => void (replayRunning ? stopCapture('replay') : startReplay()), `btn ${replayRunning ? 'btn-recording-stop' : 'btn-secondary'}`, mockHost || !status.available || actionBusy || (!replayRunning && captureNeedsApply)),
     button(instantReplaySaveLabel, () => void saveClip(), 'btn btn-secondary', mockHost || !status.available || !replayRunning || actionBusy || instantReplaySaving),
     settingsDirty ? el('span', { class: 'recording-inline-note recording-unsaved-note', text: 'Apply changes before capture.' }) : null,
-    instantReplaySaving ? el('span', { class: 'recording-inline-note recording-live-note', text: 'Instant Replay is being saved…' }) : null,
-    instantReplaySaveError ? el('span', { class: 'recording-inline-error', text: status.instantReplaySave?.error ?? 'Instant Replay could not be saved. Try again.' }) : null,
+    instantReplaySaving ? el('span', { class: 'recording-inline-note recording-live-note', text: 'Instant Replay is being saved...' }) : null,
+    instantReplaySaveError ? el('span', { class: 'recording-inline-error', text: status.instantReplaySave?.error ?? 'Could not save Instant Replay. Try again.' }) : null,
     recordingRunning && replayRunning ? el('span', { class: 'recording-inline-note recording-live-note', text: 'Recording and Instant Replay are both active.' }) : null,
-    recordingRunning || replayRunning ? el('span', { class: 'recording-inline-note recording-live-note', text: 'APM capture active · saved clips include the activity wave.' }) : null,
+    recordingRunning || replayRunning ? el('span', { class: 'recording-inline-note recording-live-note', text: 'APM capture is active. Saved clips include the activity wave.' }) : null,
   ]);
 }
 
@@ -599,7 +599,7 @@ function renderCapturePanel(): HTMLElement {
     chevronClass: 'recording-section-chevron',
     eyebrow: { text: 'Capture controls', className: 'recording-eyebrow' },
     title: { text: 'Record or save a moment', className: 'recording-panel-title' },
-    trailing: { text: `Full recording or ${replayLength}-second Instant Replay window.`, className: 'recording-panel-note' },
+    trailing: { text: `Start a full recording or a ${replayLength}-second Instant Replay window.`, className: 'recording-panel-note' },
     onToggle: () => {
       collapsed = !collapsed;
       setRecordingSectionCollapsed(body, toggle, 'capture', 'Capture Controls', collapsed);
@@ -624,7 +624,7 @@ async function onRecordingPillToggle(checked: boolean): Promise<void> {
     toast(recordingPillEnabled ? 'success' : 'info', recordingPillEnabled ? 'Recording Pill enabled' : 'Recording Pill disabled', '');
   } catch (err) {
     if (recordingPillRevision === revision) recordingPillEnabled = previous;
-    toast('error', 'Recording Pill could not be changed', messageOf(err));
+    toast('error', 'Could not change Recording Pill', messageOf(err));
   }
   recordingPillSaving = false;
   render();
@@ -642,7 +642,7 @@ async function onRecordingToastsToggle(checked: boolean): Promise<void> {
     toast(checked ? 'success' : 'info', checked ? 'Recording toasts enabled' : 'Recording toasts disabled', '');
   } catch (err) {
     if (recordingToastsRevision === revision) recordingToastsEnabled = previous;
-    toast('error', 'Recording toasts could not be changed', messageOf(err));
+    toast('error', 'Could not change recording toasts', messageOf(err));
   }
   render();
 }
@@ -697,11 +697,11 @@ function renderCaptureTargetSettings(): HTMLElement {
   const source = selectedCaptureSource(target);
   const sourceNote = source
     ? `${source.width}×${source.height} · ${captureAspectLabel(source.width, source.height)} detected`
-    : 'Choose a display or live program window.';
+    : 'Choose a display or a live program window.';
   return el('div', { class: 'recording-capture-target-row' }, [
     field('Capture target', targetSelect, sourceNote),
     field('Color handling', colorMode, 'Auto follows the selected source.'),
-    button(recordingTargetsBusy ? 'Refreshing…' : 'Refresh targets', () => void refreshRecordingCaptureTargets(true), 'btn btn-secondary recording-target-refresh', mockHost || recordingTargetsBusy),
+    button(recordingTargetsBusy ? 'Refreshing...' : 'Refresh targets', () => void refreshRecordingCaptureTargets(true), 'btn btn-secondary recording-target-refresh', mockHost || recordingTargetsBusy),
   ]);
 }
 
@@ -811,7 +811,7 @@ function renderQualitySettings(): HTMLElement {
     class: 'recording-number', type: 'number', min: 1, max: qualityMax, step: 1,
     value: working?.rateControlQuality ?? 23,
   }) as HTMLInputElement;
-  rateQuality.title = `${rateControl} quality from 1 to ${qualityMax} (lower values produce higher quality and larger files)`;
+  rateQuality.title = `${rateControl} quality: 1 to ${qualityMax}. Lower values produce higher quality and larger files.`;
   rateQuality.addEventListener('change', () => {
     const value = Math.min(qualityMax, Math.max(1, Math.round(Number(rateQuality.value) || 23)));
     rateQuality.value = String(value);
@@ -846,14 +846,14 @@ function renderQualitySettings(): HTMLElement {
       ...(rateControl === 'CQP' || rateControl === 'ICQ' ? [
         el('span', { class: 'recording-quality-meta-item' }, [
           el('span', { text: `${rateControl} quality at ${selectedResolutionLabel}` }),
-          el('strong', { text: `1–${qualityMax} · start around 16–23` }),
+          el('strong', { text: `1-${qualityMax} · start around 16-23` }),
         ]),
       ] : []),
     ]),
     el('p', { class: 'recording-panel-note recording-quality-note' }, rateControl === 'CQP' || rateControl === 'ICQ'
-      ? [`For ${selectedResolutionLabel}, start around 16–23; lower values produce higher quality and larger files. This quality-based range stays the same across resolutions and may need personal tuning. The maximum shown is specific to the selected encoder (${selectedEncoderLabel(selectedEncoder)}).`]
+      ? [`For ${selectedResolutionLabel}, start around 16-23. Lower values give higher quality and larger files. This quality-based range stays the same across resolutions and may need personal tuning. The maximum shown is specific to the selected encoder (${selectedEncoderLabel(selectedEncoder)}).`]
       : [
-        `Bitrate guidance varies by resolution (${bitrateRange.label}); use it as a starting point for ${rateControl}. `,
+        `Bitrate guidance varies by resolution (${bitrateRange.label}). Use it as a starting point for ${rateControl}.`,
         el('span', {
           dataset: { liveNote: 'quality-tail' },
           text: status.running ? 'Active capture uses the applied profile.' : 'Apply changes before capture.',
@@ -922,7 +922,7 @@ function renderReplaySettings(): HTMLElement {
   return el('section', { class: 'recording-section recording-replay-settings' }, [
     el('div', { class: 'recording-panel-heading recording-panel-heading-compact recording-section-heading collapsible-section-heading' }, [
       replayToggle,
-      el('span', { class: 'recording-panel-badge', text: '5–3600 seconds' }),
+      el('span', { class: 'recording-panel-badge', text: '5-3600 seconds' }),
     ]),
     replayBody,
   ]);
@@ -1019,7 +1019,7 @@ function renderAudioSettings(): HTMLElement {
       el('div', { class: 'recording-process-fields' }, [
         el('span', { class: 'recording-field-label', text: 'Processes (up to 3)' }),
         ...processSelects,
-        button(recordingProcessesBusy ? 'Refreshing…' : 'Refresh process list', () => void refreshRecordingProcesses(), 'btn btn-secondary recording-process-refresh', recordingProcessesBusy),
+        button(recordingProcessesBusy ? 'Refreshing...' : 'Refresh process list', () => void refreshRecordingProcesses(), 'btn btn-secondary recording-process-refresh', recordingProcessesBusy),
         el('span', { class: 'recording-field-note', text: recordingProcesses.length ? `${recordingProcesses.length} running processes available.` : 'Refresh to load running processes.' }),
       ]),
     ]),
@@ -1101,7 +1101,7 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
     : pendingLocation
       ? 'Apply to check this drive'
       : !storageInfo
-        ? 'Checking space…'
+        ? 'Checking space...'
         : storageInfo.freeBytes === null
           ? 'Space unavailable'
           : `${formatBytes(storageInfo.freeBytes)} free${storageInfo.totalBytes === null ? '' : ` of ${formatBytes(storageInfo.totalBytes)}`}`;
@@ -1128,8 +1128,8 @@ function renderRecordingFilesAndHotkeys(): HTMLElement {
       el('div', { class: 'recording-merged-subgroup-heading' }, [
         el('h3', { text: 'Hotkeys' }),
       ]),
-      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to swap it, or NONE to turn it off.' }),
-      make('toggle', 'Start / stop recording', 'Begin or finish video capture. Instant Replay continues independently.'),
+      el('p', { class: 'recording-panel-note', text: 'Works from any window. Click a key to change it, or NONE to turn it off.' }),
+      make('toggle', 'Start / stop recording', 'Start or stop video capture. Instant Replay continues independently.'),
       make('saveClip', 'Save Instant Replay', 'Export the configured Instant Replay window.'),
       make('screenshot', 'Screenshot', 'Save the selected display or window as a PNG.'),
     ]),
@@ -1328,7 +1328,7 @@ function previewVideo(clip: RecordingClip, hoverTarget: HTMLElement, onDuration:
 }
 
 function renderClipList(): HTMLElement {
-  const query = el('input', { class: 'recording-search', type: 'search', placeholder: 'Search clips…', 'aria-label': 'Search clips' }) as HTMLInputElement;
+  const query = el('input', { class: 'recording-search', type: 'search', placeholder: 'Search clips...', 'aria-label': 'Search clips' }) as HTMLInputElement;
   const list = el('div', { class: 'recording-clip-list' });
   const filter = select(clipLibraryFilter, [['all', 'All captures'], ['clips', 'Clips'], ['recordings', 'Recordings']], 'Filter captures', (value) => { clipLibraryFilter = value; draw(); });
   filter.classList.add('recording-library-filter');
@@ -1356,7 +1356,7 @@ function renderClipList(): HTMLElement {
     }
     for (const clip of visible) {
       const kind = recordingClipKind(clip);
-      const duration = el('span', { class: 'recording-clip-duration', text: '—' });
+      const duration = el('span', { class: 'recording-clip-duration', text: '-' });
       const media = el('div', { class: 'recording-clip-media' });
       const tile = el('div', {
         class: 'recording-clip-tile',
@@ -1450,7 +1450,7 @@ function renderApmGraph(clip: RecordingClip, durationMs: number, extraClass = ''
   const allSamples = Array.isArray(clip.apmSamples) ? clip.apmSamples.filter((sample) => Number.isFinite(sample.atMs) && Number.isFinite(sample.apm)) : [];
   let samples = allSamples;
   let span = Math.max(1000, durationMs, ...allSamples.map((sample) => sample.atMs));
-  const chart = el('div', { class: `recording-apm-chart recording-apm-chart-live${extraClass ? ` ${extraClass}` : ''}`, 'aria-label': samples.length || clip.apmAvailable === true ? 'APM timeline' : 'APM telemetry unavailable for this clip' }) as RecordingApmChartElement;
+  const chart = el('div', { class: `recording-apm-chart recording-apm-chart-live${extraClass ? ` ${extraClass}` : ''}`, 'aria-label': samples.length || clip.apmAvailable === true ? 'APM timeline' : 'No APM telemetry for this clip.' }) as RecordingApmChartElement;
   let playbackMs = 0;
   const playhead = el('div', { class: 'recording-apm-playhead', 'aria-hidden': 'true' });
   const hoverCrosshair = el('div', { class: 'recording-apm-hover-crosshair', hidden: true, 'aria-hidden': 'true' });
@@ -1619,7 +1619,7 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
   ]);
   const statusLabel = el('span', {
     class: 'recording-editor-status',
-    text: 'Choose a range to create a new clip or GIF.',
+    text: 'Choose a range to create a clip or GIF.',
     role: 'status',
     'aria-live': 'polite',
   });
@@ -1795,7 +1795,7 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
       }
     } else if (next.state === 'cancelled') setEditorStatus('Export cancelled.', 'cancelled');
     else if (next.state === 'ready') setEditorStatus(next.clip ? `Created ${next.clip.fileName}.` : `Created ${next.artifact?.fileName ?? 'GIF export'}.`, 'ready');
-    else setEditorStatus(next.state === 'queued' ? 'Queued…' : `Rendering ${Math.round(next.progress)}%`, next.state === 'queued' ? 'queued' : 'running');
+    else setEditorStatus(next.state === 'queued' ? 'Queued...' : `Rendering ${Math.round(next.progress)}%`, next.state === 'queued' ? 'queued' : 'running');
     const ready = next.state === 'ready';
     setBusy(next.state === 'queued' || next.state === 'running');
     if (ready && next.clip) {
@@ -1830,17 +1830,17 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
     syncRangeControls(range.startMs, range.endMs);
     const { startMs, endMs } = range;
     if (!hasClipDuration || startMs >= endMs) {
-      setEditorStatus('Clip duration is still being read. Wait a moment, then try again.', 'error');
+      setEditorStatus('Still reading clip duration. Wait a moment, then try again.', 'error');
       return;
     }
     if (operation === 'gif' && (endMs - startMs < 1000 || endMs - startMs > 15000)) {
-      setEditorStatus('GIF exports must be between 1 and 15 seconds. Adjust the selected range and try again.', 'error');
+      setEditorStatus('GIF exports must be 1 to 15 seconds. Adjust the selected range and try again.', 'error');
       return;
     }
     const requestRevision = ++exportRevision;
     exportStarting = true;
     setBusy(true);
-    setEditorStatus('Preparing export…', 'queued');
+    setEditorStatus('Preparing export...', 'queued');
     try {
       const requestedName = normalizeRecordingEditorClipName(clipName.value);
       if (operation === 'trim') {
@@ -1994,11 +1994,11 @@ function renderRecordingEditor(clip: RecordingClip, getVideo: () => HTMLVideoEle
       el('details', { class: 'recording-editor-advanced-options' }, [
         el('summary', { text: 'More options' }),
         el('div', { class: 'recording-editor-advanced-controls' }, [
-          el('label', {}, [el('span', { text: 'Frames per second (5–30)' }), fps]),
+          el('label', {}, [el('span', { text: 'Frames per second (5-30)' }), fps]),
           el('label', {}, [el('span', { text: 'Width in pixels (up to 1,920)' }), width]),
         ]),
       ]),
-      el('span', { class: 'recording-editor-gif-hint', text: 'GIFs are limited to 1–15 seconds.' }),
+      el('span', { class: 'recording-editor-gif-hint', text: 'GIFs are limited to 1-15 seconds.' }),
       gifButton,
     ]),
     editorOutputStatus,
@@ -2049,7 +2049,7 @@ function renderPlayerTracker(clip: RecordingClip, actions: HTMLElement[] = []): 
       el('div', {}, [el('span', { class: 'recording-eyebrow', text: 'APM' }), el('strong', { text: 'Performance tracker' })]),
       el('div', { class: 'recording-apm-heading-actions' }, actions),
     ]),
-    el('div', { class: 'recording-apm-average' }, [el('span', { text: 'Average' }), el('strong', { text: average === null ? sourceAvailable ? '0' : '—' : String(average) }), el('span', { class: 'recording-apm-unit', text: 'APM' }), el('span', { class: 'recording-apm-live', text: hasTelemetry ? 'Live capture telemetry' : sourceAvailable ? 'Capture telemetry · no actions detected' : 'Telemetry unavailable for this clip' })]),
+    el('div', { class: 'recording-apm-average' }, [el('span', { text: 'Average' }), el('strong', { text: average === null ? sourceAvailable ? '0' : '-' : String(average) }), el('span', { class: 'recording-apm-unit', text: 'APM' }), el('span', { class: 'recording-apm-live', text: hasTelemetry ? 'Live capture telemetry' : sourceAvailable ? 'Capture telemetry · no actions detected' : 'No telemetry for this clip.' })]),
   ]) as RecordingTrackerElement;
   const chart = renderApmGraph(clip, 1000);
   const ruler = el('div', { class: 'recording-apm-ruler' }, [el('span', { text: '0:00' }), el('span', { text: '0:00' }), el('span', { text: 'Clip end' })]);
@@ -2068,7 +2068,7 @@ function renderPlayerTracker(clip: RecordingClip, actions: HTMLElement[] = []): 
 }
 
 function renderPlayerView(): HTMLElement {
-  const player = el('div', { class: 'recording-player-stage' }, [el('p', { class: 'recording-player-placeholder', text: 'Loading clip…' })]);
+  const player = el('div', { class: 'recording-player-stage' }, [el('p', { class: 'recording-player-placeholder', text: 'Loading clip...' })]);
   let creationMode = false;
   let constrainedPlaybackEndMs: number | null = null;
   let playbackEndedAtSelection = false;
@@ -2097,7 +2097,7 @@ function renderPlayerView(): HTMLElement {
         onClick: (event: Event) => {
           event.preventDefault();
           void api.openExternal('https://github.com/YamsSE/Arc-Power').catch(() => {
-            toast('error', 'Could not open GitHub', 'The repository link could not be opened.');
+            toast('error', 'Could not open GitHub', 'Could not open the repository link.');
           });
         },
       }, [
@@ -2257,7 +2257,7 @@ function render(): void {
     pageHero({
       kicker: 'ARC CAPTURE',
       title: 'Recording',
-      subtitle: 'Capture gameplay, manage saved clips, and configure audio.',
+      subtitle: 'Capture gameplay, manage saved clips, and set up audio.',
       heroClass: 'arc-page-hero recording-heading',
     }),
     mockHost ? renderMockState() : null,
@@ -2329,7 +2329,7 @@ function refreshStatusWidgets(): void {
     // the Apply button while it is being clicked.
     const stateLabel = liveHeadingActions.querySelector<HTMLElement>('.recording-settings-state');
     if (stateLabel) {
-      stateLabel.textContent = !settings ? 'Loading…' : settingsDirty ? 'Unsaved' : 'Applied';
+      stateLabel.textContent = !settings ? 'Loading...' : settingsDirty ? 'Unsaved' : 'Applied';
       stateLabel.classList.toggle('is-unsaved', settingsDirty);
     }
     const dirtyLabel = liveHeadingActions.querySelector<HTMLElement>('.recording-settings-dirty');

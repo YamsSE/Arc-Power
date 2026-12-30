@@ -85,7 +85,7 @@ export const driverLibraryPage: Page = {
 
     const selectedInstalledVersion = (): string => {
       const device = selectedDevice();
-      return decodeDriverVersion(device?.osController?.driverVersion ?? device?.driverVersion) ?? '—';
+      return decodeDriverVersion(device?.osController?.driverVersion ?? device?.driverVersion) ?? '-';
     };
 
     const updateDownloaded = (release: IntelDriverRelease) => {
@@ -192,7 +192,7 @@ export const driverLibraryPage: Page = {
           el('button', {
             class: 'btn btn-ghost btn-sm driver-library-rollback-action',
             type: 'button', disabled: rollbackBusy,
-            text: rollbackBusy ? 'Preparing rollback…' : `Roll back to ${transition.version}`,
+            text: rollbackBusy ? 'Preparing rollback...' : `Roll back to ${transition.version}`,
             onClick: () => startRollback(transition.version, installed),
           }),
         );
@@ -224,7 +224,7 @@ export const driverLibraryPage: Page = {
             },
           });
           row.append(
-            el('span', { class: 'driver-library-rollback-hint', text: 'Installing an older catalogue package is a normal downgrade, not a Windows rollback.' }),
+            el('span', { class: 'driver-library-rollback-hint', text: 'This installs an older Intel catalogue package: a normal installer downgrade, not a Windows rollback.' }),
             select,
             el('button', {
               class: 'btn btn-ghost btn-sm driver-library-rollback-action',
@@ -250,7 +250,7 @@ export const driverLibraryPage: Page = {
       clear(details);
       if (!selected) {
         details.append(el('p', { class: 'driver-library-empty', text: selectedVersion
-          ? (detailsLoading ? 'Loading this release from Intel…' : detailsError ? (detailsErrorCopy ?? 'Could not load this release. Select it again to retry.') : 'Select a driver version to review its release notes and download options.')
+          ? (detailsLoading ? 'Loading this release from Intel...' : detailsError ? (detailsErrorCopy ?? 'Could not load this release. Select it again to retry.') : 'Select a driver version to review its release notes and download options.')
           : 'Select a driver version to review its release notes and download options.' }));
         return;
       }
@@ -261,7 +261,7 @@ export const driverLibraryPage: Page = {
       const actions = el('div', { class: 'driver-library-release-actions' });
       if (!downloadStatusLoaded) {
         actions.append(el('button', {
-          class: 'btn btn-primary', type: 'button', disabled: true, text: 'Checking download…',
+          class: 'btn btn-primary', type: 'button', disabled: true, text: 'Checking download...',
         }));
       } else {
         actions.append(el('button', {
@@ -282,7 +282,7 @@ export const driverLibraryPage: Page = {
             type: 'button', disabled: deleteBusy,
             title: 'Delete the downloaded installer file. This does not uninstall the driver.',
             'aria-label': `Delete the downloaded installer file for Intel driver ${release.version}`,
-            text: deleting ? 'Deleting…' : 'Delete Download',
+            text: deleting ? 'Deleting...' : 'Delete Download',
             onClick: () => {
               if (!releaseKind || deletingDownloadVersion) return;
               void (async () => {
@@ -315,7 +315,7 @@ export const driverLibraryPage: Page = {
           actions,
         ]),
         ...(deleteErrorVersion === release.version
-          ? [el('p', { class: 'driver-library-delete-error text-error', role: 'status', text: 'Could not delete the downloaded file. Please try again.' })]
+          ? [el('p', { class: 'driver-library-delete-error text-error', role: 'status', text: 'Could not delete the downloaded file. Try again.' })]
           : []),
         el('section', { class: 'driver-library-changelog' }, [
           el('h3', { text: 'Intel highlights and changelog' }),
@@ -337,7 +337,7 @@ export const driverLibraryPage: Page = {
         pageHero({
           kicker: 'INTEL DRIVER CATALOG',
           title: 'Driver Library',
-          subtitle: 'Browse Intel releases for this GPU, review release details, and download an installer.',
+          subtitle: 'Browse Intel releases for this GPU, read release details, and download an installer.',
           heroClass: 'arc-page-hero driver-library-hero',
           sideClass: 'arc-page-hero-status',
           sideAttrs: { role: 'status' },
@@ -350,8 +350,8 @@ export const driverLibraryPage: Page = {
           ],
         }),
         el('div', { class: 'driver-library-hero-notes' }, [
-          el('p', { class: 'driver-library-catalog-note', text: 'The catalog includes versions Intel currently exposes on its current and historical driver pages.' }),
-          el('p', { class: 'driver-library-catalog-note driver-rollback-guidance', text: 'Rollback guidance: when Arc Power detected the previous driver version on this GPU, it can download and launch that older official Intel installer from its catalog. That is a normal installer downgrade, not a Windows Device Manager rollback. Compatibility is not guaranteed and availability depends on Intel still listing the version. Arc Power does not automatically roll back drivers.' }),
+          el('p', { class: 'driver-library-catalog-note', text: 'The catalog lists the versions Intel currently exposes on its current and historical driver pages.' }),
+          el('p', { class: 'driver-library-catalog-note driver-rollback-guidance', text: 'Rollback guidance: if Arc Power detected a previous driver version on this GPU, it can download and launch that older official Intel installer from its catalog. This is a normal installer downgrade, not a Windows Device Manager rollback. Compatibility is not guaranteed, and the version must still be listed by Intel. Arc Power does not roll back drivers automatically.' }),
         ]),
       ]));
       const rollback = renderRollback(installedVersion, device?.deviceKey ?? '');
@@ -394,7 +394,7 @@ export const driverLibraryPage: Page = {
       }
       if (catalogError) {
         versionScroller.append(
-          el('p', { class: 'driver-library-empty text-error', text: 'Arc Power could not load Intel’s release catalog. Try again later, check your connection or proxy, or open Intel’s official download page.' }),
+          el('p', { class: 'driver-library-empty text-error', text: "Could not load Intel's release catalog. Try again later, check your connection or proxy, or open Intel's official download page." }),
           el('button', {
             class: 'btn btn-ghost btn-sm driver-library-open-official', type: 'button', text: 'Open Intel download page',
             onClick: () => {
@@ -408,13 +408,13 @@ export const driverLibraryPage: Page = {
           }),
         );
         if (catalogOpenError) {
-          versionScroller.append(el('p', { class: 'driver-library-empty text-error', role: 'status', text: 'Could not open Intel’s page automatically. Open Intel’s official download page in your browser.' }));
+          versionScroller.append(el('p', { class: 'driver-library-empty text-error', role: 'status', text: "Could not open Intel's page automatically. Open Intel's official download page in your browser." }));
         }
         details.append(el('p', { class: 'driver-library-empty', text: 'Release details are unavailable.' }));
         return;
       }
       if (catalogLoading) {
-        versionScroller.append(el('p', { class: 'driver-library-empty', text: 'Loading Intel driver releases…' }));
+        versionScroller.append(el('p', { class: 'driver-library-empty', text: 'Loading Intel driver releases...' }));
         details.append(el('p', { class: 'driver-library-empty', text: 'Release details will appear when the catalog loads.' }));
         return;
       }
@@ -437,7 +437,7 @@ export const driverLibraryPage: Page = {
           type: 'button', 'aria-pressed': String(isSelected),
           onClick: () => loadRelease(version),
         }, [el('strong', { text: version }), ...(isSelected
-          ? [el('span', { text: selected ? `${releaseDate(selected.releaseDate)} · ${sizeLabel(selected.sizeBytes)}` : (detailsLoading ? 'Loading release details…' : 'Release details unavailable') })]
+          ? [el('span', { text: selected ? `${releaseDate(selected.releaseDate)} · ${sizeLabel(selected.sizeBytes)}` : (detailsLoading ? 'Loading release details...' : 'Release details unavailable') })]
           : [])]));
       }
       renderDetails();

@@ -32,11 +32,11 @@ import {
 } from './pure/auto-oc-recovery-transaction.ts';
 
 export const TUNING_RESET_LABEL = 'Reset to Defaults';
-export const TUNING_RESET_BUSY_LABEL = 'Resetting…';
+export const TUNING_RESET_BUSY_LABEL = 'Resetting...';
 export const TUNING_RESET_CONFIRM_TITLE = 'Reset to Defaults';
 export const TUNING_RESET_CONFIRM_LABEL = 'Reset to Defaults';
 export const TUNING_RESET_CONFIRM_BODY =
-  'All tuning values on this GPU return to driver defaults. If a profile is active on this GPU, it is deactivated first. The settings stay unverified if the host cannot prove the reset.';
+  'All tuning values on this GPU return to driver defaults. Any active profile on this GPU is deactivated first. The settings stay unverified if the host cannot prove the reset.';
 export const TUNING_RESET_MOCK_REASON =
   'Reset is unavailable on the mock backend - no GPU writes are made.';
 export const TUNING_RESET_BUSY_REASON =
@@ -47,7 +47,7 @@ export const TUNING_RESET_FAILED_TITLE = 'Reset to defaults failed';
 export const TUNING_RESET_SETTLED_MESSAGE =
   'The host finished the reset. Verify the settings before further tuning.';
 export const TUNING_RESET_STILL_RUNNING_MESSAGE =
-  'The host worker still owns the reset; do not retry until it settles.';
+  'The host worker still owns the reset. Do not retry until it settles.';
 export const TUNING_RESET_PROVEN_SUFFIX = ' The host verified the stock read-back.';
 export const TUNING_RESET_JOURNAL_KEPT_SUFFIX = ' The recovery journal was not cleared.';
 

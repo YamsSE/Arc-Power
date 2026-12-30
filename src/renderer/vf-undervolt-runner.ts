@@ -403,7 +403,7 @@ export interface VfUndervoltOptions {
 const SYS_LANE_ADVISORY = 'Device-health lane unavailable (advisory).';
 const TDR_RECOVERY_COPY_LAST_STABLE = 'TDR occurred; restored last stable curve and retested.';
 const TDR_RECOVERY_COPY_STOCK = 'TDR occurred; restored stock curve and retested.';
-const BASELINE_TDR_FATAL = 'TDR on stock settings — stock is not stable; aborting.';
+const BASELINE_TDR_FATAL = 'TDR on stock settings - stock is not stable; aborting.';
 
 function mean(values: number[]): number | null {
   const finite = values.filter((value) => Number.isFinite(value));
@@ -485,7 +485,7 @@ export async function runVfUndervolt(
     voltageDeltaMv: null, voltageMeasured: false,
     boundReached: false, limitFound: false, winnerNote: null,
     profileSaved: false, profileActivated: false, activationStatus: null, activationMessage: null,
-    journalCleared: false, restored: false, fatal: null, claim: '', message: 'Starting the VF Undervolt…',
+    journalCleared: false, restored: false, fatal: null, claim: '', message: 'Starting the VF Undervolt...',
   };
   const makeRows = (plan: ReturnType<typeof buildVfUndervoltPlan>): VfUndervoltRowResult[] => plan.map((row) => ({
     id: row.id, kind: row.kind, offset: row.offset, vramMhz: row.vramMhz, label: row.label,
@@ -547,7 +547,7 @@ export async function runVfUndervolt(
         timer = setTimeout(() => {
           vramOperationUncertain = true;
           status.cleanupPending = true;
-          reject(new Error(label + ' timed out; the device state is uncertain.'));
+          reject(new Error(label + ' timed out. The device state is uncertain.'));
         }, timeoutMs);
       })]);
     } finally { if (timer !== undefined) clearTimeout(timer); }
@@ -737,7 +737,7 @@ export async function runVfUndervolt(
     } else if (input.stress.collapsed) {
       const floor = Math.round(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC * (lastWindow?.loadProfile === 'curve-sweep' ? CURVE_SWEEP_STRESS_FRACTION : 1) / 1e9);
       causes.push({ kind: 'load-collapse', text: (input.stress.bytesPerSec / 1e9).toFixed(1) + ' GB/s below ' + floor + ' GB/s floor' });
-      blocking.push('Load unverified: ' + input.stress.summary + ' — under the '
+      blocking.push('Load unverified: ' + input.stress.summary + ' - under the '
         + Math.round(AUTO_OC_STRESS_MIN_UNIQUE_BYTES_PER_SEC * (lastWindow?.loadProfile === 'curve-sweep' ? CURVE_SWEEP_STRESS_FRACTION : 1) / 1e9) + ' GB/s floor.');
     }
     if (input.requestedRungMhz !== undefined) {
@@ -1271,10 +1271,10 @@ export async function runVfUndervolt(
       status.cleanupPending = true;
       status.vfDiagnostic = vfDiagnostic;
       const setterNote = vfDiagnostic !== null && vfDiagnostic.setterCount > 0
-        ? ' Custom curve not applied as requested — see diagnostics for write counts.'
+        ? ' Custom curve not applied as requested - see diagnostics for write counts.'
         : '';
-      abort('Stopped — cleanup pending. ' + label + ' was not applied; this was not a driver refusal.'
-        + ' VF cleanup pending — verified stock recovery required.' + setterNote);
+      abort('Stopped - cleanup pending. ' + label + ' was not applied; this was not a driver refusal.'
+        + ' VF cleanup pending - verified stock recovery required.' + setterNote);
       return null;
     }
     if (!result.ok && !ignored) {
@@ -1403,13 +1403,13 @@ export async function runVfUndervolt(
         throw error;
       }
     };
-    rowState(0, { state: 'running', detail: 'Starting baseline session…' });
+    rowState(0, { state: 'running', detail: 'Starting baseline session...' });
     sessionId = await startSessionWithProbes();
     emit();
 
     const expectedSamples = Math.max(2, Math.floor((VF_UNDERVOLT_WINDOW_SEC * 1000) / pollMs) - 2);
     const firstBaseline = await (async (): Promise<VfUndervoltRowResult> => {
-      rowState(0, { state: 'running', detail: 'Measuring the sustained baseline…' });
+      rowState(0, { state: 'running', detail: 'Measuring the sustained baseline...' });
       let measured = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'baseline 1');
       let retriedAfterSlowWindow = false;
       let retryReason: string | null = null;
@@ -1420,7 +1420,7 @@ export async function runVfUndervolt(
         // fault, artifact, WHEA, Sysman) never reach this branch.
         retriedAfterSlowWindow = true;
         retryReason = measured.fatal;
-        rowState(0, { state: 'running', detail: 'Slow window; retrying the baseline once on a fresh session…' });
+        rowState(0, { state: 'running', detail: 'Slow window. Retrying the baseline once on a fresh session...' });
         if (sessionId) { try { await api.cancelSession(sessionId); } catch { /* already final */ } }
         // The rejected window's verdict is replaced by the retry's, not carried
         // into it: only the retry's own result can end the run.
@@ -1478,7 +1478,7 @@ export async function runVfUndervolt(
         voltageDeltaMv: null, tempC: null, vramTempC: null, observedVramMhz: null, vramDeltaMhz: null, samples: 0, artifactChecks: 0,
         unverified: false, curve: null,
       });
-      rowState(1, { state: 'running', detail: 'Noise retry: measuring the baseline again…' });
+      rowState(1, { state: 'running', detail: 'Noise retry: measuring the baseline again...' });
       const measured = await runWindow(VF_UNDERVOLT_WINDOW_SEC, 'baseline 2');
       if (measured.fatal) {
         if (measured.tdr && !measured.otherHard) {
@@ -1647,7 +1647,7 @@ export async function runVfUndervolt(
       const index = candidateRow;
       candidateRow += 1;
       if (index >= baselineRows + VF_UNDERVOLT_MAX_CANDIDATES) { walkBound = true; break; }
-      rowState(index, { state: 'running', curve: candidate.curve, detail: 'Applying UV candidate…' });
+      rowState(index, { state: 'running', curve: candidate.curve, detail: 'Applying UV candidate...' });
       const live = await api.readCurve().catch(() => null);
       const applied = await applyCurve(candidate.curve, live ?? capture.live, 'UV −' + candidate.targetMv + ' mV');
       if (!applied || fatal) { rowState(index, { state: 'failed', detail: fatal ?? 'the curve was not applied.' }); break; }
@@ -1740,7 +1740,7 @@ export async function runVfUndervolt(
                     return (lift ? lift + '. ' : '')
                       + 'Held the stock clock at ' + Math.abs(delta) + ' mV less'
                       + (measured ? ' (measured)' : ' (derived)')
-                      + (candidate.bestAvailable ? ' — best available step.' : '.')
+                      + (candidate.bestAvailable ? ' - best available step.' : '.')
                       + ' (' + evidenceCopy(window.artifactChecks, window.stress) + ')'
                       + reSolveCopy(applied)
                   })(),
@@ -1833,9 +1833,9 @@ export async function runVfUndervolt(
     status.limitFound = stoppedByLimit;
     const failedCandidate = stoppedByLimit ? candidates[passing.length] : null;
     status.winnerNote = stoppedByLimit
-      ? 'Deepest tested: ' + passing.length + ' candidates; limit found at −'
+      ? 'Deepest tested: ' + passing.length + ' candidates. Limit found at -'
         + (failedCandidate?.targetMv ?? '') + ' mV.'
-      : 'Deepest tested: ' + passing.length + ' candidates; the walk bound was reached.';
+      : 'Deepest tested: ' + passing.length + ' candidates. The walk bound was reached.';
     for (let index = candidateRow; index < baselineRows + VF_UNDERVOLT_MAX_CANDIDATES; index += 1) {
       if (status.rows[index]?.state === 'pending') {
         rowState(index, { state: 'skipped', detail: 'No further rung below the anchor.' });
@@ -2094,7 +2094,7 @@ export async function runVfUndervolt(
           const index = vramRowStart + offset;
           const step = vramSteps[offset];
           const priorGood = lastGoodVram;
-          rowState(index, { state: 'running', vramMhz: step, detail: 'Applying VRAM ' + step + ' MHz…' });
+          rowState(index, { state: 'running', vramMhz: step, detail: 'Applying VRAM ' + step + ' MHz...' });
           try {
             const delta = step - priorGood;
             if (!(delta > 0)) throw new Error('the planned VRAM rung does not increase from the last passing value.');
@@ -2417,7 +2417,7 @@ export async function runVfUndervolt(
         ...(tdrSalvageEvidence() && attempt === 0
           ? { label: 'Retest 60 s · recovery · VRAM ' + tuple.vram + ' MHz' } : {}),
         detail: (tdrSalvageEvidence() && attempt === 0 ? 'Recovery retest 60 s on ' : 'Validation 60 s on ')
-          + tuple.vram + ' MHz VRAM…',
+          + tuple.vram + ' MHz VRAM...',
       });
       const live = await api.readCurve().catch(() => null);
       // The validation tuple may already be live after the UV walk/VRAM
@@ -2544,7 +2544,7 @@ export async function runVfUndervolt(
         retestsUsed += 1;
         rowState(validationIndex, {
           state: 'running', vramMhz: tuple.vram, curve: tuple.curve,
-          detail: 'Validation 60 s: coverage retest on the same tuple…',
+          detail: 'Validation 60 s: coverage retest on the same tuple...',
         });
         const retest = await runWindow(VF_UNDERVOLT_VALIDATION_SEC, 'validation coverage retest', true, true);
         const retestTerminal = hostTerminalOf(lastWindow);
@@ -2794,12 +2794,12 @@ export async function runVfUndervolt(
     if (fatal === 'cancelled' || options.isCancelled()) cancelled = true;
     status.fatal = cancelled ? null : fatal;
     status.phase = cancelled ? 'cancelled' : 'failed';
-    status.message = cancelled ? 'Cancelled; restoring the pre-sweep settings…' : fatal;
+    status.message = cancelled ? 'Cancelled; restoring the pre-sweep settings...' : fatal;
   } finally {
     if (sessionId) { try { await api.cancelSession(sessionId); } catch { /* already final */ } }
     if (!keptLive && !vramOperationUncertain) {
       status.phase = 'restoring';
-      status.message = 'Restoring the pre-sweep settings…';
+      status.message = 'Restoring the pre-sweep settings...';
       emit();
       try { await api.journal({ phase: 'restoring', stage: null, label: 'restore', requested: null, verified: null }); } catch { /* best effort */ }
       const captured = capture as VfUndervoltCapture | null;
@@ -2859,10 +2859,10 @@ export async function runVfUndervolt(
         : 'failed';
       if (cancelled) {
         status.message = status.restored
-          ? 'Cancelled; the pre-sweep settings were restored.'
-          : 'Cancelled; the pre-sweep settings could not be verified as restored - use Reset in the recovery card.';
+          ? 'Cancelled. The pre-sweep settings were restored.'
+          : 'Cancelled. The pre-sweep settings could not be verified as restored - use Reset in the recovery card.';
       }
-      else if (!status.message || status.message === 'Restoring the pre-sweep settings…') {
+      else if (!status.message || status.message === 'Restoring the pre-sweep settings...') {
         status.message = status.fatal ?? 'Undervolt stopped; the pre-sweep settings were restored.';
       }
     }

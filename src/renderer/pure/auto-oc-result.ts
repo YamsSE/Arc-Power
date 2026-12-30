@@ -102,8 +102,8 @@ export function applyVfResultStatus(status: VfUndervoltStatus, target: TuningTar
   const adjusted = !!selected.vfCurve && !!target.vfCurve && selected.vfCurve.some((point, index) =>
     point.voltageV !== target.vfCurve?.[index]?.voltageV || point.freqMhz !== target.vfCurve?.[index]?.freqMhz);
   if (kind === 'safe' || adjusted) status.voltageMeasured = false;
-  if (kind === 'safe') status.winnerNote = 'Applied one step safer than the tested rung; the safer tuple was not re-tested.';
-  else if (adjusted) status.winnerNote = 'The driver adjusted the applied curve; this exact curve was not independently re-tested.';
+  if (kind === 'safe') status.winnerNote = 'Applied one step safer than the tested rung. The safer step was not re-tested.';
+  else if (adjusted) status.winnerNote = 'The driver adjusted the applied curve. This exact curve was not independently re-tested.';
   status.claim = claim;
 }
 
@@ -157,7 +157,7 @@ export async function applyVerifiedVfResult(input: {
     // post-write failure and is never re-written here.
     live = await input.readLive();
     if (!isValidNativeVfCurve(live, range) || live.length !== target.length) {
-      throw new Error('The live VF curve is unavailable or invalid after the driver changed it; nothing was written.');
+      throw new Error('The live VF curve is unavailable or invalid after the driver changed it. Nothing was written.');
     }
     if (input.cleanupPending()) throw new Error('VF cleanup is pending; verified stock recovery is required.');
     result = await input.write(target, live);
