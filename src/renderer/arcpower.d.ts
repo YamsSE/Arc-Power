@@ -250,6 +250,15 @@ export interface IntelDriverDownloadProgress {
   percent: number;
 }
 
+export interface IntelDriverActiveDownload {
+  kind: 'arc' | 'pro';
+  version: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  percent: number;
+  startedAtMs: number;
+}
+
 export interface IntelDriverLibraryRelease {
   version: string;
   releaseDate: string | null;
@@ -515,6 +524,8 @@ export interface ArcPowerApi {
   openIntelDriverDownloadPage(kind: 'arc' | 'pro', version?: string): Promise<void>;
   /** Inspect whether the exact Intel release is retained locally; no path is exposed. */
   intelDriverDownloadStatus(kind: 'arc' | 'pro', version: string): Promise<{ downloaded: boolean; sizeBytes: number | null }>;
+  /** Snapshot of active Intel driver downloads, arc then pro; no paths or URLs. */
+  intelDriverDownloadActive(): Promise<{ downloads: IntelDriverActiveDownload[] }>;
   /** Start a user-consented, streamed Intel driver download with integrity verification. */
   intelDriverDownloadStart(kind: 'arc' | 'pro', version: string, acceptedIntelLicense: boolean): Promise<{ downloaded: true; sizeBytes: number }>;
   /** Cancel an active Intel driver download for this package kind. */

@@ -95,6 +95,25 @@ export function loadPreviewDataset({ repoRoot = REPO_ROOT, theme = DEFAULT_THEME
     deviceKey,
   };
 
+  // Production `arc-sleep-base-cap-get` answers with a graphics state on the
+  // controller's IGCL route whose `values.frameLimit` is the snapshot's
+  // `baseFrameLimit` (supported/range fields come from the driver read). The
+  // preview must agree with the Arc Sleep snapshot so the Base FPS Cap panel
+  // and captured preview do not contradict each other.
+  const baseFrameLimit = preview.arcSleepSnapshot?.baseFrameLimit;
+  const arcSleepBaseCapGet = baseFrameLimit && typeof baseFrameLimit === 'object' && !Array.isArray(baseFrameLimit)
+    ? {
+        ...golden['graphics:get'],
+        supported: { ...(golden['graphics:get'].supported ?? {}), frameLimit: true },
+        frameLimitRange: golden['graphics:get'].frameLimitRange ?? { min: 30, max: 300, step: 1, default: 60 },
+        frameLimitSource: 'igcl',
+        values: {
+          ...(golden['graphics:get'].values ?? {}),
+          frameLimit: { enabled: baseFrameLimit.enabled === true, value: baseFrameLimit.value },
+        },
+      }
+    : golden['graphics:get'];
+
   const channels = {
     health: golden.health,
     'list-devices': listDevices,
@@ -132,11 +151,12 @@ export function loadPreviewDataset({ repoRoot = REPO_ROOT, theme = DEFAULT_THEME
     'intel-driver-library': preview.intelDriverLibrary,
     'intel-driver-release': preview.intelDriverRelease,
     'intel-driver-download-status': preview.intelDriverDownloadStatus,
+    'intel-driver-download-active': preview.intelDriverDownloadActive ?? { downloads: [] },
     'oc-mode-get': golden['oc-mode-get'],
     'telemetry-latest': telemetryLatest,
     'graphics:get': golden['graphics:get'],
     'display:get': golden['display:get'],
-    'arc-sleep-base-cap-get': golden['graphics:get'],
+    'arc-sleep-base-cap-get': arcSleepBaseCapGet,
     'arc-sleep-state-get': preview.arcSleepSnapshot,
     'postprocess-sharpening:get': preview.postprocessSharpening,
     'postprocess-sharpening:hotkey-get': preview.postprocessSharpeningHotkey,

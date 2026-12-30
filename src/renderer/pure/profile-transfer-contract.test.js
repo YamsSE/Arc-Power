@@ -121,8 +121,8 @@ test('profile file methods are no-argument invokes with no path', () => {
 test('generated bridge contract equals the preload and role sources', () => {
   const sets = contractSets(readText('src/preload.cjs'), readText('src/shared/tauri-roles.js'));
   const generated = JSON.parse(readText('src-tauri/generated/bridge-contract.json'));
-  assert.equal(sets.invokeChannels.length, 188);
-  assert.equal(sets.roleChannels.main.length, 188);
+  assert.equal(sets.invokeChannels.length, 189);
+  assert.equal(sets.roleChannels.main.length, 189);
   assert.deepEqual(sets.roleChannels.main, sets.invokeChannels);
   assert.equal(sets.roleEvents.main.length, 23);
   assert.equal(sets.eventChannels.length, 24);

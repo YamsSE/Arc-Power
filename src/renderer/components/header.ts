@@ -29,6 +29,7 @@ import { dashboardGpuOrder } from '../pure/dashboard.ts';
 import { chipLabelGpu } from '../pure/chip-label.ts';
 import type { DeviceInfo } from '../types.ts';
 import { buildDropdown } from './dropdown.ts';
+import type { DriverDownloadIndicator } from './driver-download-indicator.ts';
 
 export { healthLevel as healthStatus } from '../pure/status.ts';
 export type { HealthLevel as StatusLevel } from '../pure/status.ts';
@@ -89,11 +90,20 @@ export class GpuHeader {
   private readonly mount: HTMLElement;
   private readonly store: Store;
   private readonly onFeaturesetSwap: ((id: string) => void) | undefined;
+  private readonly downloadIndicator: DriverDownloadIndicator | null;
 
-  constructor(mount: HTMLElement, store: Store, opts: { onFeaturesetSwap?: (id: string) => void } = {}) {
+  constructor(
+    mount: HTMLElement,
+    store: Store,
+    opts: { onFeaturesetSwap?: (id: string) => void; downloadIndicator?: DriverDownloadIndicator } = {},
+  ) {
     this.mount = mount;
     this.store = store;
     this.onFeaturesetSwap = opts.onFeaturesetSwap;
+    this.downloadIndicator = opts.downloadIndicator ?? null;
+    // The indicator mounts its ONE stable root/listener set; header re-renders
+    // only re-attach that node when its visibility toggles (never re-bind).
+    this.downloadIndicator?.onVisibilityChange(() => { this.render(); });
     this.render();
   }
 
@@ -156,7 +166,10 @@ export class GpuHeader {
             gpuMeta ? el('div', { class: 'gpu-meta', text: gpuMeta }) : null,
           ])
         : null;
-    const status = [fsSelect, mockBadge].filter((node): node is HTMLElement => node !== null);
+    // Shell driver-download indicator: null while idle/cancelled, so it adds
+    // no .gpu-status of its own and #gpu-header stays hidden at rest.
+    const downloadIndicator = this.downloadIndicator?.element ?? null;
+    const status = [downloadIndicator, fsSelect, mockBadge].filter((node): node is HTMLElement => node !== null);
     if (!identity && status.length === 0) {
       clear(this.mount);
       return;

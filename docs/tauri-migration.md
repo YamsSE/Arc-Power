@@ -187,13 +187,13 @@ through a fresh portable extraction. It cannot be enabled without `--mock`.
 `scripts/build-tauri-frontend.mjs` compiles the actual `src/preload.cjs` with an
 esbuild alias from `electron` to
 `src/renderer/platform/tauri-electron-adapter.ts`. It does not reimplement public
-methods or substitute mock return values. The source preload's 167 invokes, 23
+methods or substitute mock return values. The source preload's 189 invokes, 23
 subscriptions, defaults, argument ordering and unsubscribe behavior remain
 unchanged. (The custom tray menu adds one private native command channel and
 one host push; both are role-authorized to the `tray-menu` window only.) A
 generated native allowlist is derived from that same source and checked against
 expected counts during the build. The enforced gate in
-`scripts/build-tauri-frontend.mjs` is the authority for these counts (167
+`scripts/build-tauri-frontend.mjs` is the authority for these counts (189
 invokes, 23 preload event subscriptions); the numbers here only mirror it.
 
 That build also refuses to stage windows a capability does not cover.
@@ -936,6 +936,10 @@ journals keep their original route. A throttled (5 s) probe migrates an
 IGCL-owned cap to RTSS after restoring the IGCL baseline and verifying the RTSS
 read; RTSS loss with an active RTSS journal reports `recovery-pending` with the
 journal protected, while base-only RTSS ownership falls back to IGCL.
+Boundary: a base-only cap has no transient journal, so switching the selected
+GPU or migrating IGCL->RTSS while base-only resets the route and re-applies the
+base cap without restoring the old adapter's cap; a settled transient journal
+fully restores the old device.
 Foreground FPS is reported as `gpu-unconfirmed` (no selected-GPU per-process
 proof) and never seeds or repositions the adaptive cap; sustained-load fallback
 steps still apply.
@@ -1260,7 +1264,7 @@ can remain stale until re-render. Close-to-tray behavior itself remains a
 desktop gate.
 
 Native driver management (`driver_monitor.rs`, `intel_driver_catalog.rs`,
-`intel_driver_download.rs`) owns all twelve driver channels and the
+`intel_driver_download.rs`) owns all thirteen driver channels and the
 `intel-driver-download:progress` event in normal Tauri runs: the registry driver
 date, the `driver-observations.json` transition sidecar, Intel catalog/release
 metadata with fixed-page allowlists and bounded caching, validated

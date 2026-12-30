@@ -12,6 +12,14 @@ import { showIntelDriverDownloadDeleteConfirm } from '../components/intel-driver
 import { renderIntelDriverChangelog } from '../components/intel-driver-changelog.ts';
 import { buildDropdown } from '../components/dropdown.ts';
 import { pageHero } from '../components/page-hero.ts';
+import {
+  clearDriverDownload,
+  driverDownloadActiveLabel,
+  getDriverDownload,
+  isDriverDownloadActive,
+  isDriverDownloadReady,
+  subscribeDriverDownloads,
+} from '../driver-downloads.ts';
 
 type DriverLibraryApi = {
   intelDriverLibrary(kind: IntelDriverKind): Promise<{ versions: string[]; partial: boolean }>;
@@ -21,6 +29,7 @@ type DriverLibraryApi = {
   intelDriverDownloadDelete(kind: IntelDriverKind, version: string): Promise<{ deleted: true }>;
 };
 const libraryApi = api as typeof api & DriverLibraryApi;
+let driverLibraryDownloadUnsubscribe: (() => void) | null = null;
 
 function sizeLabel(bytes: number | null | undefined): string {
   if (!Number.isFinite(bytes) || !bytes || bytes <= 0) return 'Size unavailable';
@@ -45,6 +54,8 @@ function driverLibraryDeviceId(devices: Array<{ id: number }>, activeId: number 
 export const driverLibraryPage: Page = {
   id: 'driver-library',
   render(container, ctx) {
+    driverLibraryDownloadUnsubscribe?.();
+    driverLibraryDownloadUnsubscribe = null;
     let kind: IntelDriverKind | null = null;
     let versions: string[] = [];
     let selected: IntelDriverRelease | null = null;
@@ -69,6 +80,7 @@ export const driverLibraryPage: Page = {
     let rollbackError: string | null = null;
     let catalogPickerOpen = false;
     let catalogChoice: string | null = null;
+    let lastControllerStatus = '';
     const root = el('div', { class: 'driver-library-page arc-page-shell' });
     container.replaceChildren(root);
 
@@ -244,6 +256,41 @@ export const driverLibraryPage: Page = {
       return row;
     };
 
+    const openReleaseDialog = (release: IntelDriverRelease, initiallyDownloaded: boolean) => {
+      const releaseKind = kind;
+      if (!releaseKind) return;
+      showIntelDriverUpdateDialog(releaseKind, selectedInstalledVersion(), release, initiallyDownloaded, () => {
+        if (!root.isConnected) return;
+        if (selected === release) {
+          downloaded = true;
+          downloadStatusLoaded = true;
+          renderDetails();
+        }
+      });
+    };
+
+    const refreshSelectedDownload = () => {
+      if (!selected || !kind) return;
+      const state = getDriverDownload(kind);
+      const matches = state.version === selected.version;
+      const active = matches && isDriverDownloadActive(state);
+      const statusKey = `${selected.version}:${matches ? state.status : 'idle'}`;
+      if (active) {
+        const button = root.querySelector<HTMLButtonElement>('.driver-library-download-action');
+        if (button && button.dataset.downloadState === 'active') {
+          button.textContent = driverDownloadActiveLabel(state.percent);
+          lastControllerStatus = statusKey;
+          return;
+        }
+        lastControllerStatus = statusKey;
+        renderDetails();
+        return;
+      }
+      if (statusKey === lastControllerStatus) return;
+      lastControllerStatus = statusKey;
+      renderDetails();
+    };
+
     const renderDetails = () => {
       const details = root.querySelector<HTMLElement>('.driver-library-details');
       if (!details) return;
@@ -256,6 +303,12 @@ export const driverLibraryPage: Page = {
       }
       const release = selected;
       const releaseKind = kind;
+      const controllerState = releaseKind ? getDriverDownload(releaseKind) : null;
+      const matchingController = controllerState && controllerState.version === release.version ? controllerState : null;
+      const activeDownload = matchingController && isDriverDownloadActive(matchingController) ? matchingController : null;
+      const controllerReady = matchingController !== null && isDriverDownloadReady(matchingController);
+      lastControllerStatus = `${release.version}:${matchingController ? matchingController.status : 'idle'}`;
+      const readyDownload = downloaded || controllerReady;
       const deleting = deletingDownloadVersion === release.version;
       const deleteBusy = deletingDownloadVersion !== null;
       const actions = el('div', { class: 'driver-library-release-actions' });
@@ -263,20 +316,25 @@ export const driverLibraryPage: Page = {
         actions.append(el('button', {
           class: 'btn btn-primary', type: 'button', disabled: true, text: 'Checking download...',
         }));
+      } else if (activeDownload) {
+        actions.append(el('button', {
+          class: 'btn btn-primary driver-library-download-action', type: 'button',
+          disabled: deleteBusy,
+          dataset: { downloadState: 'active' },
+          text: driverDownloadActiveLabel(activeDownload.percent),
+          'aria-label': `View Intel driver download for version ${release.version}`,
+          title: 'View download',
+          onClick: () => openReleaseDialog(release, false),
+        }));
       } else {
         actions.append(el('button', {
-          class: 'btn btn-primary', type: 'button',
+          class: 'btn btn-primary driver-library-download-action', type: 'button',
           disabled: deleteBusy,
-          text: downloaded ? 'Install downloaded driver' : 'Download and Install',
-          onClick: () => showIntelDriverUpdateDialog(releaseKind!, selectedInstalledVersion(), release, downloaded, () => {
-            if (selected === release) {
-              downloaded = true;
-              downloadStatusLoaded = true;
-              renderDetails();
-            }
-          }),
+          dataset: { downloadState: readyDownload ? 'ready' : 'idle' },
+          text: readyDownload ? 'Install downloaded driver' : 'Download and Install',
+          onClick: () => openReleaseDialog(release, readyDownload),
         }));
-        if (downloaded) {
+        if (readyDownload) {
           actions.append(el('button', {
             class: 'btn btn-ghost btn-sm btn-danger-text driver-library-delete-download',
             type: 'button', disabled: deleteBusy,
@@ -294,6 +352,7 @@ export const driverLibraryPage: Page = {
                 try {
                   const result = await libraryApi.intelDriverDownloadDelete(releaseKind, release.version);
                   if (result?.deleted !== true) throw new Error('The downloaded driver was not deleted');
+                  clearDriverDownload(releaseKind, release.version);
                   if (root.isConnected && selected === release && selectedVersion === release.version && kind === releaseKind) {
                     downloaded = false;
                     downloadStatusLoaded = true;
@@ -444,6 +503,10 @@ export const driverLibraryPage: Page = {
     };
 
     render();
+    driverLibraryDownloadUnsubscribe = subscribeDriverDownloads(() => {
+      if (!root.isConnected) return;
+      refreshSelectedDownload();
+    });
     void libraryApi.driverMonitorStatus().then((status) => {
       if (!root.isConnected) return;
       transitions = parseDriverTransitions(status);
@@ -468,6 +531,10 @@ export const driverLibraryPage: Page = {
       catalogError = true;
       render();
     });
+  },
+  leave() {
+    driverLibraryDownloadUnsubscribe?.();
+    driverLibraryDownloadUnsubscribe = null;
   },
   onUpdate(container, ctx) {
     const state = ctx.store.get();

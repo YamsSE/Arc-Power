@@ -40,7 +40,7 @@ or to a broker.
 | `startup-get` / `startup-set` | Unavailable in mock, as are `rtssStartupGet` / `rtssStartupSet`. |
 | Overlay layouts | Unavailable in mock: `overlay-layouts-list`, `overlay-layout-save`, `overlay-layout-rename`, `overlay-layout-select`, `overlay-layout-delete`. |
 | `stream-*` | Unavailable in mock (explicitly rejected before any native arm). |
-| Intel driver | Unavailable in mock: `intel-driver-update-check`, `intel-driver-library`, `intel-driver-release`, download status/start/cancel/delete, page-open and install. |
+| Intel driver | Unavailable in mock: `intel-driver-update-check`, `intel-driver-library`, `intel-driver-release`, download status/active/start/cancel/delete, page-open and install. |
 | Postprocess | Unavailable in mock: `postprocess-sharpening:*` and `arc-super-resolution:*`. |
 | RGB | Writes and vendor channels fail closed in mock (`rgb-vendor-*`, `intel-rgb-set`, `intel-rgb-effect-play`, `rgb-profile-*` mutations); read-only status/profile-list answer mock idle/empty shapes (`intel-rgb-status` = `controller-not-found`, `rgb-profile-list` = `available: false`). |
 | Tweaks apply | Unavailable in mock (`registry-apply`; the native helper runs only in non-mock). |

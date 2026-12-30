@@ -519,7 +519,7 @@ test('the pcie:check-link channel is declared and called once per session from t
   const contract = JSON.parse(readFileSync(new URL('src-tauri/generated/bridge-contract.json', root), 'utf8'));
   assert.ok(contract.invokeChannels.includes('pcie:check-link'), 'channel stays declared in invokeChannels');
   assert.ok(contract.roleChannels.main.includes('pcie:check-link'), 'channel stays declared for role main');
-  assert.equal(contract.invokeChannels.length, 188, 'contract keeps 188 invokes');
+  assert.equal(contract.invokeChannels.length, 189, 'contract keeps 189 invokes');
   assert.equal(contract.roleEvents.main.length, 23, 'contract keeps 23 main events');
   const preload = readFileSync(new URL('src/preload.cjs', root), 'utf8');
   assert.match(preload, /pcieCheckLink: \(request\) => ipcRenderer\.invoke\('pcie:check-link', request\)/);
@@ -557,7 +557,7 @@ test('the pcie:check-link channel is declared and called once per session from t
   assert.match(dashboard, /pcieDriverLinkTooltip\(/);
   assert.doesNotMatch(dashboard, /setInterval\([^)]*pcie|pcie[^\n]*setInterval\(/i, 'no polling timer');
   const build = readFileSync(new URL('scripts/build-tauri-frontend.mjs', root), 'utf8');
-  assert.match(build, /invokeChannels\.length !== 188 \|\| eventChannels\.length !== 23/);
+  assert.match(build, /invokeChannels\.length !== 189 \|\| eventChannels\.length !== 23/);
   // The old check UI model, its tests and its reply fixture are gone.
   assert.equal(existsSync(new URL('src/renderer/pure/pcie-check.ts', root)), false);
   assert.equal(existsSync(new URL('src/renderer/pure/pcie-check.test.js', root)), false);

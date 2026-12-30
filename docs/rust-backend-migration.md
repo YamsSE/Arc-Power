@@ -108,13 +108,14 @@ This is the separate screen post-processing Arc Super Resolution feature; it is 
 - `postprocess-sharpening:set`
 - `postprocess-sharpening:stop-window`
 
-### Driver management (12)
+### Driver management (13)
 
 Port catalog/release retrieval, update detection/monitoring, downloads with progress, cancellation/deletion and verified install handoff. Retain URL/path/hash validation and available-versus-installed distinction.
 
 - `driver-info`
 - `driver-monitor-check`
 - `driver-monitor-status`
+- `intel-driver-download-active`
 - `intel-driver-download-cancel`
 - `intel-driver-download-delete`
 - `intel-driver-download-page-open`

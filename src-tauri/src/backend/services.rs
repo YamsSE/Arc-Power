@@ -437,6 +437,11 @@ fn invoke_inner<'a>(
             encode_json(&super::intel_driver_catalog::driver_download_status(
                 context.store.root(), kind.unwrap(), version.unwrap()))
         })()),
+        "intel-driver-download-active" if !context.mock_mode => Some((|| {
+            no_payload_exact(channel, args)?;
+            let service = super::intel_driver_download::IntelDriverDownloadService::shared(context.store.root())?;
+            encode_json(&service.active_downloads()?)
+        })()),
         "intel-driver-download-page-open" if !context.mock_mode => Some((|| {
             let items = args_array(channel, args)?;
             if items.len() > 2 { return Err("intel-driver-download-page-open takes one or two payloads".into()); }
@@ -10587,7 +10592,7 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         let empty = json!({"t":"array","v":[]});
         let mock = ServiceContext { build_kind: BuildKind::Dev, mock_mode: true, store: &store };
         for channel in ["intel-driver-update-check", "intel-driver-library", "intel-driver-release",
-            "intel-driver-download-status", "intel-driver-download-page-open"] {
+            "intel-driver-download-status", "intel-driver-download-active", "intel-driver-download-page-open"] {
             assert!(invoke(channel, &empty, mock).expect("mock mode claims the channel").is_err(), "{channel}");
         }
         let error = |channel: &str, payload: Value| {
@@ -10601,6 +10606,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         assert_eq!(error("intel-driver-release", json!(["arc", "32.0.101.9030", "extra"])), "intel-driver-release takes two payloads");
         assert_eq!(error("intel-driver-download-status", json!(["arc", "32.0.101"])), "intel-driver-download-status: invalid version");
         assert_eq!(error("intel-driver-download-status", json!(["arc", "32.0.101.9030", "extra"])), "intel-driver-download-status takes two payloads");
+        assert_eq!(error("intel-driver-download-active", json!([1])), "intel-driver-download-active takes no payload");
+        assert_eq!(error("intel-driver-download-active", json!(["arc"])), "intel-driver-download-active takes no payload");
         assert_eq!(error("intel-driver-download-page-open", json!([])), "intel-driver-download-page-open: invalid kind");
         assert_eq!(error("intel-driver-download-page-open", json!(["arc", "bad"])), "intel-driver-download-page-open: invalid version");
         assert_eq!(error("intel-driver-download-page-open", json!(["arc", "32.0.101.9030", "extra"])), "intel-driver-download-page-open takes one or two payloads");
@@ -10613,6 +10620,8 @@ fn fixture_mode(mode: &str) -> (std::path::PathBuf, NativeStore) {
         std::fs::write(&target, [0x4d, 0x5a, 0, 0]).unwrap();
         let status = invoke("intel-driver-download-status", &encode_json(&json!(["arc", version])).unwrap(), context(&store)).unwrap().unwrap();
         assert_eq!(decode(&status).unwrap().into_json().unwrap(), json!({"downloaded":true,"sizeBytes":4}));
+        let active = invoke("intel-driver-download-active", &empty, context(&store)).unwrap().unwrap();
+        assert_eq!(decode(&active).unwrap().into_json().unwrap(), json!({"downloads":[]}));
         std::fs::remove_dir_all(root).unwrap();
     }
 

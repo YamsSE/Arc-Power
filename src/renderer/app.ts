@@ -8,7 +8,9 @@ import { el, svgEl, clear, preserveScrollPositions, resetScrollPositions } from 
 import { Store, currentPage, isTelemetryOnlyUpdate, NAV_LABELS, PAGE_IDS } from './router.ts';
 import type { Page, PageId } from './router.ts';
 import { displayVersion, GpuHeader } from './components/header.ts';
+import { driverDownloadIndicator } from './components/driver-download-indicator.ts';
 import { setErrorDiagnosticsHandler, toast } from './components/toast.ts';
+import { getDriverDownloads, initDriverDownloads, subscribeDriverDownloads } from './driver-downloads.ts';
 import { lastVfDiagnostic } from './pure/vf-apply-outcome.ts';
 import { headerNeedsRender } from './pure/header-slots.ts';
 import { initTitlebar, initUpdaterControl, startupUpdateCheck } from './components/titlebar.ts';
@@ -265,6 +267,7 @@ async function configureDashboardTelemetry(
 }
 
 const header = new GpuHeader(document.getElementById('gpu-header') as HTMLElement, store, {
+  downloadIndicator: driverDownloadIndicator,
   // M2D: the mock featureset swap re-reads caps + state + device + health in
   // main (one mock:set-featureset round trip) and re-renders the whole page
   // so ranges/units/controls/monitoring all update live. Mock mode only.
@@ -1089,6 +1092,12 @@ async function boot() {
   // buttons + the maximized-state icon subscription. Static markup, wired
   // before the boot sequence so the buttons work immediately.
   initTitlebar();
+  // Intel driver downloads: one controller init + shell subscription for the
+  // session. The indicator renders nothing while idle, so #gpu-header stays
+  // hidden at rest; completion/failure toasts are emitted by the indicator.
+  initDriverDownloads();
+  driverDownloadIndicator.update(getDriverDownloads());
+  subscribeDriverDownloads((downloads) => driverDownloadIndicator.update(downloads));
   // M25/M52: check independently of the GPU bootstrap. A device/driver
   // probe must never prevent the user from seeing a release notification.
   void startupUpdateCheck();

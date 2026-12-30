@@ -771,7 +771,7 @@ non-integrated, deviceKey, normalized PNP id, nonzero BDF), the renderer
 calls the channel exactly once behind a module-level session flag. There is
 no button, no `.pcie-check-*` chrome, no polling, no timer and no repeat on
 re-render or remount. Preload keeps the declared bridge method and the bridge
-contract keeps the channel (188 invokes / 23 events, including the two
+contract keeps the channel (189 invokes / 23 events, including the two
 profile-transfer file channels); the old
 renderer one-shot check UI model and its `pcie-check-replies.json` fixture
 remain removed. The channel is read-only and unadmitted: it never acquires

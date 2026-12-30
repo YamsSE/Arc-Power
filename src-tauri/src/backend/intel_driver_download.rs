@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{mpsc, Arc, Condvar, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
@@ -445,19 +445,64 @@ fn spawn_error(error: std::io::Error) -> String {
     }
 }
 
+fn system_now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as u64).unwrap_or(0)
+}
+
+/// Same floor-and-cap rule as the progress event payload below.
+fn progress_percent(bytes: u64, total: u64) -> u64 {
+    ((bytes as u128 * 100) / total.max(1) as u128).min(99) as u64
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveDownload {
+    version: String,
+    bytes_downloaded: u64,
+    total_bytes: u64,
+    percent: u64,
+    started_at_ms: u64,
+}
+
 #[derive(Clone)]
 struct Transfer {
     cancel: Arc<std::sync::atomic::AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     settled: Arc<(Mutex<bool>, Condvar)>,
+    active: Arc<Mutex<ActiveDownload>>,
 }
 impl Transfer {
-    fn new() -> Self {
+    fn new(version: &str) -> Self {
         Self {
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reason: Arc::new(Mutex::new(None)),
             settled: Arc::new((Mutex::new(false), Condvar::new())),
+            active: Arc::new(Mutex::new(ActiveDownload {
+                version: version.to_owned(),
+                bytes_downloaded: 0,
+                total_bytes: 0,
+                percent: 0,
+                started_at_ms: system_now_ms(),
+            })),
         }
+    }
+    /// After the release page resolves, before any bytes flow.
+    fn preparing(&self, version: &str) {
+        if let Ok(mut active) = self.active.lock() {
+            active.version = version.to_owned();
+            active.bytes_downloaded = 0;
+            active.total_bytes = 0;
+            active.percent = 0;
+        }
+    }
+    fn streaming(&self, bytes_downloaded: u64, total_bytes: u64) {
+        if let Ok(mut active) = self.active.lock() {
+            active.bytes_downloaded = bytes_downloaded;
+            active.total_bytes = total_bytes;
+            active.percent = progress_percent(bytes_downloaded, total_bytes);
+        }
+    }
+    fn active(&self) -> Result<ActiveDownload, String> {
+        self.active.lock().map(|active| active.clone()).map_err(|_| "Intel driver state lock was poisoned".to_owned())
     }
     fn cancel(&self, reason: &str) {
         if let Ok(mut slot) = self.reason.lock() { *slot = Some(reason.to_owned()); }
@@ -571,7 +616,7 @@ impl IntelDriverDownloadService {
     pub fn start_download(&self, kind: &str, version: &str, on_progress: &mut dyn FnMut(Value)) -> Result<Value, String> {
         if !valid_kind(kind) { return Err("invalid kind".into()); }
         if !intel_driver_catalog::is_full_driver_version(version) { return Err("invalid Intel driver version".into()); }
-        let transfer = Transfer::new();
+        let transfer = Transfer::new(version);
         {
             let mut state = self.inner.state.lock().map_err(|_| "Intel driver state lock was poisoned")?;
             if state.quiescing { return Err(QUIESCE_MESSAGE.into()); }
@@ -590,6 +635,7 @@ impl IntelDriverDownloadService {
         let partial = self.partial(kind, version);
         assert_safe_path(&target, true)?;
         let page = self.resolve_page(kind, version)?;
+        transfer.preparing(&page.version);
         if transfer.cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(transfer.reason().unwrap_or_else(|| "Intel download cancelled".into()));
         }
@@ -641,10 +687,12 @@ impl IntelDriverDownloadService {
             }
             hasher.update(chunk);
             file.write_all(chunk).map_err(|error| error.to_string())?;
-            let percent = ((bytes as u128 * 100) / expected.get().max(1) as u128).min(99) as u64;
+            let total = expected.get();
+            transfer.streaming(bytes, total);
+            let percent = progress_percent(bytes, total);
             on_progress(json!({
                 "kind": kind, "version": version, "bytesDownloaded": bytes,
-                "totalBytes": expected.get(), "percent": percent,
+                "totalBytes": total, "percent": percent,
             }));
             Ok(())
         };
@@ -689,6 +737,27 @@ impl IntelDriverDownloadService {
             "totalBytes": expected.get(), "percent": 100,
         }));
         Ok(json!({"downloaded": true, "sizeBytes": bytes}))
+    }
+
+    /// Read-only snapshot of active per-kind transfers. No paths or URLs.
+    pub fn active_downloads(&self) -> Result<Value, String> {
+        let state = self.inner.state.lock().map_err(|_| "Intel driver state lock was poisoned")?;
+        let mut kinds: Vec<&str> = state.transfers.keys().map(String::as_str).collect();
+        kinds.sort_by_key(|kind| if *kind == "arc" { 0 } else { 1 });
+        let mut downloads = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let transfer = state.transfers.get(kind).ok_or("Intel driver state lock was poisoned")?;
+            let active = transfer.active()?;
+            downloads.push(json!({
+                "kind": kind,
+                "version": active.version,
+                "bytesDownloaded": active.bytes_downloaded,
+                "totalBytes": active.total_bytes,
+                "percent": active.percent,
+                "startedAtMs": active.started_at_ms,
+            }));
+        }
+        Ok(json!({"downloads": downloads}))
     }
 
     pub fn cancel_download(&self, kind: &str) -> Result<Value, String> {
@@ -844,7 +913,20 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const PAGE: &str = "https://www.intel.com/content/www/us/en/download/785597/123456/intel-arc-graphics-windows.html";
+    const PRO_PAGE: &str = "https://www.intel.com/content/www/us/en/download/741626/123456/intel-arc-pro-graphics-windows.html";
     const VERSION: &str = "32.0.101.9030";
+
+    fn wait_for(flag: &Arc<(Mutex<bool>, Condvar)>) {
+        let (lock, ready) = &**flag;
+        let mut open = lock.lock().unwrap();
+        while !*open { open = ready.wait(open).unwrap(); }
+    }
+
+    fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (lock, ready) = &**gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
 
     fn digest(bytes: &[u8], algorithm: HashAlgorithm) -> String {
         let mut hasher = Hasher::new(algorithm);
@@ -874,15 +956,17 @@ mod tests {
         report_content_length: Option<Option<u64>>,
         report_error: Option<String>,
         started: Option<Arc<(Mutex<bool>, Condvar)>>,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     }
     impl FakeSource {
         fn new(html: String, body: Vec<u8>) -> Self {
-            Self { pages: Mutex::new(HashMap::from([(PAGE.to_owned(), html)])), body, chunk_size: 64 * 1024, delay: Duration::ZERO, report_content_length: None, report_error: None, started: None }
+            Self { pages: Mutex::new(HashMap::from([(PAGE.to_owned(), html)])), body, chunk_size: 64 * 1024, delay: Duration::ZERO, report_content_length: None, report_error: None, started: None, gate: None }
         }
         fn with_chunks(mut self, chunk_size: usize, delay: Duration) -> Self { self.chunk_size = chunk_size; self.delay = delay; self }
         fn with_content_length(mut self, length: Option<u64>) -> Self { self.report_content_length = Some(length); self }
         fn with_error(mut self, error: &str) -> Self { self.report_error = Some(error.to_owned()); self }
         fn with_started(mut self, started: Arc<(Mutex<bool>, Condvar)>) -> Self { self.started = Some(started); self }
+        fn with_gate(mut self, gate: Arc<(Mutex<bool>, Condvar)>) -> Self { self.gate = Some(gate); self }
     }
     impl DownloadSource for FakeSource {
         fn fetch_page(&self, url: &str) -> Result<String, String> {
@@ -897,6 +981,7 @@ mod tests {
                 *lock.lock().unwrap() = true;
                 ready.notify_all();
             }
+            if let Some(gate) = &self.gate { wait_for(gate); }
             let mut bytes = 0u64;
             for chunk in self.body.chunks(self.chunk_size.max(1)) {
                 if cancel.load(Ordering::SeqCst) { return Err("Intel download cancelled".into()); }
@@ -908,14 +993,19 @@ mod tests {
         }
     }
 
-    struct FakeReleases { url: String }
+    struct FakeReleases { arc: String, pro: String }
     impl ReleaseResolver for FakeReleases {
-        fn resolve(&self, _kind: &str, _version: &str) -> Result<ResolvedRelease, String> {
-            Ok(ResolvedRelease { official_page_url: self.url.clone() })
+        fn resolve(&self, kind: &str, _version: &str) -> Result<ResolvedRelease, String> {
+            let official_page_url = match kind {
+                "arc" => self.arc.clone(),
+                "pro" => self.pro.clone(),
+                _ => return Err("invalid kind".into()),
+            };
+            Ok(ResolvedRelease { official_page_url })
         }
     }
     impl FakeReleases {
-        fn new() -> Self { Self { url: PAGE.to_owned() } }
+        fn new() -> Self { Self { arc: PAGE.to_owned(), pro: PRO_PAGE.to_owned() } }
     }
 
     struct FakeSpawner { spawned: Mutex<Vec<PathBuf>>, error: Mutex<Option<String>> }
@@ -1047,6 +1137,7 @@ mod tests {
             assert!(error.contains(expected), "{label}: {error}");
             assert!(!test.root.join("DriverDownloads/arc").join(VERSION).join("gfx_win_101.exe.part").exists(), "{label}");
             assert!(test.spawner.spawned.lock().unwrap().is_empty(), "{label}");
+            assert_eq!(test.service.active_downloads().unwrap(), json!({"downloads": []}), "{label}");
         }
     }
 
@@ -1068,6 +1159,7 @@ mod tests {
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.contains("cancelled"), "{error}");
         assert!(!test.root.join("DriverDownloads/arc").join(VERSION).join("gfx_win_101.exe.part").exists());
+        assert_eq!(test.service.active_downloads().unwrap(), json!({"downloads": []}));
         assert_eq!(test.service.cancel_download("arc").unwrap(), json!({"cancelled":false}));
     }
 
@@ -1227,8 +1319,180 @@ mod tests {
         let quiesced = test.service.quiesce(Duration::from_secs(2)).unwrap();
         assert_eq!(quiesced["cancelledTransfers"], 1);
         assert!(worker.join().unwrap().is_err());
+        assert_eq!(test.service.active_downloads().unwrap(), json!({"downloads": []}));
         assert!(test.service.start_download("arc", VERSION, &mut |_| {}).is_err());
         test.service.resume();
         assert!(test.service.start_download("arc", VERSION, &mut |_| {}).is_ok());
+    }
+
+    #[test]
+    fn active_download_snapshot_reports_preparing_streaming_and_cleared_states() {
+        let body = mz_body(100);
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let source = FakeSource::new(page_html("arc", VERSION, &body, 100, HashAlgorithm::Sha512, None), body)
+            .with_chunks(40, Duration::ZERO).with_started(started.clone()).with_gate(gate.clone());
+        let test = fixture("arc", mz_body(10), HashAlgorithm::Sha512, None, Some(source));
+        let service = test.service.clone();
+        let progress_service = test.service.clone();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_progress = recorded.clone();
+        let worker = std::thread::spawn(move || service.start_download("arc", VERSION, &mut |payload| {
+            recorded_progress.lock().unwrap().push((payload, progress_service.active_downloads().unwrap()));
+        }));
+        wait_for(&started);
+        let preparing = test.service.active_downloads().unwrap();
+        let entries = preparing["downloads"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry["kind"], "arc");
+        assert_eq!(entry["version"], VERSION);
+        assert_eq!(entry["bytesDownloaded"], 0);
+        assert_eq!(entry["totalBytes"], 0);
+        assert_eq!(entry["percent"], 0);
+        let started_at = entry["startedAtMs"].as_u64().unwrap();
+        assert!(started_at > 0);
+        assert_eq!(entry.as_object().unwrap().len(), 6, "snapshot exposes no path or URL");
+        assert_eq!(test.service.active_downloads().unwrap(), preparing, "preparing metadata is stable before chunks");
+        open_gate(&gate);
+        assert_eq!(worker.join().unwrap().unwrap(), json!({"downloaded":true,"sizeBytes":100}));
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded.iter().map(|(payload, _)| (
+            payload["percent"].as_u64().unwrap(),
+            payload["bytesDownloaded"].as_u64().unwrap(),
+            payload["totalBytes"].as_u64().unwrap(),
+        )).collect::<Vec<_>>(), vec![(40, 40, 100), (80, 80, 100), (99, 100, 100), (100, 100, 100)]);
+        for (payload, snapshot) in recorded.iter() {
+            let entries = snapshot["downloads"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            let active = &entries[0];
+            assert_eq!(active["kind"], "arc");
+            assert_eq!(active["version"], VERSION);
+            assert_eq!(active["bytesDownloaded"], payload["bytesDownloaded"]);
+            assert_eq!(active["totalBytes"], payload["totalBytes"]);
+            // The final 100 event is emitted after finalize; the active
+            // metadata stays capped at 99 like the chunk updates.
+            assert_eq!(active["percent"].as_u64().unwrap(), payload["percent"].as_u64().unwrap().min(99));
+            assert_eq!(active["startedAtMs"].as_u64().unwrap(), started_at);
+        }
+        assert_eq!(test.service.active_downloads().unwrap(), json!({"downloads": []}));
+    }
+
+    struct TwoKindSource {
+        pages: Mutex<HashMap<String, String>>,
+        bodies: HashMap<&'static str, Vec<u8>>,
+        chunk_sizes: HashMap<&'static str, usize>,
+        started: HashMap<&'static str, Arc<(Mutex<bool>, Condvar)>>,
+        gates: HashMap<&'static str, Arc<(Mutex<bool>, Condvar)>>,
+    }
+    impl DownloadSource for TwoKindSource {
+        fn fetch_page(&self, url: &str) -> Result<String, String> {
+            self.pages.lock().unwrap().get(url).cloned().ok_or_else(|| format!("unexpected page URL: {url}"))
+        }
+        fn download(&self, url: &str, cancel: Arc<AtomicBool>, on_start: &mut dyn FnMut(Option<u64>) -> Result<(), String>, on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<DownloadReport, String> {
+            let kind = if url.ends_with("gfx_win_101.9030.exe") { "arc" }
+                else if url.ends_with("gfx_win_101.8805.exe") { "pro" }
+                else { return Err(format!("unexpected download URL: {url}")); };
+            let body = &self.bodies[kind];
+            let declared = Some(body.len() as u64);
+            on_start(declared)?;
+            {
+                let (lock, ready) = &**self.started.get(kind).unwrap();
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            wait_for(self.gates.get(kind).unwrap());
+            let mut bytes = 0u64;
+            for chunk in body.chunks(self.chunk_sizes[kind]) {
+                if cancel.load(Ordering::SeqCst) { return Err("Intel download cancelled".into()); }
+                on_chunk(chunk)?;
+                bytes += chunk.len() as u64;
+            }
+            Ok(DownloadReport { final_url: url.to_owned(), content_length: declared, bytes })
+        }
+    }
+
+    #[test]
+    fn active_downloads_lists_concurrent_arc_and_pro_sorted_and_clears_each() {
+        let pro_version = "32.0.101.8805";
+        let arc_body = mz_body(100);
+        let pro_body = mz_body(64);
+        let arc_page = page_html("arc", VERSION, &arc_body, arc_body.len() as u64, HashAlgorithm::Sha512, None);
+        let pro_page = page_html("pro", pro_version, &pro_body, pro_body.len() as u64, HashAlgorithm::Sha512, None);
+        let arc_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let pro_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let arc_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let pro_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let root = std::env::temp_dir().join(format!("arc-intel-download-test-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&root).unwrap();
+        let source = Arc::new(TwoKindSource {
+            pages: Mutex::new(HashMap::from([(PAGE.to_owned(), arc_page), (PRO_PAGE.to_owned(), pro_page)])),
+            bodies: HashMap::from([("arc", arc_body), ("pro", pro_body)]),
+            chunk_sizes: HashMap::from([("arc", 40), ("pro", 32)]),
+            started: HashMap::from([("arc", arc_started.clone()), ("pro", pro_started.clone())]),
+            gates: HashMap::from([("arc", arc_gate.clone()), ("pro", pro_gate.clone())]),
+        });
+        let spawner = FakeSpawner::new();
+        let quits = Arc::new(AtomicUsize::new(0));
+        let quit = quits.clone();
+        let service = IntelDriverDownloadService::with_seams(root.clone(), source, Arc::new(FakeReleases::new()), spawner.clone(),
+            Arc::new(move || { quit.fetch_add(1, Ordering::SeqCst); })).unwrap();
+        let test = Fixture { root, service, spawner, quits };
+
+        let arc_service = test.service.clone();
+        let arc_progress_service = test.service.clone();
+        let arc_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let arc_snapshots_cb = arc_snapshots.clone();
+        let arc_worker = std::thread::spawn(move || arc_service.start_download("arc", VERSION, &mut |payload| {
+            arc_snapshots_cb.lock().unwrap().push((payload, arc_progress_service.active_downloads().unwrap()));
+        }));
+        wait_for(&arc_started);
+        let pro_service = test.service.clone();
+        let pro_worker = std::thread::spawn(move || pro_service.start_download("pro", pro_version, &mut |_| {}));
+        wait_for(&pro_started);
+
+        let both = test.service.active_downloads().unwrap();
+        let entries = both["downloads"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["kind"], "arc");
+        assert_eq!(entries[0]["version"], VERSION);
+        assert_eq!(entries[1]["kind"], "pro");
+        assert_eq!(entries[1]["version"], pro_version);
+        for entry in entries {
+            assert_eq!(entry["bytesDownloaded"], 0);
+            assert_eq!(entry["totalBytes"], 0);
+            assert_eq!(entry["percent"], 0);
+            assert!(entry["startedAtMs"].as_u64().unwrap() > 0);
+        }
+
+        open_gate(&arc_gate);
+        assert_eq!(arc_worker.join().unwrap().unwrap(), json!({"downloaded":true,"sizeBytes":100}));
+        {
+            let recorded = arc_snapshots.lock().unwrap();
+            assert_eq!(recorded.iter().map(|(payload, _)| payload["percent"].as_u64().unwrap()).collect::<Vec<_>>(),
+                vec![40, 80, 99, 100]);
+            for (payload, snapshot) in recorded.iter() {
+                let entries = snapshot["downloads"].as_array().unwrap();
+                assert_eq!(entries.len(), 2, "pro stays active while arc streams");
+                assert_eq!(entries[0]["kind"], "arc");
+                assert_eq!(entries[0]["bytesDownloaded"], payload["bytesDownloaded"]);
+                assert_eq!(entries[0]["totalBytes"], payload["totalBytes"]);
+                assert_eq!(entries[0]["percent"].as_u64().unwrap(), payload["percent"].as_u64().unwrap().min(99));
+                assert_eq!(entries[1]["kind"], "pro");
+                assert_eq!(entries[1]["version"], pro_version);
+                assert_eq!(entries[1]["bytesDownloaded"], 0);
+                assert_eq!(entries[1]["totalBytes"], 0);
+                assert_eq!(entries[1]["percent"], 0);
+            }
+        }
+        let only_pro = test.service.active_downloads().unwrap();
+        let entries = only_pro["downloads"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["kind"], "pro");
+        assert_eq!(entries[0]["version"], pro_version);
+        open_gate(&pro_gate);
+        assert_eq!(pro_worker.join().unwrap().unwrap(), json!({"downloaded":true,"sizeBytes":64}));
+        assert_eq!(test.service.active_downloads().unwrap(), json!({"downloads": []}));
     }
 }

@@ -4,16 +4,16 @@ import type { IntelDriverKind, IntelDriverRelease } from '../pure/intel-driver-u
 import { api } from '../ipc.ts';
 import { formatDriverSize } from '../pure/driver.ts';
 import { renderIntelDriverChangelog } from './intel-driver-changelog.ts';
-
-type DriverDownloadProgress = { kind: IntelDriverKind; version: string; bytesDownloaded: number; totalBytes: number; percent: number };
-type DriverDownloadApi = {
-  intelDriverDownloadStart(kind: IntelDriverKind, version: string, acceptedIntelLicense: boolean): Promise<{ downloaded: true; sizeBytes: number }>;
-  intelDriverDownloadCancel(kind: IntelDriverKind): Promise<{ cancelled: boolean }>;
-  intelDriverInstall(kind: IntelDriverKind, version: string): Promise<{ launched: true }>;
-  onIntelDriverDownloadProgress(listener: (progress: DriverDownloadProgress) => void): () => void;
-  openIntelDriverDownloadPage(kind: IntelDriverKind, version: string): Promise<void>;
-};
-const driverApi = api as typeof api & DriverDownloadApi;
+import {
+  cancelDriverDownload,
+  getDriverDownload,
+  isDriverDownloadActive,
+  isDriverDownloadReady,
+  markDriverDownloadInstalled,
+  startDriverDownload,
+  subscribeDriverDownloads,
+  type DriverDownloadState,
+} from '../driver-downloads.ts';
 
 export function confirmIntelDriverInstall(): Promise<boolean> {
   // Shell extracted to showConfirmModal; the MutationObserver settle is
@@ -36,6 +36,12 @@ export function confirmIntelDriverInstall(): Promise<boolean> {
   });
 }
 
+function downloadErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  return 'The Intel driver download failed. Try again.';
+}
+
 export function showIntelDriverUpdateDialog(
   kind: IntelDriverKind,
   installed: string,
@@ -48,59 +54,162 @@ export function showIntelDriverUpdateDialog(
   let closed = false;
   let downloading = false;
   let downloaded = initiallyDownloaded;
+  let notifiedDownloaded = initiallyDownloaded;
   let unsubscribe: (() => void) | null = null;
   const status = el('p', { class: 'modal-text intel-driver-dialog-status', role: 'status', 'aria-live': 'polite' });
   const actions = el('div', { class: 'modal-actions intel-driver-dialog-actions' });
   const downloadPanel = el('section', { class: 'intel-driver-tab-panel', id: 'intel-driver-download-panel', role: 'tabpanel', 'aria-labelledby': 'intel-driver-download-tab' });
   const changelogPanel = el('section', { class: 'intel-driver-tab-panel', id: 'intel-driver-changelog-panel', role: 'tabpanel', 'aria-labelledby': 'intel-driver-changelog-tab', hidden: true });
-  const close = () => {
-    if (closed) return;
-    closed = true;
+  const progressBar = el('progress', { class: 'intel-driver-progress', max: 100, value: 0, 'aria-label': 'Driver download progress' }) as HTMLProgressElement;
+  const progressLabel = el('span', { class: 'intel-driver-progress-label', text: '0%' });
+  const license = el('input', { type: 'checkbox', class: 'intel-driver-license-checkbox', 'aria-label': "I accept Intel's Software License Agreement" }) as HTMLInputElement;
+  const stopListening = () => {
     unsubscribe?.();
     unsubscribe = null;
-    if (downloading) {
-      downloading = false;
-      void driverApi.intelDriverDownloadCancel(kind).catch(() => undefined);
-    }
-    root.replaceChildren();
   };
-  const install = async () => {
-    status.textContent = "Launching Intel's interactive installer...";
-    setButtonsDisabled(true);
-    try {
-      await driverApi.intelDriverInstall(kind, release.version);
-      close();
-    } catch {
-      status.textContent = 'Could not launch the Intel driver installer. Try again.';
-      setButtonsDisabled(false);
-    }
+  const closeDialog = () => {
+    if (closed) return;
+    closed = true;
+    stopListening();
+    root.replaceChildren();
   };
   const setButtonsDisabled = (disabled: boolean) => {
     for (const child of actions.children) {
       if ('disabled' in child) (child as HTMLButtonElement).disabled = disabled;
     }
   };
+  const install = async () => {
+    status.textContent = "Launching Intel's interactive installer...";
+    setButtonsDisabled(true);
+    try {
+      await api.intelDriverInstall(kind, release.version);
+      markDriverDownloadInstalled(kind, release.version);
+      closeDialog();
+    } catch {
+      status.textContent = 'Could not launch the Intel driver installer. Try again.';
+      setButtonsDisabled(false);
+    }
+  };
   const renderReadyActions = () => {
-    const later = el('button', { class: 'btn', type: 'button', text: 'Install Later', onClick: close });
-    const now = el('button', { class: 'btn btn-primary', type: 'button', text: 'Install Now', onClick: () => void install() });
+    const later = el('button', { class: 'btn', type: 'button', text: 'Install Later', onClick: closeDialog });
+    const now = el('button', { class: 'btn btn-primary', type: 'button', text: 'Install Now', onClick: () => install() });
     actions.replaceChildren(later, now);
     later.focus();
   };
-  const downloadedReady = () => {
-    downloaded = true;
-    downloading = false;
-    unsubscribe?.();
-    unsubscribe = null;
-    onDownloaded();
-    status.textContent = 'Driver download verified and ready to install.';
-    renderReadyActions();
+  const download = el('button', {
+    class: 'btn btn-primary', type: 'button', text: 'Download', disabled: true,
+    onClick: () => beginDownload(),
+  }) as HTMLButtonElement;
+  const cancel = el('button', { class: 'btn', type: 'button', text: 'Cancel', onClick: closeDialog });
+  const continueBackground = el('button', { class: 'btn', type: 'button', text: 'Continue in background', onClick: closeDialog });
+  const cancelDownload = el('button', {
+    class: 'btn', type: 'button', text: 'Cancel download',
+    onClick: () => cancelActiveDownload(),
+  });
+  const syncDownloadEnabled = () => {
+    download.disabled = !license.checked || downloaded || downloading;
   };
+  const renderIdleActions = () => {
+    actions.replaceChildren(cancel, download);
+    syncDownloadEnabled();
+  };
+  const renderActiveActions = () => {
+    actions.replaceChildren(continueBackground, cancelDownload);
+    continueBackground.focus();
+  };
+  const renderProgress = (state: DriverDownloadState) => {
+    const percent = Math.max(0, Math.min(100, Math.round(Number.isFinite(state.percent) ? state.percent : 0)));
+    progressBar.value = percent;
+    progressLabel.textContent = `${percent}%`;
+    if (state.status === 'preparing' && !(state.totalBytes > 0)) status.textContent = 'Starting driver download...';
+    else status.textContent = `Downloading Intel driver... ${percent}%`;
+  };
+  const syncFromState = (state: DriverDownloadState | null | undefined) => {
+    if (closed || !state || state.version !== release.version) return;
+    switch (state.status) {
+      case 'preparing':
+      case 'downloading': {
+        if (downloaded) return;
+        const entering = !downloading;
+        downloading = true;
+        license.checked = true;
+        license.disabled = true;
+        if (entering) renderActiveActions();
+        renderProgress(state);
+        return;
+      }
+      case 'ready': {
+        if (downloaded) return;
+        downloading = false;
+        downloaded = true;
+        license.checked = true;
+        license.disabled = true;
+        status.textContent = 'Driver download verified and ready to install.';
+        renderReadyActions();
+        if (!notifiedDownloaded) {
+          notifiedDownloaded = true;
+          onDownloaded();
+        }
+        return;
+      }
+      case 'error': {
+        if (downloaded) return;
+        downloading = false;
+        license.disabled = false;
+        status.textContent = state.error || 'The Intel driver download failed. Try again.';
+        renderIdleActions();
+        return;
+      }
+      case 'cancelled': {
+        if (downloaded || !downloading) return;
+        downloading = false;
+        license.disabled = false;
+        status.textContent = 'Download cancelled.';
+        renderIdleActions();
+        return;
+      }
+      default:
+        return;
+    }
+  };
+  const beginDownload = async () => {
+    if (closed || downloaded || downloading || !license.checked) return;
+    downloading = true;
+    license.disabled = true;
+    renderActiveActions();
+    status.textContent = 'Starting driver download...';
+    progressBar.value = 0;
+    progressLabel.textContent = '0%';
+    try {
+      const pending = startDriverDownload(kind, release.version, {
+        installed,
+        release,
+        acceptedIntelLicense: true,
+      });
+      const currentState = getDriverDownload(kind);
+      syncFromState(currentState);
+      const finalState = await pending;
+      syncFromState(finalState);
+    } catch (error) {
+      if (closed) return;
+      downloading = false;
+      license.disabled = false;
+      status.textContent = downloadErrorMessage(error);
+      renderIdleActions();
+    }
+  };
+  const cancelActiveDownload = async () => {
+    const pending = cancelDriverDownload(kind).catch(() => false);
+    closeDialog();
+    await pending;
+  };
+  license.addEventListener('change', () => { download.disabled = !license.checked || downloaded || downloading; });
   const intelPageLink = el('a', {
     class: 'intel-driver-license-link', href: '#intel-driver-page',
     text: "Review Intel's official driver page",
     onClick: async (event: MouseEvent) => {
       event.preventDefault();
-      try { await driverApi.openIntelDriverDownloadPage(kind, release.version); }
+      try { await api.openIntelDriverDownloadPage(kind, release.version); }
       catch { status.textContent = "Could not open Intel's driver page. Try again."; }
     },
   });
@@ -144,43 +253,6 @@ export function showIntelDriverUpdateDialog(
     ? renderIntelDriverChangelog(release)
     : el('p', { class: 'modal-text intel-driver-changelog-empty', text: 'No release highlights are available.' }));
 
-  const license = el('input', { type: 'checkbox', class: 'intel-driver-license-checkbox', 'aria-label': "I accept Intel's Software License Agreement" }) as HTMLInputElement;
-  const download = el('button', {
-    class: 'btn btn-primary', type: 'button', text: 'Download', disabled: true,
-    onClick: async () => {
-      if (!license.checked || downloading) return;
-      downloading = true;
-      status.textContent = 'Starting driver download...';
-      actions.replaceChildren(el('button', { class: 'btn', type: 'button', text: 'Cancel download', onClick: close }));
-      unsubscribe = driverApi.onIntelDriverDownloadProgress((progress) => {
-        if (closed || progress.kind !== kind || progress.version !== release.version) return;
-        const percent = Math.max(0, Math.min(100, Number.isFinite(progress.percent) ? progress.percent : 0));
-        progressBar.value = percent;
-        progressLabel.textContent = `${Math.round(percent)}%`;
-        status.textContent = `Downloading Intel driver... ${Math.round(percent)}%`;
-      });
-      try {
-        await driverApi.intelDriverDownloadStart(kind, release.version, true);
-        if (!closed) downloadedReady();
-      } catch {
-        if (closed) return;
-        downloading = false;
-        unsubscribe?.();
-        unsubscribe = null;
-        status.textContent = 'The Intel driver download failed. Try again.';
-        actions.replaceChildren(el('button', { class: 'btn', type: 'button', text: 'Cancel', onClick: close }), download);
-      }
-    },
-  }) as HTMLButtonElement;
-  license.addEventListener('change', () => { download.disabled = !license.checked || downloaded; });
-  const progressBar = el('progress', { class: 'intel-driver-progress', max: 100, value: 0, 'aria-label': 'Driver download progress' }) as HTMLProgressElement;
-  const progressLabel = el('span', { class: 'intel-driver-progress-label', text: '0%' });
-  const cancel = el('button', { class: 'btn', type: 'button', text: 'Cancel', onClick: close });
-  if (downloaded) {
-    status.textContent = 'Driver download verified and ready to install.';
-    renderReadyActions();
-  } else actions.append(cancel, download);
-
   root.append(el('div', { class: 'modal-overlay' }, [
     el('div', { class: 'modal intel-driver-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'intel-driver-dialog-title', 'aria-describedby': 'intel-driver-dialog-description' }, [
       el('h2', { class: 'modal-title', id: 'intel-driver-dialog-title', text: 'Intel Driver Update' }),
@@ -204,6 +276,23 @@ export function showIntelDriverUpdateDialog(
     status,
     actions,
   );
-  if (downloaded) return;
-  cancel.focus();
+
+  unsubscribe = subscribeDriverDownloads((downloads) => syncFromState(downloads[kind]));
+  const initial = getDriverDownload(kind);
+  const initialMatch = initial.version === release.version ? initial : null;
+  if (initialMatch && isDriverDownloadActive(initialMatch)) {
+    downloaded = false;
+    notifiedDownloaded = false;
+    syncFromState(initialMatch);
+  } else if ((initialMatch && isDriverDownloadReady(initialMatch)) || downloaded) {
+    downloaded = true;
+    notifiedDownloaded = true;
+    license.checked = true;
+    license.disabled = true;
+    status.textContent = 'Driver download verified and ready to install.';
+    renderReadyActions();
+  } else {
+    renderIdleActions();
+    cancel.focus();
+  }
 }

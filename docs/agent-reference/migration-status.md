@@ -58,7 +58,7 @@
   `profiles-import-file` (`profile_transfer_channels.rs`,
   `profile_transfer_files.rs`, `dialogs.rs`) accept no renderer path or
   payload, issue save/open paths from native dialogs, and are wired through
-  the 188-invoke generated bridge contract, preload bridge and Profiles
+  the 189-invoke generated bridge contract, preload bridge and Profiles
   export/import buttons.
   `profiles-settings-save` is native for Phase 2 (`settings_patch.rs`): all 37
   keys are native; only unknown keys and values the tagged codec cannot reduce
@@ -74,10 +74,11 @@
   saves skip the renderer broadcast of pill/toast preferences to the
   advanced-overlay window.
 - Native driver management (`driver_monitor.rs`, `intel_driver_catalog.rs`,
-  `intel_driver_download.rs`) owns all twelve driver channels plus
+  `intel_driver_download.rs`) owns all thirteen driver channels plus
   `intel-driver-download:progress`: driver observations, Intel catalog/release
   metadata, validated page-open, verified streaming download/cancel/delete,
-  maintenance quiesce, and detached install handoff with whole-app exit.
+  the read-only `intel-driver-download-active` snapshot, maintenance quiesce,
+  and detached install handoff with whole-app exit.
   Downloads/installs are fixture/seam tested; live Intel download and installer
   execution remain gated. No `runas` is used. Mock runs are native brokerless;
   the Intel driver channels are unsupported in mock and fail closed, per the
@@ -172,8 +173,9 @@
   existing channel exactly once behind a module-level session flag. There is
   no button and no `.pcie-check-*` chrome; remounts, re-renders and
   navigation never re-call it and nothing polls. The read is one-shot,
-  read-only and unadmitted with the fixed 3 s bound (188 invokes / 23 events;
-  the two profile-transfer file channels are the additional invokes). The
+  read-only and unadmitted with the fixed 3 s bound (189 invokes / 23 events;
+  the two profile-transfer file channels and the Intel driver active-download
+  snapshot are the additional invokes). The
   backend stays read-only and unadmitted as
   documented in `docs/tuning-safety-model.md`; no hardware probe or live call
   is made by this task.
@@ -333,7 +335,10 @@
   IGCL-owned cap to RTSS only after restoring the IGCL baseline and verifying
   the RTSS read; RTSS loss with an active RTSS journal reports
   `recovery-pending` with the journal protected, while base-only RTSS ownership
-  falls back to IGCL. Foreground FPS has no selected-GPU per-process proof in
+  falls back to IGCL. A base-only cap has no transient journal, so switching
+  the selected GPU or migrating IGCL->RTSS while base-only resets the route and
+  re-applies the base cap without restoring the old adapter's cap; a settled
+  transient journal fully restores the old device. Foreground FPS has no selected-GPU per-process proof in
   this host: it is reported in diagnostics as `gpu-unconfirmed` and never
   seeds or repositions the adaptive cap (sustained-load fallback steps still
   apply).

@@ -157,6 +157,7 @@ contextBridge.exposeInMainWorld('arcPower', {
   intelDriverRelease: (kind, version) => ipcRenderer.invoke('intel-driver-release', kind, version),
   openIntelDriverDownloadPage: (kind, version) => ipcRenderer.invoke('intel-driver-download-page-open', kind, version),
   intelDriverDownloadStatus: (kind, version) => ipcRenderer.invoke('intel-driver-download-status', kind, version),
+  intelDriverDownloadActive: () => ipcRenderer.invoke('intel-driver-download-active'),
   intelDriverDownloadStart: (kind, version, acceptedIntelLicense) => ipcRenderer.invoke('intel-driver-download-start', kind, version, acceptedIntelLicense),
   intelDriverDownloadCancel: (kind) => ipcRenderer.invoke('intel-driver-download-cancel', kind),
   intelDriverDownloadDelete: (kind, version) => ipcRenderer.invoke('intel-driver-download-delete', kind, version),

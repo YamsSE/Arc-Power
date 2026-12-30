@@ -24,6 +24,15 @@ import { dashboardGpuDisplayName, dashboardRetailAssetPath } from '../pure/dashb
 import { gpuDisplayName } from '../pure/gpu-display-name.ts';
 import { createIntelDriverCheckLoader, watchIntelDriverCheck, intelDriverKind, newerIntelRelease, type IntelDriverKind, type IntelDriverUpdateCheck } from '../pure/intel-driver-updates.ts';
 import { confirmIntelDriverInstall, showIntelDriverUpdateDialog } from '../components/intel-driver-update-dialog.ts';
+import {
+  driverDownloadActiveLabel,
+  getDriverDownload,
+  isDriverDownloadActive,
+  isDriverDownloadReady,
+  markDriverDownloadInstalled,
+  subscribeDriverDownloads,
+  type DriverDownloadState,
+} from '../driver-downloads.ts';
 import { aibOf, aibOfPnpDeviceId } from '../pure/aib.ts';
 import { api } from '../ipc.ts';
 import { toast } from '../components/toast.ts';
@@ -175,26 +184,42 @@ export async function confirmIntelDriverInstallTransition(
   return true;
 }
 
+function intelDriverDownloadStateFor(kind: IntelDriverKind, version: string | undefined): DriverDownloadState | null {
+  if (!version) return null;
+  const state = getDriverDownload(kind);
+  return state.version === version ? state : null;
+}
+
 function renderIntelDriverAction(key: string): void {
   const entry = intelDriverNoticeNodes.get(key);
   const release = entry?.release;
   if (!entry || !release || !entry.row.isConnected) return;
-  const action = intelDriverNoticeAction(entry.downloaded);
+  const controllerState = intelDriverDownloadStateFor(entry.kind, release.version);
+  if (controllerState !== null && isDriverDownloadReady(controllerState)) entry.downloaded = true;
+  const active = controllerState !== null && isDriverDownloadActive(controllerState);
+  const action = active ? driverDownloadActiveLabel(controllerState.percent) : intelDriverNoticeAction(entry.downloaded);
+  const openDownloadDialog = () => {
+    showIntelDriverUpdateDialog(entry.kind, entry.installed, release, false, () => {
+      for (const [noticeKey, notice] of intelDriverNoticeNodes) {
+        if (notice.kind !== entry.kind || notice.release?.version !== release.version) continue;
+        notice.downloaded = true;
+        renderIntelDriverAction(noticeKey);
+      }
+    });
+  };
   entry.content.replaceChildren(el('span', { class: 'intel-driver-update-notice' }, [
     el('span', { class: 'intel-driver-update-versions', text: `${entry.installed} → ${release.version}` }),
     el('button', {
       class: 'btn intel-driver-update-button', type: 'button', text: action,
-      'aria-label': `${action}; Intel driver version ${release.version}`,
+      dataset: { downloadState: active ? 'active' : 'idle' },
+      'aria-label': active
+        ? `View Intel driver download for version ${release.version}`
+        : `${action}; Intel driver version ${release.version}`,
+      title: active ? 'View download' : undefined,
       disabled: entry.confirming || entry.installing,
       onClick: async () => {
-        if (!entry.downloaded) {
-          showIntelDriverUpdateDialog(entry.kind, entry.installed, release, false, () => {
-            for (const [noticeKey, notice] of intelDriverNoticeNodes) {
-              if (notice.kind !== entry.kind || notice.release?.version !== release.version) continue;
-              notice.downloaded = true;
-              renderIntelDriverAction(noticeKey);
-            }
-          });
+        if (active || !entry.downloaded) {
+          openDownloadDialog();
           return;
         }
         await confirmIntelDriverInstallTransition(
@@ -203,6 +228,7 @@ function renderIntelDriverAction(key: string): void {
           confirmIntelDriverInstall,
           () => {
             void intelDashboardApi.intelDriverInstall(entry.kind, release.version).then(() => {
+              markDriverDownloadInstalled(entry.kind, release.version);
               entry.installing = false;
               renderIntelDriverAction(key);
             }).catch(() => {
@@ -988,6 +1014,20 @@ function dashboardGpuCard(device: AppState['devices'][number], index: number, to
       () => intelDriverNoticeNodes.get(key) === entry && entry.row.isConnected,
       (check) => renderIntelDriverNotice(key, check),
     ));
+    intelDriverNoticeStops.push(subscribeDriverDownloads(() => {
+      const notice = intelDriverNoticeNodes.get(key);
+      if (notice !== entry || !entry.row.isConnected) return;
+      const state = intelDriverDownloadStateFor(entry.kind, notice.release?.version);
+      if (state !== null && isDriverDownloadActive(state)) {
+        const button = entry.content.querySelector<HTMLButtonElement>('.intel-driver-update-button');
+        if (button && button.dataset.downloadState === 'active') {
+          button.textContent = driverDownloadActiveLabel(state.percent);
+          button.setAttribute('aria-label', `View Intel driver download for version ${notice.release?.version}`);
+          return;
+        }
+      }
+      renderIntelDriverAction(key);
+    }));
   }
   return el('section', { class: 'card device-card', hidden: !visible, dataset: { deviceKey: dashboardDeviceKey(device), deviceId: String(device.id) } }, [
     el('div', { class: 'device-card-head' }, [
