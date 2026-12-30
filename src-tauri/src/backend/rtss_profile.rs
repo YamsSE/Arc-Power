@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{c_void, CString},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -20,6 +21,11 @@ const SHARPENING_COMPATIBILITY_PROFILE: &str = "ArcPower.ScreenSharpen.exe";
 const MIN_LIMIT: f64 = 1.0;
 const MAX_LIMIT: f64 = 1000.0;
 const GLOBAL_PROFILE: &str = "";
+// The RTSS profile-list export omits these built-in encoder/media profiles.
+// This host enumerates <RTSS root>\Profiles\*.cfg on disk instead of calling
+// that export (RTSS 7.3.5 truncates its FindFirstFile handle to 32 bits and
+// crashes in-process), so mirror the same exclusions here.
+const BUILTIN_PROFILE_STEMS: [&str; 5] = ["savemedia", "qsv", "vce", "nvenc", "vceamf"];
 
 type LoadProfile = unsafe extern "system" fn(*const u8);
 type SaveProfile = unsafe extern "system" fn(*const u8);
@@ -27,7 +33,6 @@ type GetProfileProperty = unsafe extern "system" fn(*const u8, *mut c_void, u32)
 type SetProfileProperty = unsafe extern "system" fn(*const u8, *mut c_void, u32) -> i32;
 type UpdateProfiles = unsafe extern "system" fn();
 type SetFlags = unsafe extern "system" fn(u32, u32) -> u32;
-type EnumProfiles = unsafe extern "system" fn(*mut u8, u32) -> u32;
 type DeleteProfile = unsafe extern "system" fn(*const u8);
 
 trait ProfileApi: Send + Sync {
@@ -51,7 +56,7 @@ struct Api {
     set_property: SetProfileProperty,
     update_profiles: UpdateProfiles,
     set_flags: SetFlags,
-    enum_profiles: EnumProfiles,
+    profiles_dir: PathBuf,
     delete_profile: Option<DeleteProfile>,
 }
 // Access is serialized by the controller mutex. RTSSHooks exports are free
@@ -129,12 +134,29 @@ fn state_json(state: &RawState) -> Value {
     json!({"limit": state.limit, "denominator": state.denominator, "limiterEnabled": state.limiter_enabled})
 }
 
-fn parse_profiles(bytes: &[u8], length: usize) -> HashSet<String> {
-    String::from_utf8_lossy(&bytes[..length.min(bytes.len())])
-        .split(',')
-        .map(|name| name.trim().to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect()
+/// Enumerate RTSS profiles from disk the way the RTSS export reports them:
+/// lowercase file stems of `Profiles\*.cfg`, excluding RTSS built-ins.
+/// A missing Profiles directory is an empty inventory; any other read error
+/// returns `None` so callers keep failing closed.
+fn profile_names_in(dir: &Path) -> Option<HashSet<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let mut names = HashSet::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if !entry.file_type().ok()?.is_file() { continue; }
+        if !path.extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cfg")) { continue; }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { continue; };
+        let name = stem.to_ascii_lowercase();
+        if BUILTIN_PROFILE_STEMS.contains(&name.as_str()) { continue; }
+        names.insert(name);
+    }
+    Some(names)
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -166,6 +188,7 @@ impl Api {
         };
         let executable = rtss_startup::executable_path()?;
         let root = Path::new(&executable).parent()?;
+        let profiles_dir = root.join("Profiles");
         for name in ["RTSSHooks64.dll", "RTSSHooks.dll"] {
             let path = root.join(name);
             if !path.is_file() { continue; }
@@ -191,7 +214,6 @@ impl Api {
                 let set_property = symbol("SetProfileProperty")?;
                 let update_profiles = symbol("UpdateProfiles")?;
                 let set_flags = symbol("SetFlags")?;
-                let enum_profiles = symbol("EnumProfiles")?;
                 let delete_profile = symbol("DeleteProfile");
                 Some(Self {
                     module,
@@ -201,7 +223,7 @@ impl Api {
                     set_property: std::mem::transmute::<unsafe extern "system" fn() -> isize, SetProfileProperty>(set_property),
                     update_profiles: std::mem::transmute::<unsafe extern "system" fn() -> isize, UpdateProfiles>(update_profiles),
                     set_flags: std::mem::transmute::<unsafe extern "system" fn() -> isize, SetFlags>(set_flags),
-                    enum_profiles: std::mem::transmute::<unsafe extern "system" fn() -> isize, EnumProfiles>(enum_profiles),
+                    profiles_dir: profiles_dir.clone(),
                     delete_profile: delete_profile
                         .map(|pointer| std::mem::transmute::<unsafe extern "system" fn() -> isize, DeleteProfile>(pointer)),
                 })
@@ -245,17 +267,7 @@ impl Api {
         ((self.flags() & LIMITER_DISABLED_FLAG) != 0) == desired_disabled
     }
     fn profiles(&self) -> Option<HashSet<String>> {
-        let mut capacity = 4096usize;
-        for _ in 0..9 {
-            let mut buffer = vec![0u8; capacity];
-            let reported = unsafe { (self.enum_profiles)(buffer.as_mut_ptr(), capacity as u32) } as usize;
-            if reported > 1024 * 1024 { return None; }
-            if reported > capacity { capacity = reported; continue; }
-            if reported == 0 { return Some(HashSet::new()); }
-            let terminator = buffer[..reported.min(capacity)].iter().position(|byte| *byte == 0)?;
-            return Some(parse_profiles(&buffer, terminator));
-        }
-        None
+        profile_names_in(&self.profiles_dir)
     }
     fn delete_verified(&self, profile: &str) -> bool {
         let Some(delete) = self.delete_profile else { return false; };
@@ -290,6 +302,14 @@ impl ProfileApi for Api {
     fn profiles(&self) -> Option<HashSet<String>> { Api::profiles(self) }
     fn delete_verified(&self, profile: &str) -> bool { Api::delete_verified(self, profile) }
     fn has_game_limit(&self) -> bool { Api::has_game_limit(self) }
+}
+
+fn sharpening_compatibility_result(result: &Value) -> Result<(), String> {
+    if result.get("ok").and_then(Value::as_bool) == Some(true) { return Ok(()); }
+    Err(result.get("error").and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+        .unwrap_or("RTSS sharpening compatibility could not be verified")
+        .to_owned())
 }
 
 impl RtssProfileController {
@@ -1008,7 +1028,9 @@ impl RtssProfileController {
             let key = SHARPENING_COMPATIBILITY_PROFILE.to_ascii_lowercase();
             if profiles.contains(&key) {
                 api.load(SHARPENING_COMPATIBILITY_PROFILE);
-                return if api.read(FRAME_LIMIT_PROPERTY) == Some(0) {
+                let saved = api.read(FRAME_LIMIT_PROPERTY);
+                api.load(GLOBAL_PROFILE);
+                return if saved == Some(0) {
                     json!({"ok": true, "available": true, "configured": true, "profile": SHARPENING_COMPATIBILITY_PROFILE})
                 } else {
                     json!({"ok": false, "available": true, "configured": false, "conflict": true, "error": format!("RTSS profile {SHARPENING_COMPATIBILITY_PROFILE} already exists with a nonzero or unreadable frame limit; it was left unchanged")})
@@ -1037,6 +1059,14 @@ impl RtssProfileController {
                 json!({"ok": false, "available": false, "configured": false, "error": error})
             }
         })
+    }
+
+    /// Typed failure surface for the screen-sharpening helper launch guard.
+    /// Calls the existing single RTSS compatibility writer unchanged; `ok: true`
+    /// (verified profile or RTSS unavailable/not running) allows the helper to
+    /// launch, while any other result returns the existing error text.
+    pub fn ensure_sharpening_compatibility_ok(&self) -> Result<(), String> {
+        sharpening_compatibility_result(&self.ensure_sharpening_compatibility())
     }
 }
 
@@ -1142,6 +1172,125 @@ mod tests {
 
     fn global_fake() -> Arc<FakeApi> {
         Arc::new(FakeApi::new(&[(FRAME_LIMIT_PROPERTY, 0), (FRAME_LIMIT_DENOMINATOR_PROPERTY, 1)], &[]))
+    }
+
+    fn temp_profiles_path(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "arc-power-rtss-profiles-{}-{}-{}",
+            label,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst),
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn profile_names_in_lists_cfg_stems_case_insensitively_and_excludes_builtins() {
+        let dir = temp_profiles_path("mixed");
+        fs::create_dir_all(&dir).unwrap();
+        for file in [
+            "ArcPower.ScreenSharpen.exe.cfg",
+            "Game.cfg",
+            "UPPER.CFG",
+            "SaveMedia.cfg",
+            "qsv.cfg",
+            "VCE.cfg",
+            "NVENC.CFG",
+            "VCEAMF.cfg",
+            "notes.txt",
+            "config.cfg.bak",
+        ] {
+            fs::write(dir.join(file), b"profile").unwrap();
+        }
+        fs::create_dir_all(dir.join("Directory.cfg")).unwrap();
+        let profiles = profile_names_in(&dir).unwrap();
+        let expected: HashSet<String> = [
+            "arcpower.screensharpen.exe", "game", "upper",
+        ].into_iter().map(str::to_owned).collect();
+        assert_eq!(profiles, expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profile_names_in_handles_empty_missing_and_unreadable_directories() {
+        let empty = temp_profiles_path("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(profile_names_in(&empty), Some(HashSet::new()));
+        fs::remove_dir_all(&empty).unwrap();
+
+        let missing = temp_profiles_path("missing");
+        assert_eq!(profile_names_in(&missing), Some(HashSet::new()));
+
+        let file = temp_profiles_path("unreadable");
+        fs::write(&file, b"not a directory").unwrap();
+        assert_eq!(profile_names_in(&file), None, "a read error must fail closed");
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn sharpening_compatibility_result_accepts_ok_and_extracts_existing_error() {
+        // ok:true covers both a verified profile and RTSS unavailable/not running.
+        assert_eq!(sharpening_compatibility_result(&json!({
+            "ok": true, "available": false, "configured": false, "error": null,
+        })), Ok(()));
+        assert_eq!(sharpening_compatibility_result(&json!({"ok": false, "error": "blocked"})),
+            Err("blocked".into()));
+        assert_eq!(sharpening_compatibility_result(&json!({"ok": false})),
+            Err("RTSS sharpening compatibility could not be verified".into()));
+    }
+
+    #[test]
+    fn sharpening_compatibility_guard_allows_verified_profile_and_blocks_conflicts() {
+        let fake = global_fake();
+        let controller = RtssProfileController::with_fake(fake.clone());
+        assert_eq!(controller.ensure_sharpening_compatibility_ok(), Ok(()));
+        assert!(fake.has_profile(SHARPENING_COMPATIBILITY_PROFILE));
+        assert_eq!(fake.limit(SHARPENING_COMPATIBILITY_PROFILE), Some(0));
+
+        let conflicting = Arc::new(FakeApi::new(
+            &[(FRAME_LIMIT_PROPERTY, 0), (FRAME_LIMIT_DENOMINATOR_PROPERTY, 1)],
+            &[(SHARPENING_COMPATIBILITY_PROFILE, &[(FRAME_LIMIT_PROPERTY, 60)])],
+        ));
+        let controller = RtssProfileController::with_fake(conflicting.clone());
+        let error = controller.ensure_sharpening_compatibility_ok().unwrap_err();
+        assert_eq!(error, format!(
+            "RTSS profile {SHARPENING_COMPATIBILITY_PROFILE} already exists with a nonzero or unreadable frame limit; it was left unchanged"
+        ));
+        assert_eq!(conflicting.limit(SHARPENING_COMPATIBILITY_PROFILE), Some(60),
+            "the existing conflicting profile must stay untouched");
+
+        let unenumerable = Arc::new(FakeApi::new(
+            &[(FRAME_LIMIT_PROPERTY, 0), (FRAME_LIMIT_DENOMINATOR_PROPERTY, 1)], &[],
+        ));
+        unenumerable.state.lock().unwrap().enumerate = false;
+        let controller = RtssProfileController::with_fake(unenumerable);
+        assert_eq!(controller.ensure_sharpening_compatibility_ok().unwrap_err(),
+            "RTSS profiles could not be enumerated safely");
+    }
+
+    #[test]
+    fn sharpening_compatibility_existing_profile_restores_global_cursor() {
+        let existing = Arc::new(FakeApi::new(
+            &[(FRAME_LIMIT_PROPERTY, 0), (FRAME_LIMIT_DENOMINATOR_PROPERTY, 1)],
+            &[(SHARPENING_COMPATIBILITY_PROFILE, &[(FRAME_LIMIT_PROPERTY, 0)])],
+        ));
+        let controller = RtssProfileController::with_fake(existing.clone());
+        assert_eq!(controller.ensure_sharpening_compatibility_ok(), Ok(()));
+        assert_eq!(existing.state.lock().unwrap().current, GLOBAL_PROFILE,
+            "existing-profile check must leave RTSS on the global profile");
+
+        let conflicting = Arc::new(FakeApi::new(
+            &[(FRAME_LIMIT_PROPERTY, 0), (FRAME_LIMIT_DENOMINATOR_PROPERTY, 1)],
+            &[(SHARPENING_COMPATIBILITY_PROFILE, &[(FRAME_LIMIT_PROPERTY, 60)])],
+        ));
+        let controller = RtssProfileController::with_fake(conflicting.clone());
+        assert!(controller.ensure_sharpening_compatibility_ok().is_err());
+        assert_eq!(conflicting.state.lock().unwrap().current, GLOBAL_PROFILE,
+            "conflicting existing profile must also reset the global cursor");
     }
 
     #[test]

@@ -239,19 +239,191 @@
   Sharpening/ASR channels, settings file, foreground identity, the separate
   `ArcPower.ScreenSharpen.exe` helper's lifecycle/protocol, status/global
   events and the native `postprocess-scale` shortcut in normal Tauri runs.
-  A production native Tauri build gates both screen effects off
-  (`allow_capture_overlay: false`, `allow_asr_capture: false`; commit
-  `731f8f7`, 2026-11-26), so it keeps stored preferences, rejects new enables
-  with a paused reason and never launches the helper; the non-mock Electron
-  entry still constructs the runtime with both flags true and can launch it.
-  That is a flag flip and the rejection path predates it; live helper capture
-  stays gated until a non-intrusive (no second presentation) path exists, and
-  its composition/VRR/frame-pacing impact is unconfirmed (no PresentMon
-  `PresentMode` rows were collected). The flip-discard presenter is
+  Production native Tauri opens both screen effects for all users
+  (`allow_capture_overlay: true`, `allow_asr_capture: true`), so stored
+  preferences are preserved and new enables are accepted; the helper launches
+  only after an explicit Scale selection enables an effect. Every new helper
+  spawn first checks the single RTSS profile writer's
+  `ArcPower.ScreenSharpen.exe` compatibility profile (`FramerateLimit=0`) and
+  is blocked with an actionable status reason when RTSS conflicts; helper
+  reuse does not respawn. That check enumerates `Profiles\*.cfg` on disk
+  rather than calling RTSS `EnumProfiles` in-process (see the RTSS bullet
+  below). The non-mock Electron entry also constructs the
+  runtime with both flags true. The earlier 2026-11-26 gate flip is superseded;
+  the 2026-12-29 FG-off live baseline measured the overlay's
+  composition/frame-pacing path (PresentMon `Composed: Flip` for both game and
+  helper; helper display-change coverage 68.5% vs game 99.8%), and live A/B with
+  the new AIS pacing helper is pending. The flip-discard presenter is
   diagnostic-only; the default remains the shipped legacy composition presenter,
   and the headless evidence is in
-  `docs/sharpening-presenter-flip-2026-12-08.md`; the committed helper and its
-  pins are unchanged.
+  `docs/sharpening-presenter-flip-2026-12-08.md`; the committed helper was
+  rebuilt for the 2026-12-29 AIS pacing fix and its `HELPER_SHA256` pin updated.
+  It was rebuilt again for the 2026-12-29 Tranche 1 helper CPU/latency
+  refinements (deadline message wait, cursor ask-target cache with one pointer
+  read, 1 s output-eligibility recheck with display/DPI message invalidation,
+  notified cursor asker, non-move dispatcher prune, survivor-only bounded WGC
+  drain; review fixes: `IDXGIFactory1` recreated when `!IsCurrent()` and reset
+  with the host, WGC raw frames closed before `Recreate` on size change);
+  defaults, routes, presenter, overlay styles, DWM registration and shaders are
+  unchanged. Route split (2026-12-29): ASR-only (`ASR <pid> <creation>`, AIS off) uses the
+  DWM thumbnail host `ArcPowerThumbnailAsrHostV1`; ASR+AIS (or sharpness > 0)
+  uses `SCALE <pid> <creation> 1 <pct>` and the WGC overlay
+  `ArcPowerScreenSharpenOverlayV1`. The committed helper was rebuilt for the
+  2026-12-29 ASR-only cursor/input correction, the 2026-12-30 combined ASR+AIS
+  cursor/input parity fix, the 2026-12-30 combined click-delivery/dispatcher
+  timeout policy fix, and the 2026-12-30 Track B P1 flag-gated tick-cadence
+  presenter experiment plus its tick-loop ordering fix, the r4 tick-loop
+  instrumentation / phase-timed min-ticks hardening, and the r5 GPU-submitted
+  ordering completion amendment (source/probe verified; `HELPER_SHA256` =
+  `4681BEF79569BFACEE01FD28F23B3DA19E8375DB54704B6B63C6C650FD2CB1F8`, 904,704 B;
+  probe build `4DB1EA18...` passed 17 of 18 headless probes including
+  `--probe-tick-plan` (submitted render presentable while the diagnostic query
+  is pending, 14 ms query-latency stateful models, spacing grant/hold/no-bypass,
+  occlusion skip/recovery), while `--probe-combined-cursor` exits 1 in this
+  desktop session with the same `spriteSeen=0 drawFail=1` failure on the r4
+  helper `F6E8EE96...`; `--probe-dwm-fill` was not run;
+  `--present-cadence=tick` + `--present-min-ticks=<1|2>` remain opt-in,
+  default stays `source`, Windows 11 build 22000+ with dynamic dcomp clock and
+  source fallback; `INFO TICK_STATS` (under `ARC_POWER_CAPTURE_STATS=1` in
+  tick mode only) reports observed tick rate, hold/skip reasons, present gaps,
+  query-ready age (`presentQueryReady`/`presentQueryPending`/
+  `presentQueryAgeMean`/`presentQueryAgeMax`) and outside-wait work; r4
+  measured the completed-query gate at 66.36/s (`flushToReadyMean=14.066 ms`,
+  `holdRenderIncomplete=3251`); the r5 completion amendment (GPU-submitted
+  ordering: render+flush presentable without CPU-waiting on the event query;
+  DXGI flip/DComp ordering completes submitted GPU work before display; the
+  waitable token still gates backbuffer reuse; thresholds unchanged) passed the
+  overlay-only calibration against running E33 PID 10336: 87.69/s (2631
+  presents/30 s) and repeat 88.06/s (2642 presents/30 s), `holdRenderIncomplete=0`,
+  `duplicatePresents=0`, `subMinTickPresents=0`, `renders≈presents`, ring
+  counters clean, `presentQueryPending=1717/1762` (`presentQueryAgeMean≈10.0 ms`),
+  no fallback, config unchanged; the full live A/B matrix remains NOT RUN
+  (separate live gate) and `tick` stays diagnostic-only per
+  `docs/sharpening-present-clock-2026-12-30.md`; stateful models cover the
+  planner/order predicates only, while dynamic clock/wait/occlusion/GPU-query/
+  live tick wiring remains live-gate-only);
+  The committed helper was rebuilt again for the 2026-12-30 r6 load-diagnosis
+  helper GPU scheduling priority diagnostic: `--gpu-priority=<spec>` /
+  `ARC_POWER_GPU_PRIORITY` (default/empty `off`, CLI > env > default)
+  applies `IDXGIDevice::SetGPUThreadPriority` right after device creation
+  (`rel:<n>` -7..7; `abs:<n>` 16..29 encoded `0x40000000 | n`, bit 30
+  absolute-priority flag / `D3DKMT_SETCONTEXTSCHEDULINGPRIORITY_ABSOLUTE`,
+  Windows 10+, with 30 = hard realtime and 31 = internal use, both rejected)
+  and optional `proc:high|proc:realtime` `SetPriorityClass` (raises the
+  helper process CPU scheduling class; no explicit `SetThreadPriority`);
+  invalid input warns and uses `off`, an exact empty `--gpu-priority=` is
+  present as off/source=cli and overrides the environment, API failure warns
+  once and leaves the affected priority unchanged (a QueryInterface failure
+  leaves GPU priority unchanged while process tokens may still apply), and
+  every device init logs `INFO GPU_PRIORITY requested=... applied=... hr=...
+  gpuThreadPriority=... processPriorityClass=... source=... processHr=...`
+  including `requested=off`. Capture/render/present/swapchain code is
+  unchanged; `off` scheduling is unchanged and the always-logged
+  `INFO GPU_PRIORITY` line is the only new output. r7 review fix: the exact
+  empty `--gpu-priority=` argv form is recognized as present and resolves to
+  off/source=cli, overriding a non-empty environment, with argv-path probe
+  coverage. `HELPER_SHA256` =
+  `478122DAB60A16609B897CA59021A1A5EEF03128D18FBE244E4E0304B95EEB14`
+  (935,424 B; source `B2CAE480...`), new CPU-only `--probe-gpu-priority`
+  passed with the other run probes (18 probe modes incl.
+  `empty-cli-argv=off-over-env`; `--probe-combined-cursor` exits 1 with the
+  pre-existing sprite-draw/`spriteSeen=0` environmental failure;
+  `--probe-dwm-fill` not run). No live sweep or promotion was run: `off` remains the default and
+  the flag is diagnostic-only per
+  `docs/sharpening-gpu-priority-2026-12-30.md`;
+  The committed helper was rebuilt again for the 2026-12-30 research-deferred
+  `--direct-sample=<0|1>` / `ARC_POWER_DIRECT_SAMPLE` (default off, CLI > env >
+  default, bare `--direct-sample` = 1; invalid warns and uses off) diagnostic
+  optimization: on the WGC AIS-only DirectRcasPs path it binds the WGC capture
+  texture directly as the RCAS SRV with the client crop origin/size
+  (`outputViewportOrigin.xy` origin, `.zw` size; new `RcasDirectPS` entry in
+  `fsr1/ArcPower.Fsr1.hlsl`; out-of-crop taps return zero to match the
+  pre-cropped copy path) and skips the WGC-to-`cropTexture`
+  `CopySubresourceRegion`. The WGC frame stays in the existing 2-slot release
+  ring as a staged direct slot until an event query ended after the RCAS draw
+  completes (flushed before Present); compute EASU/RCAS upscale, SET/DDA, ASR
+  and combined cursor routes are unchanged; SRV/crop/geometry failures warn
+  once and fall back to the copy path; flag-off output/render path is
+  unchanged and `directSample=1` (plus `directSampleRenders`/
+  `directSampleFallbacks` on CAPTURE_SUMMARY) is reported only when enabled.
+  `HELPER_SHA256` =
+  `59EC376DE4471D920CB50C1886DC835ED58C9B7736FA451788B25E2F374CC75D`
+  (973,312 B; source `CDC3A2E6...`, FSR shader `7A8B85A2...`; headers
+  unchanged ThumbnailAsr `61E39372...`, CursorTransform `66DBE34D...`,
+  WindowCapture `A5C9D4A0...`). New headless WARP `--probe-direct-sample`
+  passed with the other run probes (19 of 20 exit 0; `--probe-combined-cursor`
+  exits 1 with the pre-existing sprite-draw/`spriteSeen=0` environmental
+  failure; `--probe-dwm-fill` not run); `--probe-fsr-shader` entries updated
+  for `RcasDirectPS`; `--probe-fsr-compute`/`--probe-wgc-release` pass. No
+  live game/helper/PresentMon sweep or promotion was run: `off` remains the
+  default and the flag is diagnostic-only per
+  `docs/sharpening-direct-sample-2026-12-30.md` (pre-registered live cells
+  and gates for `off`/`direct`/`abs:24`/`abs:24+direct` in FG ON/OFF);
+  The committed helper was rebuilt again for the 2026-12-30 render-scoped GPU
+  priority diagnostic `--gpu-priority-scope=<all|render>` /
+  `ARC_POWER_GPU_PRIORITY_SCOPE` (default `all`, CLI > env > default, invalid
+  warns and uses `all`): `all` preserves the init-once GPU priority; `render`
+  defers only the `rel`/`abs` GPU token to the shared `renderPreparedFrame`
+  path (WGC source/display/tick and SCALE; process tokens stay init-once;
+  legacy SET `render()`/`renderASR()` stay baseline) - boost before the first
+  render command, end+flush a completion event query and wait at most 50 ms
+  while boosted, restore init baseline priority before Present/next capture;
+  timeout/failure/exception restores and proceeds (never fatal), warning once
+  and counting boosts/restores/failures/timeouts in `INFO CAPTURE_SUMMARY` only
+  when `scope=render` with a non-off spec. `INFO GPU_PRIORITY` now always
+  appends `scope=<all|render>` (off scheduling and prior fields unchanged;
+  render-scope init reports only init components, GPU-only cell
+  `applied=none` deferred). `--probe-gpu-priority` extended for scope
+  parsing/precedence/argv/env/invalid fallback, init plan, fallback decision
+  and pure boost-render-wait-restore-present ordering. `HELPER_SHA256` =
+  `62ACAB4B3889D2CC4AE0D658802968295EC03FCAC53019DC0AF5E08DB781A0AC`
+  (992,768 B; source
+  `DD6AA3E7C26AC7E5351665915CE44574051E4B5A90984EFFD54DFD3E5DB278E0`, FSR
+  shader/headers unchanged); probe build `4E9B78D7...` (992,768 B) passed 19
+  of 20 run probes (`--probe-combined-cursor` exits 1 with the pre-existing
+  environmental sprite-draw/`spriteSeen=0` failure; `--probe-dwm-fill` not
+  run); release host rebuilt (6CC577C5F00A37C45CE73A3A70F4918AE1AFA05AFC66F3E36067069A79154486, 40,267,264 B). No live game/helper/
+  PresentMon/E33 run, Sysman/IGCL, packaging or promotion was performed:
+  priority default remains `off` and scope default `all` per
+  `docs/sharpening-gpu-priority-2026-12-30.md`;
+  packaged 1.4.x helpers predate the 10 Dec and 29-30 Dec fixes. The P0 live
+  baseline on the packaged `470FE104` helper established that E33 answers
+  `WM_SETCURSOR` FALSE in both menu and gameplay and that game-thread capture
+  or ClipCursor distinguishes gameplay (hidden) from menu; the three-mode
+  cursor policy (Sprite/Hidden/visible fallback, arm snapshot, explicit
+  `IDC_ARROW` 0x10003) and probes are headless evidence only. Route policy
+  wording: AIS-only (`SCALE <pid> <creation> 0 <pct>`) stays click-through
+  (`WS_EX_TRANSPARENT`, no cursor transform); combined ASR+AIS
+  (`SCALE <pid> <creation> 1 <pct>`, WGC overlay) is interactive (no
+  `WS_EX_TRANSPARENT`) and now owns the same ASR three-mode cursor policy,
+  off-thread `ThumbnailCursorAsker`, 50 ms scheduled hidden-poll cadence
+  (wall interval also includes the loop wait) with 2-poll hysteresis, arm
+  snapshot before overlay creation, per-tick draw/blank
+  re-assert (never `SetCursor(nullptr)`), draw-failure visible fallback with
+  routing kept, `RestoreMode::Asr`, release on stop/Alt-Tab/foreground-loss/hide,
+  the `asrHostRegion` union hit region with visible-band bar/cropped rejection,
+  and a baseline that absorbs the asker's synthetic null-target publication so
+  initial/startup authority remains VisibleFallback until a real target answer
+  (timeouts before the first answer retain VisibleFallback). Combined click
+  delivery now reuses the unchanged `ThumbnailGesture` through a geometry-gated
+  wrapper: ASR-style pre-reconcile, latched stationary press point, drag release
+  point, original-recipient retention, once-per-tick physical-key reconcile,
+  per-held-gesture up on capture loss with geometry retained until teardown, and
+  200 ms single-attempt button sends whose timed-out down is treated as possibly
+  delivered/held and enters sticky posted ordering (matching up never
+  suppressed); bounded `INFO MOUSE_FORWARD` stats print alongside
+  `CAPTURE_SUMMARY` only when non-zero. Mapping is unchanged; warped mode uses
+  the real OS pointer, so injected `mouse_event` is not a valid live gate.
+  Live E33 acceptance for the rebuilt helper (menus, gameplay
+  hidden, combined route, Alt-Tab/STOP, perf/PresentMon) and the AIS live gates
+  remain open; no live pass is claimed.
+  WGC capture also clears the Windows 11 yellow capture border
+  (`IGraphicsCaptureSession3.IsBorderRequired` after the once-per-process
+  `GraphicsCaptureAccess.RequestAccessAsync(Borderless)` request, logging
+  `INFO CAPTURE_BORDER`); Windows 10 lacks that interface and keeps its border,
+  and Windows 11 keeps it when Settings > Privacy & security > Screenshot borders
+  is disabled. The property readback is not visual proof, so a live border check
+  is still pending.
 - Native Graphics (`graphics.rs`, `shared_memory_override.rs`) owns
   `graphics:get`/`graphics:apply` and the `graphics:state-updated` push (main +
   advanced-overlay) for elevated, non-mock Tauri runs: IGCL 3D features 1/2/7/9/
@@ -567,7 +739,18 @@
   frame-limit control (`rtss_profile.rs`) loads `RTSSHooks64.dll` and owns the
   Vector2D OSD profile setup, global/per-game limits, ownership snapshots,
   restore tokens, conditional expected-state checks, shared limiter flags and
-  read-back-verified rollback. Electron's `rtssFrameLimiter` uses
+  read-back-verified rollback. Profile enumeration reads
+  `<RTSS root>\Profiles\*.cfg` from disk (lowercase stems, RTSS built-ins
+  `SaveMedia`/`QSV`/`VCE`/`NVENC`/`VCEAMF` excluded, missing directory empty,
+  other read errors fail closed) and never calls RTSS `EnumProfiles`
+  in-process: RTSS 7.3.5 `EnumProfiles` truncates its 64-bit `FindFirstFile`
+  handle to 32 bits (`mov r15d, eax` at RVA `+0x80a93`) and faults with
+  `0xC0000005` in `FindNextFileW`/RtlEnterCriticalSection once any profile
+  `.cfg` exists. Constraint: never call RTSS `EnumProfiles` in-process;
+  enumerate `Profiles\*.cfg` on disk instead. Follow-up: the host still loads
+  `RTSSHooks64.dll` in-process; the JS path had worker isolation and
+  `docs/rust-backend-migration.md:307` requires porting/preserving failure
+  isolation (separate follow-up). Electron's `rtssFrameLimiter` uses
   `rtss-native-profile.js` in normal Tauri runs; the helper child stays the
   non-Tauri fallback. Externally edited profiles fail closed.
 - Native game discovery (`game_scan.rs`) owns `games-scan`: bounded uninstall
@@ -993,7 +1176,10 @@
   different surfaces — `postprocess_sharpening.rs` owns the separate
   `ArcPower.ScreenSharpen.exe` overlay/ASR helper, while `graphics.rs` owns the
   IGCL 3D feature-7 driver setter (in-process, de-wired from the Graphics page).
-  Both screen effects are gated off in the production native Tauri build since
-  commit `731f8f7` (2026-11-26, flag flip only; the non-mock Electron entry
-  still enables them); the overlay's composition/VRR/frame-pacing impact
-  remains unconfirmed.
+  Both screen effects are open in the production native Tauri build
+  (`allow_capture_overlay: true`, `allow_asr_capture: true`) for all users,
+  with the RTSS compatibility profile check gating every new helper spawn; the
+  non-mock Electron entry also enables them. The overlay's
+  composition/VRR/frame-pacing impact was measured in the 2026-12-29 FG-off
+  baseline (`Composed: Flip` for game and helper; helper display-change coverage
+  68.5% vs game 99.8%); live A/B with the new helper is pending.

@@ -1639,6 +1639,9 @@ impl Broker {
             });
             let reload: arc_power_tauri::backend::postprocess_sharpening::ReloadHook =
                 Arc::new(host_shell::request_reload);
+            let rtss_store = native_store.clone();
+            let rtss_compatibility: arc_power_tauri::backend::postprocess_sharpening::RtssCompatibilityHook =
+                Arc::new(move || rtss_store.rtss_profile().ensure_sharpening_compatibility_ok());
             // Native-only: the host is the only process, so there is no
             // compatibility broker to exclude from the foreground identity.
             let identity = arc_power_tauri::backend::postprocess_sharpening::IdentityGuard {
@@ -1648,7 +1651,7 @@ impl Broker {
                 broker_exe: None,
             };
             session_identity = Some(identity.clone());
-            arc_power_tauri::backend::postprocess_sharpening::set_runtime_hooks(emit, identity, reload)
+            arc_power_tauri::backend::postprocess_sharpening::set_runtime_hooks(emit, identity, reload, rtss_compatibility)
                 .map_err(|error| format!("Native screen post-processing hooks unavailable: {error}"))?;
             let graphics_emit: arc_power_tauri::backend::graphics::EmitHook =
                 Arc::new(role_event_sink(app.clone()));

@@ -11,6 +11,7 @@
 
 Texture2D<float4> image : register(t0);
 SamplerState samLinearClamp : register(s0);
+RWTexture2D<float4> output : register(u0);
 
 cbuffer Params : register(b0) {
   uint4 easuCon0;
@@ -41,11 +42,65 @@ float4 EasuPS(VOut i) : SV_Target {
   return float4(color, 1.0);
 }
 
-AF4 FsrRcasLoadF(ASU2 p) { return image.Load(int3(p, 0)); }
+AF4 FsrRcasLoadF(ASU2 p) {
+  // Direct-sample crop variant: outputViewportOrigin.xy = crop origin and
+  // .zw = crop size in the WGC source texture. Out-of-crop taps return zero so
+  // edge pixels match a Load on a texture already cropped to the client area.
+  // Zero size keeps the original copy/compute paths byte-identical.
+  if ((outputViewportOrigin.z | outputViewportOrigin.w) != 0) {
+    if (p.x >= outputViewportOrigin.z || p.y >= outputViewportOrigin.w) return AF4(0, 0, 0, 0);
+    return image.Load(int3(int2(p + outputViewportOrigin.xy), 0));
+  }
+  return image.Load(int3(p, 0));
+}
 void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
 
 float4 RcasPS(VOut i) : SV_Target {
   float r, g, b;
   FsrRcasF(r, g, b, uint2(i.pos.xy) - outputViewportOrigin.xy, rcasCon);
   return float4(r, g, b, 1.0);
+}
+
+// Direct-sample RCAS pixel shader: output pixel (x,y) is crop-local and
+// FsrRcasLoadF offsets into the WGC frame using outputViewportOrigin.
+float4 RcasDirectPS(VOut i) : SV_Target {
+  float r, g, b;
+  FsrRcasF(r, g, b, uint2(i.pos.xy), rcasCon);
+  return float4(r, g, b, 1.0);
+}
+
+void EasuPixel(uint2 p, uint width, uint height) {
+  if (p.x >= width || p.y >= height) return;
+  float3 color;
+  FsrEasuF(color, p, easuCon0, easuCon1, easuCon2, easuCon3);
+  output[p] = float4(color, 1.0);
+}
+
+[numthreads(64, 1, 1)]
+void EasuCS(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+  uint width, height;
+  output.GetDimensions(width, height);
+  uint2 base = ARmp8x8(tid.x) + AU2(gid.x << 4u, gid.y << 4u);
+  EasuPixel(base, width, height);
+  EasuPixel(base + uint2(8, 0), width, height);
+  EasuPixel(base + uint2(8, 8), width, height);
+  EasuPixel(base + uint2(0, 8), width, height);
+}
+
+void RcasPixel(uint2 p, uint width, uint height) {
+  if (p.x >= width || p.y >= height) return;
+  float r, g, b;
+  FsrRcasF(r, g, b, p, rcasCon);
+  output[p] = float4(r, g, b, 1.0);
+}
+
+[numthreads(64, 1, 1)]
+void RcasCS(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+  uint width, height;
+  output.GetDimensions(width, height);
+  uint2 base = ARmp8x8(tid.x) + AU2(gid.x << 4u, gid.y << 4u);
+  RcasPixel(base, width, height);
+  RcasPixel(base + uint2(8, 0), width, height);
+  RcasPixel(base + uint2(8, 8), width, height);
+  RcasPixel(base + uint2(0, 8), width, height);
 }
