@@ -7,6 +7,11 @@
   },
   "appBuildInfo": { "kind": "dev" },
   "appElevated": { "elevated": false, "workerApply": false },
+  "recoveredRetestStatus": { "state": "unavailable", "reason": "not_supported" },
+  "autoOcGate": { "enabled": true, "build": "mock", "elevated": false, "reason": "", "scope": "staged-pl-voltage-core+vf-curve", "preview": true },
+  "fanResumeGet": { "enabled": false, "state": "idle", "error": null, "settings": null },
+  "stabilityRunStatus": null,
+  "autoOcJournal": null,
   "bootApplyOutcome": null,
   "driverInfo": { "driverDate": null },
   "updateCheck": { "available": false },
@@ -215,5 +220,75 @@
     "hotkeys": { "registered": {}, "conflicts": {}, "error": null },
     "instantReplaySave": { "status": "idle", "error": null, "outputPath": null, "updatedAt": null }
   },
+  "overlayState": { "exists": false, "visible": false, "bounds": null, "position": "top-left", "scale": 1, "enabled": false, "hotkeyRegistered": false, "available": true, "provider": "rtss", "renderer": "rtss" },
+  "advancedOverlayState": { "exists": false, "visible": false, "bounds": null, "position": "right", "enabled": false, "hotkeyRegistered": false },
+  "rtssStartupGet": { "capable": true, "executablePath": "C:\\Program Files (x86)\\RivaTuner Statistics Server\\RTSS.exe", "valueExists": false, "registeredPath": null, "registered": false, "rtssOnBoot": false },
+  "overlayMonitors": [{ "name": "\\\\.\\DISPLAY1", "label": "Primary display", "primary": true }],
+  "overlayMonitorChoice": { "hud": null, "advanced": null },
+  "overlayLayouts": { "activeId": "default", "layouts": [] },
+  "driverMonitorStatus": { "observations": {}, "transitions": {}, "changes": [] },
+  "intelDriverLibrary": { "versions": ["32.0.101.8861", "32.0.101.8735"], "partial": false },
+  "intelDriverRelease": {
+    "version": "32.0.101.8861",
+    "releaseDate": "2026-12-01T00:00:00.000Z",
+    "officialPageUrl": "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html",
+    "changelog": [
+      "Improved Arc graphics stability."
+    ],
+    "changelogSections": [],
+    "sizeBytes": 1234567890
+  },
+  "intelDriverDownloadStatus": { "downloaded": false, "sizeBytes": null },
+  "recordingSettings": {
+    "location": "C:\\Users\\Public\\Videos\\Arc Power",
+    "runtimePath": "",
+    "mode": "manual",
+    "fps": 60,
+    "resolution": "1080p",
+    "encoderId": "automatic",
+    "rateControl": "CBR",
+    "bitrateKbps": 6000,
+    "maxBitrateKbps": 8000,
+    "rateControlQuality": 23,
+    "keyframeIntervalSec": null,
+    "targetUsage": null,
+    "bFrames": null,
+    "captureTarget": {
+      "type": "display",
+      "displayId": "1",
+      "windowHandle": 0,
+      "processName": "",
+      "executablePath": "",
+      "windowTitle": "",
+      "windowClass": ""
+    },
+    "captureColorMode": "auto",
+    "showCursor": true,
+    "replayLengthSec": 60,
+    "instantReplayAutoStart": false,
+    "replayMarkersEnabled": true,
+    "audio": {
+      "microphone": {
+        "enabled": false,
+        "deviceId": "",
+        "volume": 100,
+        "mono": false
+      },
+      "system": {
+        "enabled": true,
+        "deviceId": "",
+        "volume": 100
+      },
+      "sourceMode": "system",
+      "customProcesses": []
+    },
+    "hotkeys": {
+      "toggle": "Ctrl+Shift+R",
+      "saveClip": "Ctrl+Shift+S",
+      "screenshot": "Ctrl+Shift+P",
+      "marker": "Ctrl+Shift+M"
+    }
+  },
+  "recordingStorageInfo": {"location":"C:\\Users\\Public\\Videos\\Arc Power","freeBytes":123456789012,"totalBytes":512110190592},
   "fpsPoll": null
 }

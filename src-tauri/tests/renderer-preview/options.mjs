@@ -7,9 +7,26 @@ import path from 'node:path';
 import { REPO_ROOT } from './dataset.mjs';
 import { THEME_IDS } from './constants.mjs';
 import { TARGET_ROWS, MODES, STATES, COLLAPSE_METHODS } from './scenarios.mjs';
+import {
+  COPY_MATRIX_MODE,
+  COPY_MATRIX_DEFAULT_WIDTHS,
+  COPY_MATRIX_DEFAULT_THEMES,
+  COPY_MATRIX_DEFAULT_CHECK_WIDTHS,
+  COPY_MATRIX_DEFAULT_CHECK_THEMES,
+  COPY_MATRIX_DEFAULT_BASE_HEIGHT,
+  COPY_MATRIX_DEFAULT_PREFIX,
+  COPY_MATRIX_EVIDENCE_DIR,
+  assertCopyMatrixSurfaceList,
+  listCopyMatrixSurfaceIds,
+  validateCopyMatrixManifest,
+} from './copy-matrix-manifest.mjs';
 
 export function defaultScreenshotsDir(repoRoot = REPO_ROOT) {
   return path.join(repoRoot, 'docs', 'agent-reference', 'card-collapse', 'screenshots');
+}
+
+export function defaultCopyMatrixEvidenceDir(repoRoot = REPO_ROOT) {
+  return path.join(repoRoot, ...COPY_MATRIX_EVIDENCE_DIR.split('/'));
 }
 
 export function isPathInside(candidate, base) {
@@ -61,6 +78,9 @@ export function parseCliArgs(argv) {
       case 'widths': options.widths = parseIntegerList(takeValue(), 'widths'); break;
       case 'themes': options.themes = takeValue().split(',').map((item) => item.trim()).filter(Boolean); break;
       case 'rows': options.rows = parseIntegerList(takeValue(), 'rows'); break;
+      case 'surfaces': options.surfaces = takeValue().split(',').map((item) => item.trim()).filter(Boolean); break;
+      case 'check-themes': options.checkThemes = takeValue().split(',').map((item) => item.trim()).filter(Boolean); break;
+      case 'check-widths': options.checkWidths = parseIntegerList(takeValue(), 'check-widths'); break;
       case 'height': options.baseHeight = Number.parseInt(takeValue(), 10); break;
       case 'out': options.outDir = takeValue(); break;
       case 'prefix': options.prefix = takeValue(); break;
@@ -70,10 +90,69 @@ export function parseCliArgs(argv) {
   return options;
 }
 
+function validateCopyMatrixWidths(widths) {
+  if (!Array.isArray(widths) || widths.length === 0) throw new Error('At least one viewport width is required');
+  for (const width of widths) {
+    if (!Number.isInteger(width) || width < 320 || width > 3840) throw new Error(`Invalid viewport width: ${width} (expected 320..3840)`);
+  }
+  if (new Set(widths).size !== widths.length) throw new Error('Duplicate viewport width');
+  return widths;
+}
+
+function validateCopyMatrixThemes(themes) {
+  if (!Array.isArray(themes) || themes.length === 0) throw new Error('At least one theme is required');
+  for (const theme of themes) {
+    if (!THEME_IDS.includes(theme)) throw new Error(`Unknown theme: ${theme} (expected ${THEME_IDS.join('|')})`);
+  }
+  if (new Set(themes).size !== themes.length) throw new Error('Duplicate theme');
+  return themes;
+}
+
+function validateCopyMatrixOptions(raw, { repoRoot = REPO_ROOT, tempBase = os.tmpdir() } = {}) {
+  validateCopyMatrixManifest();
+  if (raw.state !== undefined || raw.states !== undefined) throw new Error('--state/--states are not valid in copy-matrix mode');
+  if (raw.collapseMethod !== undefined) throw new Error('--collapse-method is not valid in copy-matrix mode');
+  if (raw.rows !== undefined) throw new Error('--rows is not valid in copy-matrix mode');
+  const surfaces = raw.surfaces ?? listCopyMatrixSurfaceIds();
+  assertCopyMatrixSurfaceList(surfaces);
+  const captureWidths = validateCopyMatrixWidths(raw.widths ?? COPY_MATRIX_DEFAULT_WIDTHS);
+  const captureThemes = validateCopyMatrixThemes(raw.themes ?? COPY_MATRIX_DEFAULT_THEMES);
+  const checkWidths = validateCopyMatrixWidths(raw.checkWidths ?? COPY_MATRIX_DEFAULT_CHECK_WIDTHS);
+  const checkThemes = validateCopyMatrixThemes(raw.checkThemes ?? COPY_MATRIX_DEFAULT_CHECK_THEMES);
+  const baseHeight = raw.baseHeight ?? COPY_MATRIX_DEFAULT_BASE_HEIGHT;
+  if (!Number.isInteger(baseHeight) || baseHeight < 480 || baseHeight > 4000) throw new Error(`Invalid base viewport height: ${baseHeight}`);
+  const prefix = raw.prefix ?? COPY_MATRIX_DEFAULT_PREFIX;
+  if (typeof prefix !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(prefix)) throw new Error(`Invalid --prefix: ${prefix} (expected lowercase letters, digits, hyphens)`);
+  const outDir = raw.outDir === undefined ? null : path.resolve(raw.outDir);
+  if (outDir) {
+    const evidenceDir = defaultCopyMatrixEvidenceDir(repoRoot);
+    if (!isPathInside(outDir, evidenceDir) && !isPathInside(outDir, tempBase)) {
+      throw new Error(`Refusing --out outside the copy-matrix evidence directory or temp: ${outDir}`);
+    }
+  }
+  if (!raw.allowHeadlessEdge) throw new Error('Live Edge capture requires explicit --allow-headless-edge');
+  return {
+    mode: COPY_MATRIX_MODE,
+    surfaces,
+    widths: captureWidths,
+    themes: captureThemes,
+    checkWidths,
+    checkThemes,
+    baseHeight,
+    prefix,
+    outDir,
+    allowHeadlessEdge: true,
+  };
+}
+
 export function validateOptions(raw, { repoRoot = REPO_ROOT, tempBase = os.tmpdir() } = {}) {
   if (!raw || typeof raw !== 'object') throw new Error('Options object is required');
   const mode = raw.mode ?? 'baseline';
-  if (!MODES.includes(mode)) throw new Error(`Invalid --mode: ${mode} (expected ${MODES.join('|')})`);
+  if (mode === COPY_MATRIX_MODE) return validateCopyMatrixOptions(raw, { repoRoot, tempBase });
+  if (!MODES.includes(mode)) throw new Error(`Invalid --mode: ${mode} (expected ${MODES.join('|')}|copy-matrix)`);
+  if (raw.surfaces !== undefined || raw.checkThemes !== undefined || raw.checkWidths !== undefined) {
+    throw new Error('--surfaces/--check-themes/--check-widths require --mode copy-matrix');
+  }
   const states = raw.states ?? (raw.state !== undefined ? [raw.state] : ['expanded']);
   if (!Array.isArray(states) || states.length === 0) throw new Error('At least one state is required');
   for (const candidate of states) {

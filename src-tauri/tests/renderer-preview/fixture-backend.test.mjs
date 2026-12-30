@@ -54,8 +54,8 @@ test('fixture backend handles every dataset channel, required boot/page channels
   const required = [
     'health', 'list-devices', 'device-get', 'device-preferred-get', 'device-selection-generation-get',
     'get-capabilities', 'get-current-settings', 'mock:list-featuresets', 'profiles-list', 'startup-get',
-    'sysinfo:get', 'registry-catalog', 'app-version', 'app:build-info', 'app-elevated', 'boot-apply-outcome',
-    'driver-info', 'update:check', 'intel-driver-update-check', 'recording-status', 'oc-mode-get',
+    'sysinfo:get', 'registry-catalog', 'app-version', 'app:build-info', 'app-elevated', 'recovered-retest-status', 'auto-oc-gate', 'fan-resume:get', 'stability-run-status', 'auto-oc-journal-get', 'boot-apply-outcome',
+    'driver-info', 'update:check', 'intel-driver-update-check', 'recording-status', 'recording-settings-get', 'recording-storage-info', 'overlay:get-state', 'advanced-overlay:get-state', 'rtssStartupGet', 'monitors:list', 'overlay-monitors:get', 'overlay-layouts-list', 'driver-monitor-status', 'intel-driver-library', 'intel-driver-release', 'intel-driver-download-status', 'oc-mode-get',
     'telemetry-start', 'telemetry-latest', 'overlay-telemetry-start', 'graphics:get', 'display:get',
     'arc-sleep-base-cap-get', 'arc-sleep-state-get', 'postprocess-sharpening:get',
     'postprocess-sharpening:hotkey-get', 'arc-super-resolution:get', 'driver-monitor-check',
