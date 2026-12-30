@@ -565,8 +565,10 @@ writer of the global limiter and the recovery journal; a failed companion
 control rolls the Base Cap back through the same owner. Without a controller the
 native path still delegates a frame-limit apply once any base cap object exists.
 The Arc Sleep panel's independent `arc-sleep-base-cap-get` read rides the same
-guard and transaction, answering from the controller (RTSS-only while it owns
-that limiter). The fake-IGCL/fake-registry/fake-RTSS suite covers the full
+guard and transaction, answering from the controller by its bound route and
+device: RTSS ownership returns the RTSS-only Base Cap read, and IGCL ownership
+(including a paused/protected IGCL journal) returns an IGCL-only device-scoped
+read that never reads RTSS as the Base Cap. The fake-IGCL/fake-registry/fake-RTSS suite covers the full
 read/apply surface; a live B580 Graphics-tab pass (including the shared-memory
 restart and a real RTSS limiter apply/restore) remains a desktop gate.
 
@@ -916,30 +918,41 @@ boolean `variableRefreshRate` - so it is not a UI-reachable exception either.
 
 Native Arc Sleep (`arc_sleep_system.rs` over `arc_sleep_controller.rs`,
 `arc_sleep_policy.rs` and `arc_sleep_limiter.rs`) owns the policy loop in
-elevated, non-mock Tauri runs. The production adapters supply the monotonic
-clock, `GetLastInputInfo` idle time, the renderer telemetry lane's `gpuUtilPct`,
-the native RTSS foreground FPS/process rows, RTSS through the single
-`RtssProfileController`, and the IGCL feature-2 fallback through the native
-Graphics helpers; a policy input the host cannot observe stays unavailable
-rather than fabricated. The host constructs one controller, installs it
-process-wide, starts it after setup, ticks it from the existing host event loop
-(no busy thread), stops it on suspend and shutdown, and restarts it on resume.
-`arc-sleep-state-get` (in-memory snapshot) and `arc-sleep-base-cap-get` are
-native in an elevated non-mock run, and the panel's saved policy is adopted by
-the native controller on its next cadence (the settings store's cached snapshot,
-so no settings-file read is repeated per tick). Electron starts its controller
-whenever the native host does not own Arc Sleep - standalone Electron, mock runs,
-and unelevated Tauri runs where the limiter writers are unavailable - so exactly
-one controller owns the limiter and the recovery journal; the native
-`limiter-unavailable` snapshot is only a defensive fallback. In a native-owner
-run Electron is handed a read-only controller handle (`getSnapshot` only, no
-transaction seam), so `profiles-settings-save`, `game-settings-save` and any
-delegated graphics apply cannot run `initialize`/`setSettings` and write the same
-limiter or journal. A delegated apply that still carries `frameLimit` fails
-closed (`limiter-unavailable`) rather than writing RTSS without a recovery
-record, because the only delegated case is a journal owned by another writer. A
-live limiter apply/restore (RTSS running, elevation, verified restore) remains an
-approval gate.
+elevated, non-mock Tauri runs and is the sole writer of the Base Cap, journal
+and pending-disable state. Production adapters supply the monotonic clock,
+`GetLastInputInfo` idle time, selected-device telemetry `gpuUtilPct` (5 s
+freshness bound for timestamped samples), and the shared native FPS provider
+(RTSS -> bundled `PresentMon64.exe` sidecar -> null); RTSS goes through
+`RtssProfileController` and IGCL feature-2 is the device-scoped fallback. A
+policy input the host cannot observe stays unavailable rather than fabricated.
+The controller is constructed once, installed process-wide, ticks from the
+existing host event loop (no busy thread), stops on suspend/shutdown and
+restarts on resume, and adopts saved policy from the settings store's cached
+snapshot so no settings-file read is repeated per tick.
+The limiter route is bound to the selected `(deviceId, deviceKey)` identity;
+selection changes invalidate provider/routing caches, restoring and clearing a
+settled IGCL route before resolving the new device, while protected or pending
+journals keep their original route. A throttled (5 s) probe migrates an
+IGCL-owned cap to RTSS after restoring the IGCL baseline and verifying the RTSS
+read; RTSS loss with an active RTSS journal reports `recovery-pending` with the
+journal protected, while base-only RTSS ownership falls back to IGCL.
+Foreground FPS is reported as `gpu-unconfirmed` (no selected-GPU per-process
+proof) and never seeds or repositions the adaptive cap; sustained-load fallback
+steps still apply.
+The snapshot carries additive `limiterRoute`, `idleEnabled`, `adaptiveEnabled`,
+`baseCapEnabled`, `limiterPaused`, `journalProtected` and `protectedLimiter`
+fields; a paused/protected journal reports its original provider and device.
+Disabled ticks are read-free; an explicit page-open/Base Cap inspection forces
+one cheap RTSS probe (`refresh_for_inspection`). An unreadable journal is
+recoverable through an explicit policy save or Base Cap Apply; an elevation
+refusal is actionable and retried by an explicit Apply; an `external-change`
+latch is cleared only by an explicit same-base Apply/Resume on the verified
+original provider. `arc-sleep-state-get` and `arc-sleep-base-cap-get` are
+native in elevated, non-mock runs. Mock runs return a native disabled-shape
+snapshot (full additive fields) and a coherent Base Cap read; unelevated runs
+return the explicit `elevation-required` snapshot/error instead of a
+failed-closed channel. There is no Electron controller fallback. A live
+limiter apply/restore remains an approval gate.
 
 The OBS stream service is native over WebSocket: status, connect/disconnect,
 scene list/selection, stream start/stop, microphone mute, and ducking/restore,
@@ -1022,16 +1035,21 @@ silently. A relocation repairs without that notice.
 Native fan-resume (`fan_resume.rs`) owns `fan-resume:get`/`fan-resume:set`,
 power suspend/resume handling, saved physical-GPU proof matching, and the
 read-back-verified native fan apply after sleep. Records stay in the native
-`FanResume.json` store. The Electron controller is only the mock/unelevated
-fallback.
+`FanResume.json` store. Mock runs are native brokerless and the fan-resume
+channels fail closed there; unelevated non-mock runs use the same native hub.
 
 The native RTSS OSD publisher (`rtss_osd.rs`) owns the `RTSSSharedMemoryV2`
 slot, Classic text/color/position tags, the foreground FPS/frametime and API
 slot text for the RTSS renderer, the embedded frametime graph, RTSS percentile
 rows, overlay visibility/toggle, and the `overlay:get-state`/`overlay:toggle`
-channels when the RTSS renderer is selected. The same RTSS reader answers
+channels when the RTSS renderer is selected. The native FPS provider chain
+(`fps_provider.rs` / `fps_presentmon.rs`: RTSS shared memory first, then the
+restored bundled `PresentMon64.exe` v2.5.1 sidecar, then null) answers
 `fps-poll` for every role whose channel allow-list authorizes it (`main` and
-`overlay`), which is what keeps the Arc Power Overlay's FPS rows live.
+`overlay`), and is shared by Stability, Arc Sleep and the per-game session
+collector; there is no DXGI desktop-presentation fallback. The sidecar's ETW
+capture requires elevation and an unelevated host degrades to null when RTSS is
+absent. This is what keeps the Arc Power Overlay's FPS rows live.
 Electron's publisher is created with `sharedMemory:false` in normal Tauri runs
 so it cannot clear the native slot.
 When a hide, disable, or renderer switch encounters the RTSS busy lock, the
@@ -1338,7 +1356,8 @@ Tauri runs. `stability-run-status` answers live progress for the active run and
 keeps the finished run's terminal status answerable by its id (the push event
 fires once; a 1 s poller must not race it), and an id the host does not track
 answers `state: "unknown"`/`known: false` rather than null. A run is bound to exactly one durable device key, re-resolved each
-tick, and samples the native telemetry lane plus RTSS foreground FPS/API data.
+tick, and samples the native telemetry lane plus the shared native FPS provider
+(RTSS -> bundled PresentMon sidecar -> null).
 It normalizes samples through the shared stability contract, tracks freshness,
 threshold/driver/WHEA counters plus the latest observed value and limit for each
 breached metric, and appends the terminal report through the native stability

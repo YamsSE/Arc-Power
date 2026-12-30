@@ -316,20 +316,45 @@
   are still not excluded atomically.
 - Native Arc Sleep (`arc_sleep_system.rs` over the controller/policy/limiter
   modules) owns the policy loop in elevated, non-mock Tauri runs: monotonic
-  clock, `GetLastInputInfo` idle time, the telemetry lane's `gpuUtilPct`, native
-  RTSS foreground FPS/process rows, RTSS via the single `RtssProfileController`,
-  and the IGCL feature-2 fallback. The controller is constructed once, ticks
-  from the host event loop, stops on suspend/shutdown and restarts on resume.
-  `arc-sleep-state-get` and `arc-sleep-base-cap-get` are native in an elevated
-  non-mock run. Electron starts its controller whenever the native host does not
-  own Arc Sleep (standalone, mock, or an unelevated Tauri run), so exactly one
-  controller always exists; the native `limiter-unavailable` snapshot is only a
-  defensive fallback. A native-owner run hands Electron a read-only controller
-  handle (`getSnapshot` only, no transaction seam) so a settings save, a
-  `game-settings-save` or a delegated graphics apply cannot write the shared
-  limiter/journal, and the controller adopts a saved `arcSleep` policy on its
-  next cadence from the store's cached snapshot. A live limiter apply/restore
-  remains an approval gate.
+  clock, `GetLastInputInfo` idle time, selected-device telemetry `gpuUtilPct`
+  (timestamped samples older than 5 s are rejected rather than treated as
+  current load), the shared native FPS provider (RTSS foreground rows -> bundled
+  `PresentMon64.exe` sidecar -> null), RTSS via the single
+  `RtssProfileController`, and the IGCL feature-2 fallback. The controller is
+  constructed once, ticks from the host event loop, stops on suspend/shutdown
+  and restarts on resume, and adopts a saved `arcSleep` policy from the store's
+  cached settings snapshot; its normalizer uses the shared policy bounds and
+  defaults.
+- Arc Sleep route/ownership truth: the limiter route is bound to the selected
+  `(deviceId, deviceKey)` identity and provider/routing caches invalidate on a
+  selection change; a changed selection restores and clears a settled IGCL
+  route before resolving the new device, while protected or pending journals
+  retain their original route. A throttled (5 s) availability probe migrates an
+  IGCL-owned cap to RTSS only after restoring the IGCL baseline and verifying
+  the RTSS read; RTSS loss with an active RTSS journal reports
+  `recovery-pending` with the journal protected, while base-only RTSS ownership
+  falls back to IGCL. Foreground FPS has no selected-GPU per-process proof in
+  this host: it is reported in diagnostics as `gpu-unconfirmed` and never
+  seeds or repositions the adaptive cap (sustained-load fallback steps still
+  apply).
+- Arc Sleep snapshot/recovery truth: additive fields are `limiterRoute`,
+  `idleEnabled`, `adaptiveEnabled`, `baseCapEnabled`, `limiterPaused`,
+  `journalProtected` and `protectedLimiter`; a paused/protected journal reports
+  its original provider and device even after a failed provider read. An
+  `external-change` latch is cleared only by an explicit same-base Base Cap
+  Apply/Resume on the verified original provider, never by automatic polling.
+  A disable transition restores the baseline and clears ownership; disabled
+  ticks stay read-free, while an explicit page-open/Base Cap inspection forces
+  one cheap RTSS probe (`refresh_for_inspection`). An unreadable (invalid)
+  journal is recoverable through an explicit policy save or Base Cap Apply; an
+  elevation refusal is actionable and retried by an explicit Apply.
+  `arc-sleep-state-get` and `arc-sleep-base-cap-get` are native in elevated,
+  non-mock runs. Mock runs return a native disabled-shape snapshot (full
+  additive fields, `status: "disabled"`) and a coherent mock Base Cap read;
+  unelevated non-mock runs return the explicit `elevation-required` snapshot
+  and elevation error message instead of a failed-closed channel. There is no
+  Electron controller fallback. A live limiter apply/restore remains an
+  approval gate.
 - Native Stability runs (`stability_runtime.rs`, `stability_workload.rs`,
   `stability_whea.rs`) own `stability-run-start/status/cancel` and the
   main-only `stability:status` event: native D3D11 workload, WHEA polling,
@@ -510,14 +535,24 @@
   Enable+Revert remains the desktop gate (tests never write HKLM).
 - Native fan-resume owns `fan-resume:get`/`fan-resume:set`, saved physical-GPU
   proof matching, and the read-back-verified fan restore after sleep. Records
-  stay in the native `FanResume.json` store; Electron is the mock/unelevated
-  fallback.
+  stay in the native `FanResume.json` store; mock runs are native brokerless
+  and the fan-resume channels fail closed there, while unelevated non-mock runs
+  use the same native hub.
+- Native FPS provider (`fps_provider.rs` / `fps_presentmon.rs`) is the single
+  foreground source for `fps-poll` (`main`/`overlay`), Stability, Arc Sleep and
+  the per-game session collector: RTSS shared memory first (1.5 s stale bound
+  unchanged), then the restored bundled `PresentMon64.exe` v2.5.1 console
+  sidecar (lazy per-process spawn, ~500 ms window, 2.5 s stale horizon,
+  name-based CSV with display cadence preferred; ETW requires elevation and an
+  unelevated host degrades to null), then a null sample. There is no DXGI
+  desktop-presentation fallback. PresentMon resources and the feature/third-
+  party notices were updated for the sidecar.
 - Native RTSS OSD owns the `RTSSSharedMemoryV2` slot, Classic text/color/
   position tags, the foreground FPS/frametime/API slot text, the embedded
   frametime graph, and the RTSS percentile rows for the RTSS renderer, plus the
-  `overlay:get-state`/`overlay:toggle` channels. The same RTSS reader backs
-  `fps-poll` for every role whose channel allow-list authorizes it (`main` and
-  `overlay`), which is what makes the Arc Power Overlay's FPS rows live. The
+  `overlay:get-state`/`overlay:toggle` channels. `fps-poll` for every role whose
+  channel allow-list authorizes it (`main` and `overlay`) reads the native FPS
+  provider above, which is what makes the Arc Power Overlay's FPS rows live. The
   earlier native branch served only `main`, so the software HUD's request fell
   through to the unavailable compatibility service and the row went dead; that
   defect is fixed. Electron's RTSS publisher runs with `sharedMemory:false` in
@@ -562,8 +597,9 @@
   `game-session-latest`. The host tick enumerates running processes, matches
   each executable against the native catalog, follows one pid/birth identity
   for its whole process lifetime (backdated to `GetProcessTimes` creation,
-  capped at the host start) and samples RTSS FPS/telemetry only while that
-  process is foreground. It appends one summary per completed process
+  capped at the host start) and samples the native FPS provider (RTSS ->
+  bundled PresentMon sidecar -> null) plus telemetry only while that process is
+  foreground. It appends one summary per completed process
   (30 days / 1000 rows; no pid on disk); `focusMs` is additive and old rows
   without it keep their focused-duration meaning. Fake-seam tested; a live
   foreground session remains a desktop gate.

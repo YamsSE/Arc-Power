@@ -1,5 +1,18 @@
 # Sharpening pacing and RTSS follow-up
 
+> **Update (2026-12-30):** The preferred-provider transition noted below is now
+> implemented natively in the Rust Arc Sleep controller. An IGCL-owned cap
+> migrates to RTSS only after the throttled (5 s) availability probe and a
+> verified IGCL baseline restore; RTSS loss while an RTSS journal is active
+> reports `recovery-pending` with `journalProtected: true` and
+> `protectedLimiter` naming RTSS, while a base-only RTSS cap falls back to
+> IGCL. The snapshot also carries `limiterRoute`, `idleEnabled`,
+> `adaptiveEnabled`, `baseCapEnabled` and `limiterPaused`; mock runs return a
+> native disabled-shape snapshot and unelevated runs return
+> `elevation-required` (no Electron controller fallback). The October UI/live
+> evidence below remains historical for the 2026-10-20 build; **RTSS · Paused**
+> remains the paused UI label.
+
 ## Implemented changes
 
 - RTSS profile enumeration always supplies a writable buffer, starting at 4096 bytes and growing up to 1 MiB. It no longer makes a null-pointer size query. The installed RTSS DLL crashed the isolated profile worker with `0xC0000005` once an application profile existed; the same operation succeeds with the bounded buffer. Profile enumeration is also used by limiter cleanup, so this affects more than sharpening setup.

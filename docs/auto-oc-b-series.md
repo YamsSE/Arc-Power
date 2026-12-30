@@ -102,7 +102,7 @@ with the change statement (`apply_gates.rs:13-14`).
 | 4 | `controls.gpuFreqOffset !== true`, no `ranges.gpuFreqOffsetMhz`, or `overclockingSupported === false` | "This GPU does not expose a writable frequency offset. Nothing was changed." |
 | 5 | `state.fanMode !== 'auto'` (`types.ts:90`, `fan_apply.rs:7`) | "Auto Tuning requires the fan in Auto mode. Set the fan to Auto and try again. Nothing was changed." |
 | 6 | On battery (new probe; none exists today) | "Auto Tuning runs on AC power only. Connect the power adapter. Nothing was changed." |
-| 7 | Arc Sleep active: `controller().is_running()` (`arc_sleep_controller.rs:345`) or a persisted non-null `arcSleepJournal` (`:391`) | "Arc Sleep is currently changing the frame limiter. Stop Arc Sleep before running Auto Tuning. Nothing was changed." |
+| 7 | Arc Sleep active/recovering: ANY Idle or Adaptive policy enabled (persisted `arcSleep.idleEnabled`/`adaptiveEnabled`, or live snapshot `policy`/`status` idle/adaptive, even when released), a persisted non-null `arcSleepJournal`, or snapshot status `recovery-pending`/`external-change` (`autoOcArcSleepGate` in `pure/auto-oc.ts`); controller `error` status is a separate refusal | Renderer gate: "Stop Arc Sleep first." (VF: "Stop Arc Sleep before the VF scan."); error: "Arc Sleep reported an error. Resolve it on the Arc Sleep page before running Auto Tuning." |
 | 8 | Stability run in progress: `status(None)` with `state == "running"`; a start attempt answers `ALREADY_ACTIVE` (`stability_runtime.rs:437`) | "A Stability Lab run is already active. Wait for it to finish. Nothing was changed." |
 | 9 | Not elevated: `!host_elevated()` (`arc_sleep_system.rs:196`) | "Auto Tuning needs an elevated Arc Power host. Restart Arc Power as administrator. Nothing was changed." |
 | 10 | Manual profile active: `activeProfileId`/`activeProfileIds` set (`settings_store.rs:120-146`) or live `gpuFreqOffsetMhz != 0` | "A manual profile is active on this GPU. Deactivate it, or reset to stock, before running Auto Tuning. Nothing was changed." |
@@ -114,6 +114,14 @@ a new `power::on_ac() -> Option<bool>` is required and `None` refuses. Condition
 rely on `caps`: a hybrid laptop enumerates its discrete Arc with `integrated:false`, so the
 `deviceKeys` check plus the mobile name fallback are the honest bounds available today.
 
+Condition 7 is the renderer's single `autoOcArcSleepGate` (`pure/auto-oc.ts`):
+any enabled Idle or Adaptive policy (persisted or live, even while the
+controller has released the cap), a persisted `arcSleepJournal`, or snapshot
+status `recovery-pending`/`external-change` blocks Auto Tuning. A snapshot
+status of `error` is a separate `arc-sleep-error` refusal rather than an
+unknown/missing read; the isolated native mock reports Arc Sleep disabled with
+the full snapshot shape.
+
 ### Shared VF preflight (Overclock and Undervolt)
 
 The renderer admission for BOTH tabs evaluates the same fourteen predicates from
@@ -124,7 +132,8 @@ admission cannot disagree. Rows, in order: B-series GPU; Discrete GPU; VF curve
 min/max, finite `maxPoints >= 2`); STOCK curve; Live curve; Curve reference
 (both tables valid and `matchesVfCurveReference(stock, live)`); Zero core
 offsets (BOTH frequency and voltage read as zero); Fan Auto; No active profile;
-Arc Sleep idle; Stability test idle; Elevated host; Live gate.
+Arc Sleep clear (no enabled Idle/Adaptive policy, journal, recovery/external-change
+or error); Stability test idle; Elevated host; Live gate.
 
 The B570/B580 model restriction stays an additional blocker: B-series alone is
 not enough.
