@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -73,8 +74,18 @@ struct ThumbnailPointerMap {
   // The host takes input over the whole output once the image covers it, and
   // only over the visible band while cover crops.
   RECT hitRegion() const { return mode == ThumbnailFill::Stretch ? output : visible; }
+  // ASR host input/visible region: the whole visible image plus the source
+  // client, so a warped OS pointer inside the game client never lands outside
+  // the host window even when a fit/cover source overlaps a bar or cropped band.
+  RECT asrHostRegion(const RECT& sourceClient) const {
+    const RECT region = hitRegion();
+    return {(std::min)(region.left, sourceClient.left), (std::min)(region.top, sourceClient.top),
+            (std::max)(region.right, sourceClient.right), (std::max)(region.bottom, sourceClient.bottom)};
+  }
   static LONG sample(LONG pixel, LONG from, LONG to) {
-    return LONG((2LL*pixel+1)*to/(2LL*from));
+    if (from <= 0 || to <= 0) return 0;
+    const long long value = (2LL * pixel + 1) * to / (2LL * from);
+    return static_cast<LONG>((std::clamp)(value, 0LL, static_cast<long long>(to) - 1));
   }
   bool toClient(POINT hotspot, POINT& client, bool captured = false) const {
     // Points outside the visible band were never drawn: reject them instead of
@@ -129,37 +140,39 @@ bool thumbnailMouseEventAtClient(const ThumbnailPointerMap& map, POINT client,
   return true;
 }
 
-// A 1x1 transparent cursor for the whole process. While the block owns the
-// pointer the host installs this instead of the game's shape, and the enlarged
-// sprite is the only visible pointer. It is installed only while the sprite is
-// drawn (see ThumbnailCursorFrame) and never through SetCursor(nullptr): a null
-// cursor reports CURSOR_SUPPRESSED and would make the desktop state disagree
-// with the answer the game gave.
+// 1x1 transparent cursor handles. The host installs one of these while the
+// block owns the pointer, in Sprite mode together with the enlarged sprite and
+// in Hidden mode with no sprite. Never installed through SetCursor(nullptr).
+HCURSOR createThumbnailBlankCursor() {
+  BITMAPINFO mask{};
+  mask.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  mask.bmiHeader.biWidth = 1; mask.bmiHeader.biHeight = 1;
+  mask.bmiHeader.biPlanes = 1; mask.bmiHeader.biBitCount = 1;
+  HDC screen = GetDC(nullptr);
+  if (!screen) return static_cast<HCURSOR>(nullptr);
+  void* andBits = nullptr; void* xorBits = nullptr;
+  HBITMAP andBitmap = CreateDIBSection(screen, &mask, DIB_RGB_COLORS, &andBits, nullptr, 0);
+  HBITMAP xorBitmap = CreateDIBSection(screen, &mask, DIB_RGB_COLORS, &xorBits, nullptr, 0);
+  HCURSOR created = nullptr;
+  if (andBitmap && xorBitmap && andBits && xorBits) {
+    // AND=1 keeps the screen, XOR=0 changes nothing: fully transparent.
+    memset(andBits, 0xff, 4); memset(xorBits, 0, 4);
+    ICONINFO info{};
+    info.fIcon = FALSE; info.hbmMask = andBitmap; info.hbmColor = xorBitmap;
+    created = CreateIconIndirect(&info);
+  }
+  if (andBitmap) DeleteObject(andBitmap);
+  if (xorBitmap) DeleteObject(xorBitmap);
+  ReleaseDC(nullptr, screen);
+  return created;
+}
 HCURSOR thumbnailBlankCursor() {
-  static HCURSOR blank = [] {
-    BITMAPINFO mask{};
-    mask.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    mask.bmiHeader.biWidth = 1; mask.bmiHeader.biHeight = 1;
-    mask.bmiHeader.biPlanes = 1; mask.bmiHeader.biBitCount = 1;
-    HDC screen = GetDC(nullptr);
-    if (!screen) return static_cast<HCURSOR>(nullptr);
-    void* andBits = nullptr; void* xorBits = nullptr;
-    HBITMAP andBitmap = CreateDIBSection(screen, &mask, DIB_RGB_COLORS, &andBits, nullptr, 0);
-    HBITMAP xorBitmap = CreateDIBSection(screen, &mask, DIB_RGB_COLORS, &xorBits, nullptr, 0);
-    HCURSOR created = nullptr;
-    if (andBitmap && xorBitmap && andBits && xorBits) {
-      // AND=1 keeps the screen, XOR=0 changes nothing: fully transparent.
-      memset(andBits, 0xff, 4); memset(xorBits, 0, 4);
-      ICONINFO info{};
-      info.fIcon = FALSE; info.hbmMask = andBitmap; info.hbmColor = xorBitmap;
-      created = CreateIconIndirect(&info);
-    }
-    if (andBitmap) DeleteObject(andBitmap);
-    if (xorBitmap) DeleteObject(xorBitmap);
-    ReleaseDC(nullptr, screen);
-    return created;
-  }();
+  static HCURSOR blank = createThumbnailBlankCursor();
   return blank;
+}
+HCURSOR thumbnailBlankCursorAlt() {
+  static HCURSOR alt = createThumbnailBlankCursor();
+  return alt;
 }
 
 // The game's own reply to WM_SETCURSOR is the only authority for whether it
@@ -202,21 +215,194 @@ ThumbnailCursorSample thumbnailCursorSample(DWORD flags, HCURSOR cursor, HCURSOR
   return {ThumbnailShapeKind::Uninformative, nullptr};
 }
 
-// One decision, both halves. Masking the hardware pointer is only legitimate
-// while the sprite replaces it: hiding it with nothing drawn would leave the
-// user without any pointer at all, so sprite and blank always agree.
-struct ThumbnailCursorFrame { bool sprite; bool blank; };
-ThumbnailCursorFrame thumbnailCursorFrame(ThumbnailCursorAnswer answer, HCURSOR shape, HCURSOR blank) {
-  const bool sprite = answer.answered && answer.wantsPointer && shape && shape != blank;
-  return {sprite, sprite};
+// The displayed pointer policy is three-mode: Sprite (blank + scaled sprite),
+// Hidden (blank, no sprite, routing continues), and VisibleFallback (neither
+// blank nor sprite; no decision yet or a sprite draw failure). blank() is true
+// iff a blank must be installed.
+struct ThumbnailCursorFrame {
+  bool sprite{};
+  bool hidden{};
+  bool blank() const { return sprite || hidden; }
+  bool visibleFallback() const { return !sprite && !hidden; }
+};
+
+// What the host installs for one displayed frame after drawing. Sprite needs
+// its draw to succeed first; Hidden installs only the blank. Draw failure
+// downgrades to VisibleFallback before this is evaluated.
+struct ThumbnailHostCommit { bool installBlank; bool permit; };
+ThumbnailHostCommit thumbnailHostCommit(ThumbnailCursorFrame frame, HCURSOR shape, HCURSOR blank, bool drawn) {
+  const bool spriteReady = frame.sprite && !frame.hidden && drawn && shape && shape != blank && blank;
+  const bool hiddenReady = frame.hidden && !frame.sprite && blank;
+  const bool install = spriteReady || hiddenReady;
+  return {install, install};
 }
 
-// What the host installs for one frame. A frame's blank implies its sprite, so
-// there is no "hidden pointer with nothing drawn" installation.
-enum class ThumbnailHostCursor { Blank, Restore };
-ThumbnailHostCursor thumbnailHostCursor(ThumbnailCursorFrame frame) {
-  return frame.blank ? ThumbnailHostCursor::Blank : ThumbnailHostCursor::Restore;
+// Host-cursor samples are contaminated by the host's own cursor while the
+// host owns the pointer. Treat any sample equal to a host-installed handle as
+// uninformative; game shapes pass through.
+ThumbnailCursorSample thumbnailHostSample(ThumbnailCursorSample sample, HCURSOR blank, HCURSOR blankAlt,
+    HCURSOR snapshotShape, HCURSOR snapshotSource, HCURSOR arrow) {
+  if (sample.kind != ThumbnailShapeKind::Shape) return sample;
+  if (!sample.shape || sample.shape == blank || sample.shape == blankAlt ||
+      sample.shape == snapshotShape || sample.shape == snapshotSource || sample.shape == arrow)
+    return {ThumbnailShapeKind::Uninformative, nullptr};
+  return sample;
 }
+
+// Arm snapshot: captured in makeHost BEFORE CreateWindowExW. A visible,
+// copyable cursor supplies the shape; hidden/no-handle or copy failure falls
+// back to explicit IDC_ARROW. Snapshot supplies a shape, never a Hidden state.
+struct ThumbnailArmSnapshot { HCURSOR shape{}; HCURSOR source{}; bool owned{}; };
+ThumbnailArmSnapshot thumbnailCaptureArmSnapshot(HCURSOR blank, HCURSOR arrow) {
+  ThumbnailArmSnapshot snapshot;
+  CURSORINFO info{sizeof(info)};
+  if (GetCursorInfo(&info) && info.flags == CURSOR_SHOWING && info.hCursor && info.hCursor != blank) {
+    HCURSOR copy = reinterpret_cast<HCURSOR>(CopyIcon(info.hCursor));
+    if (copy) { snapshot.shape = copy; snapshot.source = info.hCursor; snapshot.owned = true; return snapshot; }
+  }
+  snapshot.shape = arrow ? arrow : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+  snapshot.source = snapshot.shape;
+  snapshot.owned = false;
+  return snapshot;
+}
+void thumbnailDestroyArmSnapshot(ThumbnailArmSnapshot& snapshot) {
+  if (snapshot.owned && snapshot.shape) DestroyCursor(snapshot.shape);
+  snapshot = {};
+}
+
+// Hidden signal (E33): game-thread capture or a clipped cursor. Capture is
+// primary (E33 holds capture in gameplay, not in menus); clip is secondary.
+bool thumbnailHiddenSignal(bool captureKnown, bool captureHeld, bool clipKnown,
+    const RECT& clip, const RECT& fullScreen) {
+  if (captureKnown && captureHeld) return true;
+  if (clipKnown && !EqualRect(&clip, &fullScreen)) return true;
+  return false;
+}
+class ThumbnailHiddenDetector {
+  bool stable_{};
+  bool lastRaw_{};
+  int consecutive_{};
+ public:
+  void reset() { stable_ = false; lastRaw_ = false; consecutive_ = 0; }
+  bool observe(bool raw) {
+    if (consecutive_ > 0 && raw == lastRaw_) { if (consecutive_ < 2) ++consecutive_; }
+    else { lastRaw_ = raw; consecutive_ = 1; }
+    if (consecutive_ >= 2) stable_ = raw;
+    return stable_;
+  }
+  bool stable() const { return stable_; }
+};
+
+// The host thread's cached cursor may already equal the desired handle while
+// the displayed cursor is stale (host recreate/Alt-Tab with a still pointer).
+// SetCursor(same) returns early, so refresh toggles through another handle.
+bool thumbnailHostCursorMatches(bool known, bool showing, HCURSOR global, HCURSOR desired) {
+  return known && showing && global && global == desired;
+}
+struct ThumbnailHostCursorRefresh { bool set; bool toggle; };
+ThumbnailHostCursorRefresh thumbnailHostCursorRefresh(HCURSOR cached, HCURSOR desired,
+    bool known, bool showing, HCURSOR global) {
+  if (!desired) return {false, false};
+  if (cached != desired) return {true, false};
+  if (thumbnailHostCursorMatches(known, showing, global, desired)) return {false, false};
+  return {true, true};
+}
+// Apply a host cursor without ever passing nullptr to SetCursor. The host
+// thread's GetCursor() is only used to detect SetCursor's early return, never
+// to read the global (game) cursor.
+void thumbnailApplyHostCursor(HCURSOR desired, HCURSOR blank, HCURSOR blankAlt, HCURSOR arrow) {
+  if (!desired) return;
+  CURSORINFO info{sizeof(info)};
+  const bool known = GetCursorInfo(&info) != FALSE;
+  const bool showing = known && info.flags == CURSOR_SHOWING;
+  const ThumbnailHostCursorRefresh plan =
+      thumbnailHostCursorRefresh(GetCursor(), desired, known, showing, info.hCursor);
+  if (!plan.set) return;
+  if (!plan.toggle) { SetCursor(desired); return; }
+  const HCURSOR alternate = desired == blank ? (blankAlt ? blankAlt : arrow)
+      : (blank && blank != desired ? blank : arrow);
+  if (alternate && alternate != desired) SetCursor(alternate);
+  SetCursor(desired);
+}
+bool thumbnailCursorHandleValid(HCURSOR cursor) {
+  if (!cursor) return false;
+  ICONINFO info{};
+  if (!GetIconInfo(cursor, &info)) return false;
+  if (info.hbmColor) DeleteObject(info.hbmColor);
+  if (info.hbmMask) DeleteObject(info.hbmMask);
+  return true;
+}
+// Prefer the original captured source handle (system/game cursor) while it is
+// still valid; fall back to the owned CopyIcon snapshot copy, then explicit
+// IDC_ARROW. Source first avoids selecting an owned copy that would have to
+// outlive the snapshot.
+HCURSOR thumbnailSnapshotRestoreShape(const ThumbnailArmSnapshot& snapshot, HCURSOR arrow) {
+  if (snapshot.source && thumbnailCursorHandleValid(snapshot.source)) return snapshot.source;
+  if (snapshot.shape && thumbnailCursorHandleValid(snapshot.shape)) return snapshot.shape;
+  return arrow ? arrow : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+}
+struct ThumbnailCursorRelease {
+  bool released{};
+  HCURSOR restored{};
+};
+// Restore the supplied captured shape when the global cursor is one of ours:
+// the 1x1 blank, the alternate blank, the owned snapshot copy installed for
+// VisibleFallback, or the captured snapshot source. Never overwrite an
+// unrelated game-set shape and never call SetCursor(nullptr).
+ThumbnailCursorRelease thumbnailReleaseHostCursor(HCURSOR blank, HCURSOR blankAlt,
+    HCURSOR restoreShape, HCURSOR arrow, HCURSOR ownedSnapshotShape = nullptr,
+    HCURSOR snapshotSource = nullptr) {
+  CURSORINFO info{sizeof(info)};
+  const bool known = GetCursorInfo(&info) != FALSE && info.flags == CURSOR_SHOWING;
+  const HCURSOR current = known ? info.hCursor : nullptr;
+  const bool ours = current && (current == blank || current == blankAlt ||
+      (ownedSnapshotShape && current == ownedSnapshotShape) ||
+      (snapshotSource && current == snapshotSource));
+  if (!ours) return {false, nullptr};
+  HCURSOR visible = restoreShape;
+  if (!visible) visible = arrow ? arrow : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+  thumbnailApplyHostCursor(visible, blank, blankAlt, arrow);
+  return {true, visible};
+}
+// Release and then safely retire the arm snapshot. The cursor is restored
+// BEFORE the snapshot is freed; a handle still selected by the host thread or
+// global cursor is retained rather than destroyed under the pointer.
+ThumbnailCursorRelease thumbnailReleaseArmSnapshot(ThumbnailArmSnapshot& snapshot,
+    HCURSOR blank, HCURSOR blankAlt, HCURSOR arrow) {
+  const HCURSOR restore = thumbnailSnapshotRestoreShape(snapshot, arrow);
+  const ThumbnailCursorRelease release = thumbnailReleaseHostCursor(
+      blank, blankAlt, restore, arrow, snapshot.shape, snapshot.source);
+  const bool ownedSelected = snapshot.owned && snapshot.shape &&
+      ((release.released && release.restored == snapshot.shape) ||
+       GetCursor() == snapshot.shape);
+  if (ownedSelected) snapshot.owned = false; // keep the selected handle alive
+  thumbnailDestroyArmSnapshot(snapshot);
+  return release;
+}
+
+// One displayed frame drives the blank and the sprite in every state. While a
+// physical button or a gesture is held the displayed frame and its shape are
+// latched; authority keeps observing but cannot change the display until all
+// buttons and the gesture are clear.
+class ThumbnailCursorDisplay {
+  ThumbnailCursorFrame frame_{};
+  HCURSOR shape_{};
+  bool latched_{};
+ public:
+  void update(ThumbnailCursorFrame authority, HCURSOR authorityShape, bool hold) {
+    if (hold) { latched_ = true; return; }
+    latched_ = false;
+    ThumbnailCursorFrame next = authority;
+    if (next.sprite && next.hidden) next.hidden = false;
+    if (next.sprite && authorityShape == nullptr) next = {};
+    frame_ = next;
+    shape_ = next.sprite ? authorityShape : nullptr;
+  }
+  void downgrade() { frame_ = {}; shape_ = nullptr; }
+  ThumbnailCursorFrame frame() const { return frame_; }
+  HCURSOR shape() const { return frame_.sprite ? shape_ : nullptr; }
+  bool latched() const { return latched_; }
+};
 
 // Input routing is a property of the block, not of the cursor decision. A game
 // that answers WM_SETCURSOR FALSE wants no pointer drawn; that says nothing
@@ -280,24 +466,103 @@ bool thumbnailForwardsInput(bool routing, UINT message) {
   return routing && message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
 }
 
-// The block's cursor belief. A timed-out question is not evidence, so it keeps
-// the last answer. A hidden pointer clears the cached shape so no sprite can
-// outlive it; an uninformative sample keeps the last shape, so the sprite
-// survives games whose SetCursor this host cannot observe.
+// The block's cursor decision. A timed-out question is not evidence and keeps
+// the previous frame. TRUE+Shape -> Sprite(shape); TRUE+Hidden -> Hidden;
+// TRUE+Uninformative keeps the previous frame (first: Sprite(snapshot) if a
+// snapshot shape exists, else Hidden); FALSE+hidden signal -> Hidden; FALSE
+// otherwise -> Sprite(snapshot). Hidden is never derived from timeout.
 class ThumbnailCursorAuthority {
+  bool hasObservation_{};
   ThumbnailCursorAnswer answer_{};
+  ThumbnailShapeKind sampleKind_{ThumbnailShapeKind::Uninformative};
+  HCURSOR sampleShape_{};
+  bool resolved_{};
+  ThumbnailCursorFrame frame_{};
   HCURSOR shape_{};
  public:
   void observe(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample) {
     if (!answer.answered) return; // a timed-out question is not evidence
+    hasObservation_ = true;
     answer_ = answer;
-    if (sample.kind == ThumbnailShapeKind::Hidden) shape_ = nullptr;
-    else if (sample.kind == ThumbnailShapeKind::Shape) shape_ = sample.shape;
+    sampleKind_ = sample.kind;
+    sampleShape_ = sample.kind == ThumbnailShapeKind::Shape ? sample.shape : nullptr;
   }
-  ThumbnailCursorFrame frame(HCURSOR blank) const { return thumbnailCursorFrame(answer_, shape_, blank); }
+  ThumbnailCursorFrame frame(HCURSOR snapshotShape, bool hiddenSignal, HCURSOR& shapeOut) {
+    if (!hasObservation_) {
+      shapeOut = nullptr;
+      return frame_; // visible fallback until the first answer
+    }
+    ThumbnailCursorFrame next = resolved_ ? frame_ : ThumbnailCursorFrame{};
+    HCURSOR nextShape = resolved_ ? shape_ : nullptr;
+    if (answer_.wantsPointer) {
+      if (sampleKind_ == ThumbnailShapeKind::Shape && sampleShape_) {
+        next = {true, false}; nextShape = sampleShape_;
+      } else if (sampleKind_ == ThumbnailShapeKind::Hidden) {
+        next = {false, true}; nextShape = nullptr;
+      } else if (!resolved_) {
+        if (snapshotShape) { next = {true, false}; nextShape = snapshotShape; }
+        else { next = {false, true}; nextShape = nullptr; }
+      }
+    } else if (hiddenSignal) {
+      next = {false, true}; nextShape = nullptr;
+    } else {
+      next = {true, false}; nextShape = snapshotShape;
+    }
+    resolved_ = true;
+    frame_ = next;
+    shape_ = nextShape;
+    shapeOut = nextShape;
+    return frame_;
+  }
+  ThumbnailCursorFrame frame() const { return frame_; }
   HCURSOR shape() const { return shape_; }
-  void clear() { answer_ = {}; shape_ = nullptr; }
+  void clear() {
+    hasObservation_ = false; answer_ = {};
+    sampleKind_ = ThumbnailShapeKind::Uninformative; sampleShape_ = nullptr;
+    resolved_ = false; frame_ = {}; shape_ = nullptr;
+  }
 };
+
+// Cache key for the ASR cursor-ask target. Only the HWND asked for
+// WM_SETCURSOR is cached; sprite/visual/input coordinates are never cached.
+// Recompute when any of these inputs changes or the bounded fallback elapses.
+struct ThumbnailCursorAskCache {
+  POINT pointer{};
+  bool pointerKnown{};
+  bool hiddenStable{};
+  HWND gestureRecipient{};
+  HWND foreground{};
+  HWND source{};
+  bool warped{};
+};
+constexpr long long kThumbnailCursorAskFallbackMs = 50;
+inline bool thumbnailCursorAskTargetDue(const ThumbnailCursorAskCache& current,
+    const ThumbnailCursorAskCache& cached, bool valid, long long elapsedMs) {
+  if (!valid) return true;
+  if (current.pointerKnown != cached.pointerKnown) return true;
+  if (current.pointerKnown &&
+      (current.pointer.x != cached.pointer.x || current.pointer.y != cached.pointer.y)) return true;
+  if (current.hiddenStable != cached.hiddenStable) return true;
+  if (current.gestureRecipient != cached.gestureRecipient) return true;
+  if (current.foreground != cached.foreground) return true;
+  if (current.source != cached.source) return true;
+  if (current.warped != cached.warped) return true;
+  return elapsedMs >= kThumbnailCursorAskFallbackMs || elapsedMs < 0;
+}
+
+// ASR output eligibility is re-checked at a bounded 1 s interval instead of
+// four times a second; display/DPI/settings broadcasts invalidate it at once.
+// The check stays fail-closed: a failed or changed query tears the host down.
+constexpr unsigned kThumbnailOutputCheckMs = 1000;
+inline bool thumbnailOutputRecheckMessage(UINT message) {
+  return message == WM_DISPLAYCHANGE || message == WM_DPICHANGED || message == WM_SETTINGCHANGE;
+}
+// A cached IDXGIFactory1 caches adapters/outputs at creation, so a missing
+// factory or a non-current factory (IsCurrent() == FALSE) must be recreated
+// before enumerating; a current factory is reused without per-tick churn.
+inline bool thumbnailCachedFactoryNeedsRecreate(bool cached, bool isCurrent) {
+  return !cached || !isCurrent;
+}
 
 // The game question runs on its own thread. The host window procedure must
 // never call SendMessageTimeout: WM_SETCURSOR arrives per mouse move on the
@@ -307,72 +572,166 @@ class ThumbnailCursorAuthority {
 // the newest observation on its next tick.
 class ThumbnailCursorAsker {
  public:
+  struct TargetSnapshot {
+    HWND window{};
+    LPARAM detail{};
+  };
   struct Observation {
     unsigned long long revision{};
     ThumbnailCursorAnswer answer{};
     ThumbnailCursorSample sample{};
+    bool rehidden{};
   };
  private:
   static constexpr DWORD kTimeoutMs = 50;
   static constexpr unsigned kPollMs = 200; // five questions a second
-  static constexpr unsigned kTickMs = 5;
+  static constexpr unsigned kMinAskIntervalMs = 110; // coalesce >= 100 ms apart
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> requested_{false};
-  std::atomic<HWND> target_{nullptr};
-  std::atomic<LPARAM> detail_{0};
+  std::atomic<bool> permit_{false};
+  std::atomic<unsigned long long> asks_{0};
+  std::atomic<unsigned long long> reinstalls_{0};
+  mutable std::mutex waitMutex_;
+  std::condition_variable waitCv_;
+  unsigned long long requestGeneration_{}; // guarded by waitMutex_
+  mutable std::mutex targetMutex_;
+  HWND target_{nullptr};
+  LPARAM detail_{0};
   HCURSOR blank_{};
+  HCURSOR blankAlt_{};
   mutable std::mutex mutex_;
   Observation published_{};
   unsigned long long revision_{};
   std::thread::id workerId_{};
-  void publish(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample) {
+  void publish(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample, bool rehidden) {
     std::lock_guard<std::mutex> lock(mutex_);
     published_.revision = ++revision_;
     published_.answer = answer;
     published_.sample = sample;
+    published_.rehidden = rehidden;
   }
   ThumbnailCursorSample sampleShape() const {
     CURSORINFO info{sizeof(info)};
     if (!GetCursorInfo(&info)) return {};
-    return thumbnailCursorSample(info.flags, info.hCursor, blank_);
+    ThumbnailCursorSample sample = thumbnailCursorSample(info.flags, info.hCursor, blank_);
+    // Both host blank handles are host-owned, not a game shape.
+    if (sample.kind == ThumbnailShapeKind::Shape && blankAlt_ && sample.shape == blankAlt_)
+      return {ThumbnailShapeKind::Uninformative, nullptr};
+    return sample;
   }
   void run() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       workerId_ = std::this_thread::get_id();
     }
+    auto lastAsk = std::chrono::steady_clock::now() - std::chrono::milliseconds(kMinAskIntervalMs);
     auto due = std::chrono::steady_clock::now();
-    while (!stop_.load()) {
-      const auto now = std::chrono::steady_clock::now();
-      const bool wake = requested_.exchange(false);
-      if (now >= due || wake) {
-        due = now + std::chrono::milliseconds(kPollMs);
-        const HWND window = target_.load();
-        const LPARAM detail = detail_.load();
-        if (!window) {
-          // Nothing to ask means nothing to draw: the pointer belongs to the
-          // game or to the desktop.
-          publish({true, false}, {});
-        } else {
-          const ThumbnailCursorAnswer answer = thumbnailAskCursor(window, detail, kTimeoutMs);
-          if (answer.answered) publish(answer, sampleShape());
-          else publish(answer, {}); // timeout: the host ignores it
+    for (;;) {
+      bool ask = false;
+      {
+        std::unique_lock<std::mutex> lock(waitMutex_);
+        for (;;) {
+          if (stop_.load()) return;
+          const auto now = std::chrono::steady_clock::now();
+          const long long sinceLast =
+              std::chrono::duration_cast<std::chrono::milliseconds>(now - lastAsk).count();
+          const bool dueReached = now >= due;
+          const long long untilDue = dueReached ? 0
+              : (std::max)(1LL, std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count());
+          const AskPlan plan = planAsk(sinceLast, untilDue, requested_.load());
+          if (plan.ask) {
+            requested_.store(false);
+            ask = true;
+            break;
+          }
+          const auto wakeAt = now + std::chrono::milliseconds(plan.waitMs);
+          const unsigned long long seenGeneration = requestGeneration_;
+          waitCv_.wait_until(lock, wakeAt, [&] {
+            return stop_.load() || requestGeneration_ != seenGeneration;
+          });
         }
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(kTickMs));
+      if (!ask) continue;
+      const auto now = std::chrono::steady_clock::now();
+      lastAsk = now;
+      due = now + std::chrono::milliseconds(kPollMs);
+      ++asks_;
+      const TargetSnapshot target = this->target();
+      if (!target.window) {
+        // Nothing to ask means nothing to draw: the pointer belongs to the
+        // game or to the desktop.
+        publish({true, false}, {}, false);
+      } else {
+        const ThumbnailCursorAnswer answer = thumbnailAskCursor(target.window, target.detail, kTimeoutMs);
+        if (answer.answered) {
+          const ThumbnailCursorSample sample = sampleShape();
+          const bool rehidden = rehideAfterAsk(answer, sample, blank_, permit_.load());
+          if (rehidden) ++reinstalls_;
+          publish(answer, sample, rehidden);
+        } else {
+          publish(answer, {}, false); // timeout: the host ignores it
+        }
+      }
     }
   }
  public:
+  struct AskPlan {
+    bool ask;
+    long long waitMs;
+  };
+  // Pure schedule for the notified worker wait: ask immediately when the
+  // 110 ms minimum interval has elapsed and either the 200 ms poll is due or a
+  // request is pending; otherwise wait at least 1 ms (never busy-spin).
+  static AskPlan planAsk(long long sinceLastAskMs, long long untilDueMs, bool requested) {
+    const long long minInterval = static_cast<long long>(kMinAskIntervalMs);
+    if (sinceLastAskMs >= minInterval && (untilDueMs <= 0 || requested))
+      return {true, 0};
+    long long waitMs;
+    if (requested) {
+      waitMs = minInterval - sinceLastAskMs;
+    } else {
+      const long long toInterval = (std::max)(0LL, minInterval - sinceLastAskMs);
+      waitMs = (std::max)(toInterval, untilDueMs);
+    }
+    return {false, (std::max)(1LL, waitMs)};
+  }
+  // Re-install the blank immediately after sampling, before publishing, only
+  // for a permitted frame whose answer wants a drawable shape. A non-owner
+  // worker thread's SetCursor does not change the global cursor; this rehide
+  // is defensive, and the owner-thread host tick re-assert is the mechanism
+  // that actually keeps the blank displayed.
+  static bool shouldRehide(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample, HCURSOR blank, bool permit) {
+    return answer.answered && answer.wantsPointer && permit && blank &&
+        sample.kind == ThumbnailShapeKind::Shape && sample.shape && sample.shape != blank;
+  }
+  static bool rehideAfterAsk(ThumbnailCursorAnswer answer, ThumbnailCursorSample sample, HCURSOR blank, bool permit) {
+    if (!shouldRehide(answer, sample, blank, permit)) return false;
+    SetCursor(blank);
+    return true;
+  }
   ThumbnailCursorAsker() = default;
   ThumbnailCursorAsker(const ThumbnailCursorAsker&) = delete;
   ThumbnailCursorAsker& operator=(const ThumbnailCursorAsker&) = delete;
   ~ThumbnailCursorAsker() { stop(); }
-  bool start(HCURSOR blank) {
+  bool start(HCURSOR blank, HCURSOR blankAlt = nullptr) {
     if (thread_.joinable()) return true;
     blank_ = blank;
-    stop_ = false;
-    requested_ = false;
+    blankAlt_ = blankAlt;
+    permit_ = false;
+    asks_ = 0;
+    reinstalls_ = 0;
+    {
+      std::lock_guard<std::mutex> lock(waitMutex_);
+      stop_ = false;
+      requested_ = false;
+      requestGeneration_ = 0;
+    }
+    {
+      std::lock_guard<std::mutex> lock(targetMutex_);
+      target_ = nullptr;
+      detail_ = 0;
+    }
     {
       std::lock_guard<std::mutex> lock(mutex_);
       published_ = {};
@@ -383,7 +742,11 @@ class ThumbnailCursorAsker {
     return thread_.joinable();
   }
   void stop() {
-    stop_ = true;
+    {
+      std::lock_guard<std::mutex> lock(waitMutex_);
+      stop_ = true;
+    }
+    waitCv_.notify_all();
     if (thread_.joinable()) thread_.join();
   }
   bool started() const { return thread_.joinable(); }
@@ -391,8 +754,27 @@ class ThumbnailCursorAsker {
     std::lock_guard<std::mutex> lock(mutex_);
     return workerId_;
   }
-  void setTarget(HWND window, LPARAM detail) { target_ = window; detail_ = detail; }
-  void requestAsk() { requested_ = true; }
+  void setPermit(bool permit) { permit_ = permit; }
+  bool permit() const { return permit_.load(); }
+  unsigned long long asks() const { return asks_.load(); }
+  unsigned long long reinstalls() const { return reinstalls_.load(); }
+  void setTarget(HWND window, LPARAM detail) {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    target_ = window;
+    detail_ = detail;
+  }
+  TargetSnapshot target() const {
+    std::lock_guard<std::mutex> lock(targetMutex_);
+    return {target_, detail_};
+  }
+  void requestAsk() {
+    {
+      std::lock_guard<std::mutex> lock(waitMutex_);
+      requested_ = true;
+      ++requestGeneration_;
+    }
+    waitCv_.notify_one();
+  }
   Observation latestObservation() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return published_;
@@ -400,7 +782,12 @@ class ThumbnailCursorAsker {
 };
 
 class ThumbnailGesture {
-  struct Slot { MouseEvent held{}; HWND previousDown{}; };
+  struct Slot {
+    MouseEvent held{};
+    HWND previousDown{};
+    LPARAM pressPoint{};
+    bool moved{};
+  };
   Slot slots_[std::size(kButtonMessages)]{};
  public:
   HWND recipient() const {
@@ -409,20 +796,40 @@ class ThumbnailGesture {
   }
   bool record(MouseEvent& event, bool wantsDouble) {
     const auto* edge = buttonEdge(event.message, event.wparam);
+    const LPARAM eventPoint = event.lparam;
     if (edge) {
       auto& slot = slots_[edge - kButtonMessages];
       if (event.message == edge->up) {
         if (slot.held.target != event.target) return false; // late up after reconciliation
+        // A stationary click uses the latched press point for its release too.
+        // If a move intervened this is a drag and the release event-time point
+        // stays. The dispatcher never re-maps an in-flight down or up.
+        if (!slot.moved) event.lparam = slot.pressPoint;
         slot.held = {};
+        slot.pressPoint = 0;
+        slot.moved = false;
       } else {
         if (event.message == edge->twice && (!wantsDouble || slot.previousDown != event.target))
           event.message = edge->down;
         slot.held = event;
+        slot.pressPoint = eventPoint;
+        slot.moved = false;
         slot.previousDown = event.target;
       }
     }
-    if (edge || event.message == WM_MOUSEMOVE)
-      for (auto& s : slots_) if (s.held.target == event.target) s.held.lparam = event.lparam;
+    if (edge || event.message == WM_MOUSEMOVE) {
+      for (auto& s : slots_) {
+        if (s.held.target != event.target) continue;
+        if (event.message == WM_MOUSEMOVE) {
+          s.held.lparam = event.lparam;
+          s.moved = true;
+        } else if (!edge || event.message != edge->up) {
+          s.held.lparam = eventPoint;
+        } else if (event.message == edge->up) {
+          s.held.lparam = eventPoint;
+        }
+      }
+    }
     return true;
   }
   template<class Emit>
@@ -434,6 +841,8 @@ class ThumbnailGesture {
       MouseEvent up = held;
       up.message = b.up; up.wparam = MAKEWPARAM(currentKeys, b.xbutton);
       held = {};
+      slots_[i].pressPoint = 0;
+      slots_[i].moved = false;
       emit(up); // original HWND/PID and last point in that recipient's client
     }
   }
@@ -457,6 +866,10 @@ class ThumbnailAsrRuntime {
   DXGI_OUTPUT_DESC output_{};
   unsigned long long revision_{};
   Clock::time_point nextOutputCheck_{};
+  Microsoft::WRL::ComPtr<IDXGIFactory1> dxgiFactory_;
+  std::vector<DISPLAYCONFIG_PATH_INFO> displayPaths_;
+  std::vector<DISPLAYCONFIG_MODE_INFO> displayModes_;
+  bool outputRecheck_{};
   Clock::time_point nextWarning_{};
   Clock::time_point nextHostAttempt_{};
   bool cleanupRetryPending_{};
@@ -466,7 +879,17 @@ class ThumbnailAsrRuntime {
   // Routing input and drawing a pointer are independent decisions: this flag is
   // the block's, and ThumbnailCursorFrame below is the game's answer.
   bool routing_{};
-  ThumbnailCursorFrame frame_{}, appliedFrame_{};
+  // One displayed frame drives the blank and the sprite in all three modes
+  // (Sprite, Hidden, VisibleFallback). The asker permit is true only while a
+  // blank is actually installed.
+  ThumbnailCursorDisplay display_;
+  bool blankPermitted_{};
+  HCURSOR blankAlt_{thumbnailBlankCursorAlt()};
+  ThumbnailArmSnapshot snapshot_;
+  ThumbnailHiddenDetector hiddenDetector_;
+  bool hiddenStable_{};
+  Clock::time_point nextHiddenSample_{};
+  static constexpr unsigned kHiddenPollMs = 50;
   // The OS pointer is warped into the game's client while the transform runs,
   // so the host must read it instead of re-mapping its own post-warp lParam.
   bool warpedPointer_{};
@@ -479,68 +902,126 @@ class ThumbnailAsrRuntime {
   ThumbnailCursorAsker cursorAsker_;
   unsigned long long appliedObservationRevision_{};
   HWND cursorAskTarget_{};
+  LPARAM cursorAskDetail_{MAKELPARAM(HTCLIENT, WM_MOUSEMOVE)};
+  bool cursorAskWarped_{};
+  ThumbnailCursorAskCache cursorAskCache_{};
+  Clock::time_point cursorAskComputedAt_{};
+  bool cursorAskCacheValid_{};
   HCURSOR arrow_{LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))};
   HCURSOR blank_{thumbnailBlankCursor()};
   RECT outputBounds_{};
   ThumbnailFill fill_{ThumbnailFill::Stretch};
   ThumbnailFill appliedFill_{ThumbnailFill::Stretch};
   static constexpr wchar_t className_[] = L"ArcPowerThumbnailAsrHostV1";
-  // Never answer WM_SETCURSOR without installing a cursor: a consumed message
-  // that sets nothing leaves the game's last shape (a wait cursor) stuck on
-  // screen while DefWindowProc never runs. This procedure never waits on the
-  // game: it requests a fresh observation from the worker and answers from the
-  // last frame that was actually applied, which the next tick refreshes.
+  // The host answers WM_SETCURSOR from the displayed frame that has actually
+  // been drawn and permitted, so a consumed message never leaves the game's
+  // last shape (a wait cursor) or the unset host busy ring stuck on screen.
+  // It never waits on the game and never asks per message: the asker polls and
+  // re-asks only on target/detail/recipient/foreground/mode changes, coalesced
+  // with a bounded rate.
   LRESULT setCursor(HWND h, UINT msg, LPARAM detail) {
     if (LOWORD(detail) != HTCLIENT) {
-      // Off the hit region the host no longer owns the pointer: give the arrow
-      // back and let DefWindowProc apply the class cursor.
-      releaseBlank();
+      // Native/release is only for the host not being under the pointer.
+      releaseHostCursorForStop();
       return DefWindowProcW(h, msg, reinterpret_cast<WPARAM>(h), detail);
     }
-    requestCursorAsk(detail);
-    applyHostCursor(appliedFrame_);
+    // No question is asked per WM_SETCURSOR. Re-assert the active mode from the
+    // displayed frame; never leave the host thread's unset busy-ring cursor
+    // (IDC_WAIT) showing, and never hide the cursor with SetCursor(nullptr).
+    if (display_.frame().blank() && blankPermitted_ && blank_) {
+      setHostCursor(blank_);
+    } else {
+      setHostCursor(visibleFallbackShape());
+    }
     return TRUE;
-  }
-  // Queue the question; the worker owns the bounded SendMessageTimeout. The
-  // target is the child under the physical hotspot, which is the child whose
-  // answer the system would act on without this host.
-  void requestCursorAsk(LPARAM detail) {
-    if (!cursorAsker_.started()) return;
-    cursorAsker_.setTarget(cursorTarget(true), detail);
-    cursorAsker_.requestAsk();
   }
   // The window whose handler decides the cursor for this position. While the
   // block owns the pointer the system would ask the child under the hotspot; a
-  // hotspot outside the mapped image has no recipient, which is the same answer
-  // as FALSE (release and restore). While the game owns the pointer the hotspot
-  // is in the game's own client, so mapping it through the image would query an
-  // unrelated child: ask the game's own window instead.
-  HWND cursorTarget(bool mapped) const {
-    if (mapped) return cursorRecipient();
+  // hotspot outside the mapped image has no recipient. While the game owns the
+  // pointer the hotspot is in the game's own client, so mapping it through the
+  // image would query an unrelated child: ask the game's own window instead.
+  HWND cursorTarget(bool mapped, const POINT* cursorPosition = nullptr) const {
+    if (mapped) {
+      POINT hotspot{};
+      if (cursorPosition) hotspot = *cursorPosition;
+      else if (!GetCursorPos(&hotspot)) return nullptr;
+      return cursorRecipient(hotspot);
+    }
     if (source_ && GetForegroundWindow() == source_ && windowBelongsToGame(source_, source_, pid_)) return source_;
     return nullptr;
   }
-  // The single place that installs the mask. A frame's blank always implies its
-  // sprite, so no path can hide the pointer while drawing nothing.
-  void applyHostCursor(const ThumbnailCursorFrame& frame) {
-    appliedFrame_ = frame;
-    if (thumbnailHostCursor(frame) == ThumbnailHostCursor::Blank && blank_) { SetCursor(blank_); return; }
-    releaseBlank();
+  void requestOutputRecheck() {
+    outputRecheck_ = true;
+    dxgiFactory_.Reset();
   }
-  // Only replace a cursor this host installed, or restore a missing one; never
-  // clobber a shape the game set afterwards. Answering TRUE with nothing set is
-  // exactly the stale-shape case this avoids.
-  void releaseBlank() {
-    const HCURSOR current = GetCursor();
-    if (current && current != blank_) return;
-    SetCursor(arrow_ ? arrow_ : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+  // Recomputes the asker target only when the cache key changed or the 50 ms
+  // fallback elapsed. The caller's already-read GetCursorPos is reused for the
+  // warped recipient mapping, so a recompute costs one pointer read, and a
+  // stationary tick skips the child/DPI/recipient chain entirely.
+  void refreshCursorAskTarget(const Clock::time_point now, bool force) {
+    POINT pointer{};
+    const bool pointerKnown = GetCursorPos(&pointer) != FALSE;
+    ThumbnailCursorAskCache current{};
+    current.pointer = pointer;
+    current.pointerKnown = pointerKnown;
+    current.hiddenStable = hiddenStable_;
+    current.gestureRecipient = gesture_.recipient();
+    current.foreground = GetForegroundWindow();
+    current.source = source_;
+    current.warped = warpedPointer_;
+    const long long elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - cursorAskComputedAt_).count();
+    if (!force && !thumbnailCursorAskTargetDue(current, cursorAskCache_, cursorAskCacheValid_, elapsed)) return;
+    const HWND target = pointerKnown ? cursorTarget(true, &pointer) : nullptr;
+    const LPARAM detail = MAKELPARAM(HTCLIENT, WM_MOUSEMOVE);
+    const bool changed = target != cursorAskTarget_ || detail != cursorAskDetail_ ||
+        warpedPointer_ != cursorAskWarped_ || !appliedObservationRevision_;
+    cursorAskTarget_ = target;
+    cursorAskDetail_ = detail;
+    cursorAskWarped_ = warpedPointer_;
+    cursorAskCache_ = current;
+    cursorAskCacheValid_ = true;
+    cursorAskComputedAt_ = now;
+    if (changed && cursorAsker_.started()) {
+      cursorAsker_.setTarget(target, detail);
+      cursorAsker_.requestAsk();
+    }
   }
-  static LRESULT CALLBACK windowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  HCURSOR visibleFallbackShape() const { return snapshot_.shape ? snapshot_.shape : arrow_; }
+  ThumbnailCursorSample filterHostSample(ThumbnailCursorSample sample) const {
+    return thumbnailHostSample(sample, blank_, blankAlt_, snapshot_.shape, snapshot_.source, arrow_);
+  }
+  void setHostCursor(HCURSOR desired) {
+    thumbnailApplyHostCursor(desired, blank_, blankAlt_, arrow_);
+  }
+  ThumbnailCursorRelease releaseHostCursorForStop() {
+    const HCURSOR restore = thumbnailSnapshotRestoreShape(snapshot_, arrow_);
+    return thumbnailReleaseHostCursor(blank_, blankAlt_, restore, arrow_, snapshot_.shape, snapshot_.source);
+  }
+  bool hiddenSignalRaw() const {
+    if (!source_) return false;
+    bool captureKnown = false, captureHeld = false;
+    const DWORD thread = GetWindowThreadProcessId(source_, nullptr);
+    if (thread) {
+      GUITHREADINFO info{sizeof(info)};
+      if (GetGUIThreadInfo(thread, &info)) {
+        captureKnown = true;
+        captureHeld = info.hwndCapture == source_;
+      }
+    }
+    RECT clip{};
+    const bool clipKnown = GetClipCursor(&clip) != FALSE;
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const RECT fullScreen{vx, vy, vx + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                          vy + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    return thumbnailHiddenSignal(captureKnown, captureHeld, clipKnown, clip, fullScreen);
+  }  static LRESULT CALLBACK windowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NCCREATE) SetWindowLongPtrW(h, GWLP_USERDATA,
         reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
     auto* self = reinterpret_cast<ThumbnailAsrRuntime*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     // The host services the enlarged pointer sprite's redraw with its own pump.
     if (cursorTransformRedraw(m)) return 0;
+    if (self && thumbnailOutputRecheckMessage(m)) self->requestOutputRecheck();
     if (m == WM_CLOSE) { ShowWindow(h, SW_HIDE); return 0; }
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (m == WM_SETCURSOR) return self ? self->setCursor(h, m, l) : DefWindowProcW(h, m, w, l);
@@ -569,24 +1050,27 @@ class ThumbnailAsrRuntime {
     SetThreadDpiAwarenessContext(previous);
     return converted ? target : nullptr;
   }
-  bool mappedEvent(POINT hotspot, UINT msg, WPARAM keys, MouseEvent& event) const {
+  bool mappedEvent(POINT hotspot, UINT msg, WPARAM keys, MouseEvent& event,
+      const POINT* warpedCursor = nullptr) const {
     if (!(source_ == GetForegroundWindow() && windowBelongsToGame(source_, source_, pid_))) return false;
     const auto read = [this](RECT& r) { return clientBounds(source_, r); };
     const auto resolve = [this](POINT c, POINT& p, bool wheel) { return resolveRecipient(c, p, wheel); };
     if (warpedPointer_) {
       // Same source of truth as the SCALE path: the physical pointer inside the
-      // game's client, never the host's post-warp lParam.
+      // game's client, never the host's post-warp lParam. A caller that already
+      // read GetCursorPos passes it in instead of taking a second read.
       POINT cursor{};
-      if (!GetCursorPos(&cursor) || !ScreenToClient(source_, &cursor)) return false;
+      if (warpedCursor) cursor = *warpedCursor;
+      else if (!GetCursorPos(&cursor)) return false;
+      if (!ScreenToClient(source_, &cursor)) return false;
       return thumbnailMouseEventAtClient(pointer_, cursor, source_, pid_, msg, keys, read, resolve, event);
     }
     return thumbnailMouseEvent(pointer_, hotspot, gesture_.recipient() != nullptr, source_, pid_, msg, keys,
         read, resolve, event);
   }
-  HWND cursorRecipient() const {
-    POINT hotspot{};
+  HWND cursorRecipient(const POINT& hotspot) const {
     MouseEvent mapped{};
-    return GetCursorPos(&hotspot) && mappedEvent(hotspot, WM_SETCURSOR, 0, mapped) ? mapped.target : nullptr;
+    return mappedEvent(hotspot, WM_SETCURSOR, 0, mapped, &hotspot) ? mapped.target : nullptr;
   }
   void reconcile(WPARAM keys) {
     gesture_.reconcile(keys, [](MouseEvent up) { g_mouseDispatcher.enqueue(up); });
@@ -614,37 +1098,34 @@ class ThumbnailAsrRuntime {
     return edge && edge->xbutton ? TRUE : 0;
   }
   bool syncPointerMode() {
-    // The question itself is asked on ThumbnailCursorAsker on a modest interval
-    // (so a menu closing with a still mouse is still noticed) and whenever the
-    // window procedure requests one. Here we only publish the current target and
-    // apply the newest observation, so this thread never waits on the game.
+    // The asker polls every 200 ms and asks again only when the target,
+    // detail, recipient, foreground or pointer mode changes; the worker waits
+    // on a notification until its next due/eligible time and coalesces
+    // requests with a bounded rate. This thread caches the ask target
+    // (recomputing on pointer/state change or the 50 ms fallback), publishes
+    // the current target snapshot and applies the newest observation.
     if (cursorAsker_.started()) {
-      const HWND target = cursorTarget(true);
-      if (target != cursorAskTarget_ || !appliedObservationRevision_) {
-        cursorAskTarget_ = target;
-        cursorAsker_.setTarget(target, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-        cursorAsker_.requestAsk();
-      }
+      refreshCursorAskTarget(Clock::now(), false);
       const ThumbnailCursorAsker::Observation observation = cursorAsker_.latestObservation();
       if (observation.revision && observation.revision != appliedObservationRevision_) {
         appliedObservationRevision_ = observation.revision;
-        cursor_.observe(observation.answer, observation.sample);
+        cursor_.observe(observation.answer, filterHostSample(observation.sample));
       }
     }
-    frame_ = cursor_.frame(blank_);
+    // Poll the hidden signal at most every 50 ms; two consecutive polls are
+    // required before the state changes (E33 gameplay capture/clip vs menu).
+    const auto now = Clock::now();
+    if (now >= nextHiddenSample_) {
+      nextHiddenSample_ = now + std::chrono::milliseconds(kHiddenPollMs);
+      const bool before = hiddenStable_;
+      hiddenStable_ = hiddenDetector_.observe(hiddenSignalRaw());
+      if (hiddenStable_ != before && cursorAsker_.started()) cursorAsker_.requestAsk();
+    }
     // Routing is the block's decision and the cursor frame is the game's. Being
     // here means the host exists over an eligible foreground window, so this is
     // the one state that must never carry the hit-test bit, whatever the game
     // answered about drawing a pointer.
     if (!routeInput(ThumbnailInputState::Active)) return false;
-    // A non-activating background host can lose a button-up outside its
-    // region. Retire that gesture instead of pinning future input to a child.
-    // The blank is still re-asserted: a game that re-sets its own shape must
-    // not leave it stuck over the enlargement.
-    if (!gesture_.recipient() && appliedFrame_.sprite == frame_.sprite) {
-      applyHostCursor(frame_);
-      return true;
-    }
     WPARAM pressed{};
     const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
     for (const auto& b : kButtonMessages) {
@@ -656,12 +1137,18 @@ class ThumbnailAsrRuntime {
     const WPARAM modifiers = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) ? MK_CONTROL : 0)
         | ((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? MK_SHIFT : 0);
     reconcile(pressed | modifiers);
-    // Never switch the drawn cursor between the two edges of a hardware click:
-    // keep the applied frame, which still pairs the blank with the sprite.
-    if (pressed) { applyHostCursor(appliedFrame_); return true; }
-    // Only the drawing changes here. A gesture that spans the change keeps its
-    // recipient and its held buttons: routing does not follow the sprite.
-    applyHostCursor(frame_);
+    // Latch the currently displayed frame and shape while any physical button
+    // or gesture is held; authority keeps observing but cannot change the
+    // display until release, when the newest authority frame is applied in
+    // this tick. The host installs the blank only after the sprite is drawn.
+    const bool hold = pressed != 0 || gesture_.recipient() != nullptr;
+    HCURSOR authorityShape{};
+    const ThumbnailCursorFrame authorityFrame = cursor_.frame(snapshot_.shape, hiddenStable_, authorityShape);
+    display_.update(authorityFrame, authorityShape, hold);
+    if (!display_.frame().blank()) {
+      blankPermitted_ = false;
+      cursorAsker_.setPermit(false);
+    }
     return true;
   }
   // Applies the routing decision and remembers it for the message gate. The only
@@ -677,15 +1164,28 @@ class ThumbnailAsrRuntime {
     if (now >= nextWarning_) { warning(message); nextWarning_ = now + std::chrono::seconds(5); }
   }
   bool destroyHost() {
+    cursorAsker_.setPermit(false);
+    blankPermitted_ = false;
     // Stop asking before the target state is torn down; the worker may be in a
     // bounded SendMessageTimeout, so this waits at most that timeout.
     cursorAsker_.stop();
     appliedObservationRevision_ = 0;
     cursorAskTarget_ = nullptr;
-    // Restore the arrow before the host stops being the window under the
-    // pointer; otherwise our blank would outlive the block.
-    releaseBlank();
-    cursor_.clear(); warpedPointer_ = false; frame_ = appliedFrame_ = {};
+    cursorAskDetail_ = MAKELPARAM(HTCLIENT, WM_MOUSEMOVE);
+    cursorAskWarped_ = false;
+    cursorAskCache_ = {};
+    cursorAskComputedAt_ = {};
+    cursorAskCacheValid_ = false;
+    outputRecheck_ = false;
+    // Drop the cached DXGI factory with the host so topology/rotation/resolution
+    // or adapter changes while the host is absent get a fresh enumeration.
+    dxgiFactory_.Reset();
+    // Restore the captured cursor (source, then owned snapshot, then explicit
+    // arrow) BEFORE freeing snapshot handles; never overwrite a game-set
+    // unrelated shape and never call SetCursor(nullptr).
+    thumbnailReleaseArmSnapshot(snapshot_, blank_, blankAlt_, arrow_);
+    cursor_.clear(); warpedPointer_ = false; display_ = {};
+    hiddenDetector_.reset(); hiddenStable_ = false; nextHiddenSample_ = {};
     if (host_) {
       // The block is stopping: this is the only inactive state in which the
       // hit-test bit is set, and the host is hidden and destroyed immediately
@@ -708,6 +1208,7 @@ class ThumbnailAsrRuntime {
   }
   void clearTarget() {
     const bool cleaned=destroyHost(); source_ = nullptr; monitor_ = nullptr; window_ = {}; client_ = {};
+    dxgiFactory_.Reset();
     ZeroMemory(&adapter_, sizeof(adapter_)); ZeroMemory(&output_, sizeof(output_));
   }
   void resetCommand() { clearTarget(); if(process_) { CloseHandle(process_); process_=nullptr; } pid_=0; associatedSource_=nullptr; expectedCreation_=0; }
@@ -750,8 +1251,12 @@ class ThumbnailAsrRuntime {
     return true;
   }
   bool outputFor(HMONITOR mon, DXGI_OUTPUT_DESC& od, DXGI_ADAPTER_DESC1& ad) {
-    Microsoft::WRL::ComPtr<IDXGIFactory1> f;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
+    const bool isCurrent = dxgiFactory_ && dxgiFactory_->IsCurrent() != FALSE;
+    if (thumbnailCachedFactoryNeedsRecreate(dxgiFactory_ != nullptr, isCurrent)) {
+      dxgiFactory_.Reset();
+      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgiFactory_)))) return false;
+    }
+    IDXGIFactory1* f = dxgiFactory_.Get();
     for (UINT ai=0;;++ai) {
       Microsoft::WRL::ComPtr<IDXGIAdapter1> a; HRESULT hr=f->EnumAdapters1(ai,&a); if(hr==DXGI_ERROR_NOT_FOUND) break; if(FAILED(hr)) return false;
       DXGI_ADAPTER_DESC1 d{}; if(FAILED(a->GetDesc1(&d))) return false; if(d.VendorId!=0x8086) continue;
@@ -768,12 +1273,13 @@ class ThumbnailAsrRuntime {
     if(!outputFor(monitor_,od,ad) || ad.AdapterLuid.HighPart!=adapter_.AdapterLuid.HighPart || ad.AdapterLuid.LowPart!=adapter_.AdapterLuid.LowPart ||
        _wcsicmp(od.DeviceName,output_.DeviceName)!=0 || od.Rotation!=output_.Rotation || !EqualRect(&od.DesktopCoordinates,&output_.DesktopCoordinates)) return false;
     UINT32 pc{},mc{}; if(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&pc,&mc)!=ERROR_SUCCESS || !pc) return false;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pc); std::vector<DISPLAYCONFIG_MODE_INFO> modes(mc);
-    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&pc,paths.data(),&mc,modes.data(),nullptr)!=ERROR_SUCCESS) return false;
+    if(displayPaths_.size()<pc) displayPaths_.resize(pc);
+    if(displayModes_.size()<mc) displayModes_.resize(mc);
+    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&pc,displayPaths_.data(),&mc,displayModes_.data(),nullptr)!=ERROR_SUCCESS) return false;
     for(UINT32 i=0;i<pc;i++) {
-      auto& t=paths[i].targetInfo;
+      auto& t=displayPaths_[i].targetInfo;
       if(t.adapterId.HighPart!=ad.AdapterLuid.HighPart || t.adapterId.LowPart!=ad.AdapterLuid.LowPart) continue;
-      DISPLAYCONFIG_SOURCE_DEVICE_NAME n{}; n.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME; n.header.size=sizeof(n); n.header.adapterId=paths[i].sourceInfo.adapterId; n.header.id=paths[i].sourceInfo.id;
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME n{}; n.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME; n.header.size=sizeof(n); n.header.adapterId=displayPaths_[i].sourceInfo.adapterId; n.header.id=displayPaths_[i].sourceInfo.id;
       if(DisplayConfigGetDeviceInfo(&n.header)!=ERROR_SUCCESS) return false;
       if(_wcsicmp(n.viewGdiDeviceName,od.DeviceName)!=0) continue;
       DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO c{}; c.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO; c.header.size=sizeof(c); c.header.adapterId=t.adapterId; c.header.id=t.id;
@@ -786,6 +1292,13 @@ class ThumbnailAsrRuntime {
     WNDCLASSEXW wc = hostClass();
     if(!RegisterClassExW(&wc)) { if(GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return false; }
     classRegistered_=true;
+    // Arm snapshot BEFORE the host window exists: GetCursorInfo sees the
+    // game/desktop cursor, not a host cursor. Visible+copyable supplies the
+    // shape; hidden/no-handle/copy failure falls back to explicit IDC_ARROW.
+    thumbnailDestroyArmSnapshot(snapshot_);
+    snapshot_ = thumbnailCaptureArmSnapshot(blank_, arrow_);
+    cursor_.clear(); display_ = {};
+    hiddenDetector_.reset(); hiddenStable_ = false; nextHiddenSample_ = Clock::now();
     // No WS_EX_TRANSPARENT: this window's whole purpose is to be the window
     // under the pointer and map what it receives.
     host_=CreateWindowExW(hostBaseExStyle(),className_,L"",WS_POPUP,mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.right-mi.rcMonitor.left,mi.rcMonitor.bottom-mi.rcMonitor.top,nullptr,nullptr,wc.hInstance,this);
@@ -796,6 +1309,8 @@ class ThumbnailAsrRuntime {
     // decides the sprite, never the hit test.
     if(!routeInput(ThumbnailInputState::Active)) return false;
     if(!SetWindowPos(host_,HWND_TOPMOST,mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.right-mi.rcMonitor.left,mi.rcMonitor.bottom-mi.rcMonitor.top,SWP_NOACTIVATE|SWP_SHOWWINDOW) || GetForegroundWindow()!=source) return false;
+    // Guarantee no host busy-ring (IDC_WAIT) before the first decision.
+    setHostCursor(visibleFallbackShape());
     HRESULT hr=DwmRegisterThumbnail(host_,source,&thumbnail_); if(FAILED(hr)||!thumbnail_) return false;
     SIZE sz{}; if(FAILED(DwmQueryThumbnailSourceSize(thumbnail_,&sz)) || sz.cx<=0 || sz.cy<=0) return false;
     // One geometry: DWM's destination, the host's input region, the message map
@@ -804,14 +1319,19 @@ class ThumbnailAsrRuntime {
     appliedFill_ = fill_;
     // The game question runs on a worker from the first frame; the host thread
     // never blocks on it. Ask immediately instead of waiting for the first poll.
-    cursorAsker_.start(blank_);
-    cursorAskTarget_ = cursorTarget(true);
-    cursorAsker_.setTarget(cursorAskTarget_, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-    cursorAsker_.requestAsk();
+    cursorAsker_.start(blank_, blankAlt_);
+    cursorAsker_.setPermit(false);
+    cursorAskCache_ = {};
+    cursorAskComputedAt_ = {};
+    cursorAskCacheValid_ = false;
+    cursorAskTarget_ = nullptr;
+    cursorAskDetail_ = MAKELPARAM(HTCLIENT, WM_MOUSEMOVE);
+    cursorAskWarped_ = false;
+    refreshCursorAskTarget(Clock::now(), true);
     outputBounds_ = mi.rcMonitor;
     RECT destination = pointer_.image;
     OffsetRect(&destination, -mi.rcMonitor.left, -mi.rcMonitor.top);
-    RECT region = pointer_.hitRegion();
+    RECT region = pointer_.asrHostRegion(client);
     OffsetRect(&region, -mi.rcMonitor.left, -mi.rcMonitor.top);
     HRGN hit = CreateRectRgnIndirect(&region);
     if (!hit) return false;
@@ -858,10 +1378,38 @@ class ThumbnailAsrRuntime {
   const ThumbnailPointerMap& map() const { return pointer_; }
   RECT clientRect() const { return client_; }
   // The sprite is the game's decision and the only thing it decides: routing is
-  // the block's state and never reads this.
-  bool sprite() const { return frame_.sprite; }
-  HCURSOR gameCursor() const { return cursor_.shape(); }
+  // the block's state and never reads this. Both read the single displayed
+  // frame and its latched shape so blank and sprite always agree.
+  bool sprite() const { return display_.frame().sprite; }
+  HCURSOR gameCursor() const { return display_.shape(); }
   void setWarpedPointer(bool warped) { warpedPointer_ = warped; }
+  // Apply the displayed host cursor after the sprite has been drawn. Sprite
+  // installs the blank only after a successful draw; Hidden installs only the
+  // blank; VisibleFallback shows the snapshot/explicit arrow (never nullptr).
+  // Called every tick, so the correct cursor is re-asserted each tick.
+  void applyDrawnCursor() {
+    const ThumbnailHostCommit commit = thumbnailHostCommit(display_.frame(), display_.shape(), blank_, true);
+    if (commit.installBlank && blank_) {
+      setHostCursor(blank_);
+      blankPermitted_ = commit.permit;
+      cursorAsker_.setPermit(commit.permit);
+      return;
+    }
+    blankPermitted_ = false;
+    cursorAsker_.setPermit(false);
+    setHostCursor(visibleFallbackShape());
+  }
+  // Sprite conversion/draw failures are non-fatal after routing is armed: show
+  // the visible fallback (no sprite, no blank, snapshot/explicit arrow), keep
+  // warp/routing, and log at a bounded rate. Never reset the block or stop the
+  // transform for a draw error.
+  void spriteDrawFailed() {
+    display_.downgrade();
+    blankPermitted_ = false;
+    cursorAsker_.setPermit(false);
+    setHostCursor(visibleFallbackShape());
+    warn("scaled cursor sprite could not be drawn; keeping input routing without the enlarged cursor");
+  }
   void setFillMode(ThumbnailFill fill) { fill_ = fill; }
   bool tick(DWORD pid, unsigned long long revision, unsigned long long expectedCreation) {
     if(revision!=revision_) { resetCommand(); revision_=revision; expectedCreation_=expectedCreation; invalidRevision_=false; }
@@ -900,10 +1448,15 @@ class ThumbnailAsrRuntime {
       source_=source; monitor_=mon; window_=wr; client_=cr;
       if(!outputFor(mon,output_,adapter_) || !outputEligible()) { clearTarget(); nextHostAttempt_=Clock::now()+std::chrono::milliseconds(500); warn("ASR requires an attached Intel SDR output"); return false; }
       if(!makeHost(source,mon,cr)) { destroyHost(); nextHostAttempt_=Clock::now()+std::chrono::milliseconds(500); warn("ASR DWM thumbnail setup failed"); return false; }
-      nextOutputCheck_=Clock::now()+std::chrono::milliseconds(250);
-    } else if(Clock::now()>=nextOutputCheck_) {
-      nextOutputCheck_=Clock::now()+std::chrono::milliseconds(250);
-      if(!outputEligible()) { clearTarget(); nextHostAttempt_=Clock::now()+std::chrono::milliseconds(500); warn("ASR output eligibility changed"); return false; }
+      outputRecheck_=false;
+      nextOutputCheck_=Clock::now()+std::chrono::milliseconds(kThumbnailOutputCheckMs);
+    } else {
+      const auto outputNow=Clock::now();
+      if(outputRecheck_ || outputNow>=nextOutputCheck_) {
+        outputRecheck_=false;
+        nextOutputCheck_=outputNow+std::chrono::milliseconds(kThumbnailOutputCheckMs);
+        if(!outputEligible()) { clearTarget(); nextHostAttempt_=Clock::now()+std::chrono::milliseconds(500); warn("ASR output eligibility changed"); return false; }
+      }
     }
     if(GetForegroundWindow()!=source || !IsWindowVisible(host_) || IsIconic(host_)) { clearTarget(); return false; }
     if (!syncPointerMode()) { clearTarget(); warn("ASR pointer setup failed"); return false; }

@@ -31,12 +31,10 @@ pub const GLOBAL_SETTINGS_CHANNEL: &str = "postprocess-global-settings:updated";
 pub const DEFAULT_SCALE_HOTKEY: &str = "Alt+F10";
 pub const WINDOW_SELECT_SECONDS: u64 = 5;
 pub const IDLE_SCALE_COMMAND: &str = "SCALE 0 0 0 0";
-// B5: the pause is a BUILD statement, not a per-system claim. RuntimeOptions
-// ::production carries the safety stop - the overlay presented a second
-// composition surface over the game and produced erratic frame pacing - so the
-// pause copy must describe the BUILD, never the user's system. A diagnostic
-// build may open one gate; the sentences below stay effect-scoped so the other
-// effect still tells the truth.
+// B5: the pause copy is a BUILD statement, not a per-system claim. Production
+// opens both capture gates for all users; an explicitly closed build keeps a
+// gate off, so these sentences stay effect-scoped and must never describe the
+// user's system.
 pub const SHARPENING_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Scale is unavailable.";
 pub const ASR_PAUSED_REASON: &str = "Screen capture isn't included in this build, so Arc Super Resolution is unavailable.";
 pub const TURN_ON_FIRST: &str = "Turn on Arc Image Sharpening or Arc Super Resolution before pressing Scale.";
@@ -44,11 +42,12 @@ pub const NO_GAME_SELECTED: &str = "No game window was selected. Focus a game fi
 pub const HELPER_MISSING: &str = "The included screen sharpening helper is missing or damaged.";
 pub const HELPER_NOT_READY: &str = "The window-processing helper is not ready.";
 pub const HELPER_READY_TIMEOUT: &str = "Screen sharpening helper did not become ready.";
+const RTSS_HELPER_BLOCKED_PREFIX: &str = "RTSS is blocking the screen sharpening helper: ";
 
 // Same pins as sharpening-screen.js.
-const HELPER_SHA256: &str = "898FFC011B9BCB8FE0234FF03807EB57318EA01BE140DFBB0E0B21C01BDD96DD";
+const HELPER_SHA256: &str = "62ACAB4B3889D2CC4AE0D658802968295EC03FCAC53019DC0AF5E08DB781A0AC";
 const FSR_ASSETS: [(&str, &str); 3] = [
-    ("ArcPower.Fsr1.hlsl", "57E00E580F8AD852F1AAD9FC471842BB5586898CD1DD69058A9FB8AF7FB4EC07"),
+    ("ArcPower.Fsr1.hlsl", "7A8B85A272B3A773903D44E2ABADF549B58DFCF1083584855E5AD7925AFCCCA4"),
     ("ffx_a.h", "F60E2722FCD13989523B9164D776AB382B3692791767F3BF8BB19967F763F3FB"),
     ("ffx_fsr1.h", "93C3922362EA7FC99CBCC698CA30C98DE4F8C246D1FBB0B09E015DDEF38CE3A5"),
 ];
@@ -71,6 +70,7 @@ const REPAIR_SUFFIX: &str = "Repair the settings file before changing screen pos
 
 pub type EmitHook = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type ReloadHook = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+pub type RtssCompatibilityHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Debug, Default)]
 pub struct IdentityGuard {
@@ -83,6 +83,7 @@ pub struct IdentityGuard {
 struct RuntimeHooks {
     emit: EmitHook,
     identity: IdentityGuard,
+    rtss_compatibility: RtssCompatibilityHook,
 }
 
 static HOOKS: OnceLock<RuntimeHooks> = OnceLock::new();
@@ -177,12 +178,25 @@ pub fn advanced_hotkey_registered(accelerator: &str) -> bool {
 }
 
 /// Install the main-window-only event sink, the process identities the
-/// foreground gate must exclude, and the host-shortcut reload trigger. Called
-/// once by the native host at startup.
-pub fn set_runtime_hooks(emit: EmitHook, identity: IdentityGuard, reload: ReloadHook) -> Result<(), String> {
+/// foreground gate must exclude, the host-shortcut reload trigger, and the
+/// RTSS compatibility guard used before every new helper spawn. Called once by
+/// the native host at startup.
+pub fn set_runtime_hooks(emit: EmitHook, identity: IdentityGuard, reload: ReloadHook,
+    rtss_compatibility: RtssCompatibilityHook) -> Result<(), String> {
     RELOAD_HOOK.set(reload).map_err(|_| "Screen post-processing reload hook is already set")?;
-    HOOKS.set(RuntimeHooks { emit, identity })
+    HOOKS.set(RuntimeHooks { emit, identity, rtss_compatibility })
         .map_err(|_| "Screen post-processing hooks are already set".into())
+}
+
+fn rtss_compatibility_from_hooks(hooks: Option<&RuntimeHooks>) -> Result<(), String> {
+    let Some(hooks) = hooks else {
+        return Err("RTSS sharpening compatibility guard is not configured".into());
+    };
+    (hooks.rtss_compatibility)()
+}
+
+fn runtime_rtss_compatibility() -> Result<(), String> {
+    rtss_compatibility_from_hooks(HOOKS.get())
 }
 
 fn runtime_emit(channel: &str, payload: Value) {
@@ -932,21 +946,11 @@ impl RuntimeOptions {
         Self {
             dir: dir.to_path_buf(),
             helper_path: resolve_helper_path(),
-            // Safety stop (docs/sharpening-rtss-followup-2026-10-20.md): the
-            // capture-overlay presents an opaque composition surface over the
-            // game, which changes its composition/VRR/frame-pacing path and
-            // produced erratic frame times. The helper must not launch until a
-            // non-intrusive (no second presentation) path exists.
-            //
-            // RELEASE DEFAULT: both providers are closed; the capture overlay
-            // and ASR are unreachable.
-            //
-            // TEST BUILD ONLY: this tree is an evaluation build and opens both
-            // gates so the cursor fixes can be exercised end to end. A release
-            // build MUST restore both to `false` before shipping; the inverted
-            // invariant test
-            // `test_build_opens_both_providers_and_release_keeps_them_closed`
-            // pins the closed release shape.
+            // Both screen effects are open for all users in production. The
+            // helper still launches only after an explicit Scale selection
+            // enables an effect, and every new helper spawn first verifies the
+            // RTSS compatibility profile (FramerateLimit=0) through the single
+            // RTSS profile writer so RTSS cannot throttle the helper.
             allow_capture_overlay: true,
             allow_asr_capture: true,
             ready_timeout: Duration::from_secs(5),
@@ -963,6 +967,7 @@ pub struct Seams {
     pub foreground: Arc<dyn ForegroundSource>,
     pub registration: Arc<dyn HotkeyRegistration>,
     pub integrity: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    pub rtss_compatibility: RtssCompatibilityHook,
     pub emit: Option<EmitHook>,
 }
 
@@ -973,6 +978,7 @@ impl Seams {
             foreground: Arc::new(Win32Foreground { guard: options.identity.clone() }),
             registration: Arc::new(HostShellRegistration),
             integrity: Arc::new(helper_integrity),
+            rtss_compatibility: Arc::new(|| runtime_rtss_compatibility()),
             emit: None,
         }
     }
@@ -1289,6 +1295,13 @@ impl SharpeningRuntime {
         };
         if !(self.seams.integrity)(&path) {
             self.set_reason_and_publish(HELPER_MISSING);
+            return false;
+        }
+        // Every new helper spawn is blocked unless the single RTSS profile
+        // writer verifies the sharpening compatibility profile. This runs
+        // outside the runtime lock and is never repeated for helper reuse.
+        if let Err(error) = (self.seams.rtss_compatibility)() {
+            self.set_reason_and_publish(&format!("{RTSS_HELPER_BLOCKED_PREFIX}{error}"));
             return false;
         }
         self.set_reason_and_publish_clear();
@@ -2109,6 +2122,28 @@ mod tests {
         }
     }
 
+    fn rtss_guard_ok() -> RtssCompatibilityHook { Arc::new(|| Ok(())) }
+
+    struct FakeRtssGuard {
+        outcome: Mutex<Result<(), String>>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeRtssGuard {
+        fn new() -> Self {
+            Self { outcome: Mutex::new(Ok(())), calls: AtomicUsize::new(0) }
+        }
+        fn set(&self, outcome: Result<(), String>) { *self.outcome.lock().unwrap() = outcome; }
+        fn calls(&self) -> usize { self.calls.load(Ordering::SeqCst) }
+        fn hook(self: &Arc<Self>) -> RtssCompatibilityHook {
+            let guard = self.clone();
+            Arc::new(move || {
+                guard.calls.fetch_add(1, Ordering::SeqCst);
+                guard.outcome.lock().unwrap().clone()
+            })
+        }
+    }
+
     struct Fixture {
         dir: PathBuf,
         runtime: Arc<SharpeningRuntime>,
@@ -2117,6 +2152,7 @@ mod tests {
         spawner: Arc<FakeSpawner>,
         foreground: Arc<FakeForeground>,
         registration: Arc<FakeRegistration>,
+        rtss: Arc<FakeRtssGuard>,
     }
 
     impl Fixture {
@@ -2124,8 +2160,9 @@ mod tests {
         fn custom(saved: Option<Value>, plans: Vec<FakePlan>, countdown_ms: u64, kill_ms: u64, integrity: bool) -> Self {
             Self::build(saved, plans, countdown_ms, kill_ms, integrity, true, true)
         }
-        /// A runtime whose capture gates are chosen explicitly: the real span
-        /// of production shapes (both paused today, ASR-only after the flip).
+        /// A runtime whose capture gates are chosen explicitly: production
+        /// opens both, while tests exercise the explicit closed and split shapes
+        /// for pause handling.
         fn build(saved: Option<Value>, plans: Vec<FakePlan>, countdown_ms: u64, kill_ms: u64, integrity: bool,
                  allow_capture_overlay: bool, allow_asr_capture: bool) -> Self {
             let dir = std::env::temp_dir().join(format!("arc-postprocess-test-{:032x}", rand::random::<u128>()));
@@ -2137,12 +2174,14 @@ mod tests {
             let spawner = Arc::new(FakeSpawner::new(plans));
             let foreground = Arc::new(FakeForeground::new());
             let registration = Arc::new(FakeRegistration::new(true));
+            let rtss = Arc::new(FakeRtssGuard::new());
             let emit_events = events.clone();
             let seams = Seams {
                 spawner: spawner.clone(),
                 foreground: foreground.clone(),
                 registration: registration.clone(),
                 integrity: Arc::new(move |_path: &Path| integrity),
+                rtss_compatibility: rtss.hook(),
                 emit: Some(Arc::new(move |channel: &str, payload: Value| {
                     emit_events.lock().unwrap().push((channel.to_owned(), payload));
                 })),
@@ -2160,7 +2199,7 @@ mod tests {
             };
             let runtime = SharpeningRuntime::new(options, seams);
             let store = NativeStore::new(dir.clone(), "advanced").unwrap();
-            Self { dir, runtime, store, events, spawner, foreground, registration }
+            Self { dir, runtime, store, events, spawner, foreground, registration, rtss }
         }
         fn events(&self, channel: &str) -> Vec<Value> {
             self.events.lock().unwrap().iter().filter(|(name, _)| name == channel)
@@ -2459,6 +2498,67 @@ mod tests {
     }
 
     #[test]
+    fn rtss_guard_runs_before_every_new_helper_spawn_and_reuse_skips_it() {
+        let fixture = Fixture::new();
+        fixture.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        fixture.runtime.select_foreground_window().unwrap();
+        assert_eq!(fixture.spawner.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.rtss.calls(), 1);
+
+        // Existing helper reuse never respawns or re-runs the launch guard.
+        fixture.runtime.select_foreground_window().unwrap();
+        assert_eq!(fixture.spawner.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.rtss.calls(), 1);
+
+        // A fresh spawn after stopping the helper runs the guard again.
+        fixture.runtime.stop_window();
+        fixture.runtime.select_foreground_window().unwrap();
+        assert_eq!(fixture.spawner.spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.rtss.calls(), 2);
+        fixture.runtime.stop_window();
+    }
+
+    #[test]
+    fn rtss_guard_block_prevents_spawn_and_surfaces_actionable_reason() {
+        let blocked = "RTSS profile ArcPower.ScreenSharpen.exe already exists with a nonzero or unreadable frame limit; it was left unchanged";
+        let fixture = Fixture::new();
+        fixture.rtss.set(Err(blocked.into()));
+        fixture.runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        let error = fixture.runtime.select_foreground_window().unwrap_err();
+        let expected = format!("{RTSS_HELPER_BLOCKED_PREFIX}{blocked}");
+        assert_eq!(error, expected);
+        assert_eq!(fixture.rtss.calls(), 1);
+        assert_eq!(fixture.spawner.spawns.load(Ordering::SeqCst), 0);
+        let global = fixture.runtime.global_state();
+        assert_eq!(global["reason"], json!(expected));
+        assert_eq!(global["selection"]["phase"], json!("idle"));
+
+        let asr = Fixture::new();
+        asr.rtss.set(Err("RTSS profile API is unavailable".into()));
+        asr.runtime.set_asr(AsrValue { enabled: true }).unwrap();
+        let error = asr.runtime.select_foreground_window().unwrap_err();
+        assert_eq!(error, "RTSS is blocking the screen sharpening helper: RTSS profile API is unavailable");
+        assert_eq!(asr.rtss.calls(), 1);
+        assert_eq!(asr.spawner.spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(asr.runtime.asr_state()["reason"], json!(error));
+    }
+
+    #[test]
+    fn missing_production_rtss_hook_blocks_helper_launch() {
+        assert_eq!(rtss_compatibility_from_hooks(None).unwrap_err(),
+            "RTSS sharpening compatibility guard is not configured");
+        let (dir, runtime, spawner, _) =
+            production_seams_with_rtss(None, Arc::new(|| rtss_compatibility_from_hooks(None)));
+        runtime.set_global(SharpeningValue { enabled: true, percentage: 50 }).unwrap();
+        let error = runtime.select_foreground_window().unwrap_err();
+        assert_eq!(error,
+            "RTSS is blocking the screen sharpening helper: RTSS sharpening compatibility guard is not configured");
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(runtime.global_state()["reason"], json!(error));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stderr_reason_and_fatal_shutdown_are_published() {
         let fixture = Fixture::custom(None, vec![FakePlan {
             stdout: "READY screen-sharpen-v1\n".into(),
@@ -2676,6 +2776,7 @@ mod tests {
             foreground: Arc::new(FakeForeground::new()),
             registration: Arc::new(FakeRegistration::new(true)),
             integrity: Arc::new(|_: &Path| true),
+            rtss_compatibility: rtss_guard_ok(),
             emit: Some(Arc::new(move |channel: &str, payload: Value| {
                 emit_events.lock().unwrap().push((channel.to_owned(), payload));
             })),
@@ -2701,10 +2802,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// B5: a capture-gated runtime with observable seams - the shape every
-    /// RELEASE install boots with (RuntimeOptions::production hardcodes both
-    /// capture flags off in a release build). The open test build is asserted
-    /// separately by `test_build_opens_both_providers_and_release_keeps_them_closed`.
+    /// B5: an explicitly closed-gate runtime with observable seams. Production
+    /// opens both gates for all users; the production-gate test pins that
+    /// separately, while this fixture exercises closed-build pause handling.
     fn capture_gated_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>, Arc<Mutex<Vec<(String, Value)>>>) {
         let dir = std::env::temp_dir().join(format!("arc-postprocess-gated-{:032x}", rand::random::<u128>()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2717,6 +2817,7 @@ mod tests {
             foreground: foreground.clone(),
             registration: Arc::new(FakeRegistration::new(true)),
             integrity: Arc::new(|_: &Path| true),
+            rtss_compatibility: rtss_guard_ok(),
             emit: Some(Arc::new(move |channel: &str, payload: Value| {
                 emit_events.lock().unwrap().push((channel.to_owned(), payload));
             })),
@@ -2740,12 +2841,11 @@ mod tests {
         (dir, runtime)
     }
 
-    // B5: the pause is a BUILD statement, not a per-system claim. The release
-    // default keeps both capture flags false in RuntimeOptions::production for
-    // EVERY machine (the safety stop in
-    // docs/sharpening-rtss-followup-2026-10-20.md), so the old "capture is
-    // unavailable on this system." copy slandered every user's hardware on
-    // every native install.
+    // B5: the pause copy is a BUILD statement, not a per-system claim.
+    // RuntimeOptions::production opens both capture flags for every machine;
+    // an explicitly closed build keeps a gate off, so the old "capture is
+    // unavailable on this system." copy must never describe the user's
+    // hardware.
     #[test]
     fn pause_copy_never_blames_the_users_system() {
         assert_eq!(SHARPENING_PAUSED_REASON,
@@ -2758,7 +2858,8 @@ mod tests {
     /// short timeouts, so the shipped gate values are what the test exercises.
     /// `gates` overrides the two capture flags: `None` keeps whatever the
     /// build itself ships, `Some((overlay, asr))` pins an explicit shape.
-    fn production_seams_with(gates: Option<(bool, bool)>) -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+    fn production_seams_with_rtss(gates: Option<(bool, bool)>, rtss_compatibility: RtssCompatibilityHook)
+        -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
         let dir = std::env::temp_dir().join(format!("arc-postprocess-production-{:032x}", rand::random::<u128>()));
         std::fs::create_dir_all(&dir).unwrap();
         let spawner = Arc::new(FakeSpawner::new(Vec::new()));
@@ -2780,44 +2881,49 @@ mod tests {
             foreground: foreground.clone(),
             registration: Arc::new(FakeRegistration::new(true)),
             integrity: Arc::new(|_: &Path| true),
+            rtss_compatibility,
             emit: None,
         };
         (dir, SharpeningRuntime::new(options, seams), spawner, foreground)
     }
 
-    /// The shipped production values, unchanged.
+    fn production_seams_with(gates: Option<(bool, bool)>) -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+        production_seams_with_rtss(gates, rtss_guard_ok())
+    }
+
+    /// The production values, unchanged.
     fn production_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
         production_seams_with(None)
     }
 
-    /// A release-shaped runtime: the same production values with both capture
-    /// gates closed, the shape every shipped install boots with.
-    fn release_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
+    /// An explicitly closed-gate shape built from the same production code
+    /// with both capture flags overridden off (production itself opens both).
+    fn closed_gate_seams() -> (PathBuf, Arc<SharpeningRuntime>, Arc<FakeSpawner>, Arc<FakeForeground>) {
         production_seams_with(Some((false, false)))
     }
 
-    // TEST BUILD ONLY: this evaluation tree opens both capture providers so the
-    // cursor fixes can be exercised end to end. The release shape must keep both
-    // closed, and restoring the two flags to `false` is the whole release change.
+    // Production opens both capture providers for all users. The same code with
+    // both flags explicitly false keeps the closed shape and rejects every
+    // activation, so the pause path remains honest when a build closes a gate.
     #[test]
-    fn test_build_opens_both_providers_and_release_keeps_them_closed() {
+    fn production_opens_both_providers_and_explicit_closed_flags_stay_closed() {
         let dir = std::env::temp_dir().join("arc-postprocess-production-gates");
         let options = RuntimeOptions::production(&dir);
-        assert!(options.allow_capture_overlay, "a test build opens the capture overlay");
-        assert!(options.allow_asr_capture, "a test build opens ASR");
+        assert!(options.allow_capture_overlay, "production opens the capture overlay");
+        assert!(options.allow_asr_capture, "production opens ASR");
 
         let (dir, runtime, spawner, _) = production_seams();
         let global = runtime.global_state();
         assert_eq!(global["capturePaused"], json!(false), "{global}");
         assert_eq!(global["asrPaused"], json!(false), "{global}");
         assert_eq!(global["runtimeReady"], json!(true), "{global}");
-        assert!(global.get("reason").is_none(), "an open test build carries no pause reason: {global}");
+        assert!(global.get("reason").is_none(), "open production carries no pause reason: {global}");
         let asr = runtime.asr_state();
         assert_eq!(asr["value"], json!({"enabled": false}), "{asr}");
         assert_eq!(asr["active"], json!(false), "{asr}");
         assert_eq!(asr["asrPaused"], json!(false), "{asr}");
         assert_eq!(asr["runtimeReady"], json!(true), "{asr}");
-        assert!(asr.get("reason").is_none(), "an open test build carries no pause reason: {asr}");
+        assert!(asr.get("reason").is_none(), "open production carries no pause reason: {asr}");
 
         // Both providers accept activation, and neither write launches the
         // helper on its own.
@@ -2828,9 +2934,9 @@ mod tests {
         assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a preference write must not launch the helper");
         let _ = std::fs::remove_dir_all(dir);
 
-        // The release shape is this same code with both flags back at `false`;
-        // it must keep both providers closed and reject every activation.
-        let (dir, runtime, spawner, _) = release_seams();
+        // An explicitly closed build is this same code with both flags at
+        // `false`; it must reject every activation and launch nothing.
+        let (dir, runtime, spawner, _) = closed_gate_seams();
         let global = runtime.global_state();
         assert_eq!(global["capturePaused"], json!(true), "{global}");
         assert_eq!(global["asrPaused"], json!(true), "{global}");
@@ -2848,7 +2954,7 @@ mod tests {
     // Both gates being open does not mean a session starts: with every effect
     // still Off (the shipped defaults), none of the entry points may probe the
     // foreground window or spawn the helper. The preference write is
-    // deliberately not asserted as a rejection here - this build accepts it.
+    // deliberately not asserted as a rejection here - production accepts it.
     #[test]
     fn production_build_stays_idle_until_an_effect_is_enabled() {
         let (dir, runtime, spawner, foreground) = production_seams();
@@ -2857,9 +2963,9 @@ mod tests {
         assert_eq!(foreground.detections(), 0, "a build with no effect enabled must not probe the foreground window");
         assert_eq!(spawner.spawns.load(Ordering::SeqCst), 0, "a build with no effect enabled must not spawn the helper");
         assert_eq!(runtime.global_state()["capturePaused"], json!(false),
-            "the AIS gate is open in this test build");
+            "the AIS gate is open in production");
         assert_eq!(runtime.asr_state()["asrPaused"], json!(false),
-            "the ASR gate is open in this test build");
+            "the ASR gate is open in production");
         let _ = std::fs::remove_dir_all(dir);
     }
 

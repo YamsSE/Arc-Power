@@ -698,3 +698,816 @@ process's writes. A follow-up worth evaluating is a **delta-driven** sprite:
 integrate the low-level/raw relative motion into the sprite and use the warp
 only to keep the OS pointer inside the game client, never as the motion source.
 That is a separate behavioural change and is not part of this fix.
+
+## ASR DWM-thumbnail cursor/input correction — 29 December 2026
+
+Source and probe correction for the ASR-only DWM-thumbnail route. The rebuilt
+helper is `11D8572D167343E81C3F66F1775941614F166517001499BD561C156EE4939B40`
+(800,256 B; sources: `ArcPower.ScreenSharpen.cpp` `E7042682…`,
+`ArcPower.ThumbnailAsr.h` `5E2D92B7…`, `ArcPower.CursorTransform.h`
+`66DBE34D…`, `ArcPower.WindowCapture.h` `AEBEED30…`). It is pinned in
+`src-tauri/src/backend/postprocess_sharpening.rs`; no distribution was staged
+and packaged 1.4.x helpers (all `77B99EB0…`) predate both the 10 December
+and these fixes.
+
+This section supersedes the following false or incomplete claims above:
+
+- **“the applied frame is kept between the two edges of a hardware click” /
+  blank and sprite always agree.** Blank and sprite were driven by two
+  different frames while a physical button was held (`appliedFrame_` for the
+  blank, `frame_` for the sprite): a TRUE→FALSE menu transition could blank
+  the pointer with no sprite, and FALSE→TRUE could draw the real cursor and
+  the sprite together. One displayed frame now drives both halves, latches
+  the displayed frame and shape while any physical button or gesture is held,
+  and applies the newest authority frame after release.
+- **“ask on every real `WM_SETCURSOR` is immediate and harmless.”** The host
+  asked the game synchronously for every host `WM_SETCURSOR`, up to roughly
+  200 synthetic messages/s on the game UI thread. The per-`WM_SETCURSOR` ask
+  is removed; the worker keeps the 200 ms poll and asks on target/detail/
+  recipient/foreground/mode changes, coalesced with at least 100 ms between
+  asks (≤10/s steady, hard cap ≤20/s). The worker samples after the ask and
+  re-installs the blank before publishing only when the answer wants a
+  drawable shape and the host permit is true.
+- **“restore paths release both halves and are unchanged.”** `stop()` is now
+  route-aware (mode stored at arm). SCALE keeps the enlarged-position restore
+  plus the game `WM_SETCURSOR` post; ASR leaves the pointer inside the game
+  client (if already inside, leave it; otherwise last achieved/observed
+  client point, then mapped point, then pre-arm point — never `visual_`) and
+  posts no `WM_SETCURSOR`.
+- **“`releaseBlank` never clobbers because `GetCursor` reports the global
+  cursor.”** `GetCursor` is per-thread; a host thread that never set its
+  cursor reports `0x10007` (IDC_WAIT, the busy ring), not arrow. Host cursor
+  state and release now use `GetCursorInfo`/validated host handles. Release
+  recognizes our 1x1 blank, the alternate blank, the owned snapshot copy
+  installed for VisibleFallback, and the captured snapshot source as
+  host-owned; it never overwrites an unrelated game-set shape and never calls
+  `SetCursor(nullptr)`. When the current cursor is host-owned it restores the
+  captured cursor shape, preferring `snapshot.source` while that handle is
+  still valid, then the owned snapshot copy, then explicit `IDC_ARROW`
+  (0x10003). On stop/Alt-Tab/destroy/off-`HTCLIENT` the cursor is restored
+  before snapshot handles are freed; a snapshot handle still selected by the
+  host thread or global cursor is kept alive rather than destroyed under the
+  pointer.
+- **“FALSE means no sprite/no blank; sprite == blank.”** Superseded by the
+  three-mode policy below: the P0 live baseline showed E33 answers
+  `WM_SETCURSOR` FALSE in both menu and gameplay, so the reply cannot choose
+  between visible and hidden.
+
+### P0 live signals (packaged helper 470FE104, ASR-only stretch, FG on)
+
+The read-only P0 baseline in `artifacts/asr-e33-20261229/p0-probe/` measured:
+
+- E33 answers `WM_SETCURSOR` FALSE in both menu and gameplay, with ASR active
+  and stopped; the reply is not an intent signal.
+- While the host owns the pointer, `GetCursorInfo` shows the host thread's
+  cursor, not the game's.
+- Gameplay vs menu is observable from the game thread/cursor clip:
+  `GetGUIThreadInfo(gameThread).hwndCapture == game hwnd` in gameplay and
+  `0` in menu; `GetClipCursor` is the client-inset rect
+  `(161,67)-(1759,965)` in gameplay and the full screen `(0,0)-(1920,1080)`
+  in menu. Both flip with Tab/Esc even while ASR is active.
+- Non-owner game-thread `SetCursor` does not change `GetCursorInfo` while
+  the host owns the pointer, so sampled shapes equal to host-installed
+  handles/blank are ignored as uninformative; the arm snapshot (or explicit
+  `IDC_ARROW`) supplies the system shape.
+- A fresh host thread's unset `GetCursor()` reports `0x10007` IDC_WAIT; the
+  explicit arrow is `LoadCursorW(NULL, IDC_ARROW)` = `0x10003`.
+
+### Three-mode host cursor policy (active ASR)
+
+1. **Sprite(shape):** the host installs its 1×1 blank plus the scaled sprite.
+   A FALSE answer without a hidden signal uses the arm snapshot shape if it
+   was visible/copyable before the host window was created, otherwise the
+   explicit `IDC_ARROW` (for E33 menus, the snapshot arrow; 38×38 at 1.2×
+   stretch, hotspot from the icon via `lround` — 0 for system arrow). The
+   sprite is drawn before the blank is installed, so no frame shows the
+   native pointer at the warped position.
+2. **Hidden:** the host keeps the 1×1 blank installed with **no sprite** while
+   routing/warp continues. Used for a TRUE+Hidden sample and for a FALSE
+   answer with a positive hidden signal.
+3. **Native/release:** only when the host is not under the pointer
+   (`LOWORD(lParam) != HTCLIENT`), on stop, Alt-Tab/foreground loss, or
+   destroy. Never `SetCursor(nullptr)` on the host and never release/install
+   arrow while active on `HTCLIENT`, except the visible-fallback state
+   (initial decision pending or sprite draw failure: no blank and no sprite).
+   **Invariant: a blank is installed iff the displayed frame is Sprite with a
+   drawn sprite, or Hidden.** The old `sprite == blank` invariant is replaced.
+
+Decision rules: TRUE+Shape (guarded against host handles) → Sprite(shape);
+TRUE+Hidden → Hidden; TRUE+Uninformative keeps the previous frame (first:
+Sprite(snapshot) if a shape exists, else Hidden); timeout keeps the previous
+frame and never causes Hidden; FALSE + positive hidden signal → Hidden; FALSE
+otherwise → Sprite(snapshot/system arrow). The hidden signal prefers
+`GetGUIThreadInfo(gameThread).hwndCapture == game hwnd` (primary) or
+`GetClipCursor != full screen` (secondary), sampled at most every 50 ms with
+2-consecutive-poll hysteresis; it is never derived from a timeout or the arm
+snapshot. The arm snapshot is captured in `makeHost` **before**
+`CreateWindowExW` via `GetCursorInfo` + `CopyIcon`, falling back to explicit
+`IDC_ARROW`. The host re-asserts the correct cursor every tick; because
+`SetCursor(same)` can early-return after host recreate/Alt-Tab with a still
+pointer, the host verifies the global cursor and toggles through a second
+transparent/arrow handle to force the refresh. The worker still asks on
+state/target changes; there is no host-thread `SendMessage` to the game. As
+P0 established, a non-owner worker thread's `SetCursor` does not change the
+global cursor, so the worker rehide is defensive and inactive in practice;
+the owner-thread host tick/WM_SETCURSOR re-assert is what keeps the blank
+displayed. The asker's `sampleShape` ignores both host blank handles, not only
+the primary blank.
+
+### Other fixes in this correction
+
+- **Mask cursors and non-fatal drawing.** Mask-only `ICONINFO` cursors
+  (`hbmColor == NULL`: top AND, bottom XOR) are converted directly to
+  premultiplied sprites: transparent (AND=1/XOR=0), opaque black (0/0),
+  opaque white (0/1), and a documented opaque mid-grey approximation for
+  inversion (1/1). Shape-metric, sprite-creation, conversion and
+  `UpdateLayeredWindow` failures are non-fatal after arm: routing/warp stay,
+  the sprite is omitted, the host shows the visible fallback (no blank/no
+  sprite), and the log is rate-limited; `stop()`/`thumbnailAsr.reset()` are
+  not called. Only routing/hook/arm failures remain fatal.
+- **Button/wheel dispatcher reliability.** Button and wheel events get at
+  most two bounded 50 ms sends; continued timeout falls back to
+  `PostMessage` for ups and wheels (never moves). A down that still fails is
+  dropped, not marked held, and suppresses its matching up. Once a target
+  needs posted fallback, later events for that target stay in ordered posted
+  mode until target teardown so a synchronous send cannot overtake a posted
+  up. Moves remain coalesced/bounded; the non-move queue is bounded by
+  retiring only downs (with suppression), never ups or wheels; timeouts are
+  counted and warned once per target.
+- **Event-time positions.** The host computes the mapped client point when it
+  receives each mouse message (warped mode: `GetCursorPos` +
+  `ScreenToClient` then) and carries it in the event; the dispatcher never
+  queries the live cursor. Moves use the event-time point; a stationary click
+  uses the latched press point for its matching up; a drag (intervening move)
+  uses the release event-time point; in-flight down/up are never re-mapped.
+- **Edge behavior and input region.** Pixel-centre mapping keeps the
+  stretch 1600×900→1920×1080 edges exact (visual 0/1919/1079 ↔ client
+  0/1599/899); just-outside points are rejected for non-captured mapping and
+  forward attempts, and clamped to valid edge pixels only for captured motion.
+  Motion clamps the visual sprite into the visible band and maps back inside
+  the source client; `arm` clamps its initial visual point into the band so
+  cover's cropped source rows cannot start the sprite/pointer off-image and
+  snap on the first move. Repeated edge overshoot clamps locally and returns
+  without teleport; a non-zero-hotspot sprite tip stays at the visual image
+  edge even when the sprite window extends off-screen; ASR stop restore never
+  uses `visual_`. The ASR host input region is the union of the fill hit
+  region and the source client (`ThumbnailPointerMap::asrHostRegion`), so the
+  host covers the full image and any warped source-client position overlapping
+  fit bars/cropped cover bands. Clicks at image edges hit the host, map to
+  valid client pixels and forward; bar/cropped points are rejected by
+  `toClient`/`thumbnailMouseEvent` and never silently clamped or forwarded.
+  A game ClipCursor inset (E33 gameplay) is absorbed by warp readback without
+  replaying as motion; E33 menus leave the clip full screen, so visible menu
+  edges are reachable.
+- **Rounding and atomic target.** One pixel-centre mapping convention is used
+  for `ThumbnailPointerMap` image/source/inverse maps, `CursorTransform`
+  axis mapping, overlay pointer mapping and inverse checks, with
+  clamp-to-valid-pixel. Hotspots and negative precise motion use `lround`;
+  `setTarget` publishes HWND+detail as one locked snapshot. Endpoint/cover
+  geometry is unchanged.
+
+### Probes (probe build from this source, all exit 0)
+
+`--probe-cursor-transform` (cursor-intent-probe plus CursorTransform cases):
+three-mode authority table (FALSE+system → Sprite+blank; TRUE+Hidden → Hidden
+blank/no sprite; FALSE+hidden signal → Hidden; timeout keeps; arm snapshot
+used; host-cursor samples ignored), hidden signal capture/clip + 2-poll
+hysteresis, display latch for all modes, host commit (draw before blank;
+blank iff sprite drawn or hidden), release captured-source/owned-snapshot-
+safe/arrow-fallback/game-shape-preserved ordering, explicit arrow/no busy
+ring, stale refresh toggle, real owner-window cursor checks, mask-only
+`CreateIconIndirect` + system I-beam/cross conversion and
+`drawSprite`, forced conversion/draw failure keeps transform active,
+ASR-vs-SCALE stop restore plan, pixel-centre rounding/lround/negative motion,
+edge mapping/repeated-edge stability/arm band clamp/sprite-tip-at-edge,
+atomic setTarget snapshot, bounded ask rate (≤10/s steady), 200 ms poll,
+and alternate-blank sample filtering. The worker rehide claim is labeled as
+owner-thread direct/permit-only with cross-thread worker inactive; the
+`--help` probe list now includes `--probe-cursor-transform`.
+`--probe-mouse-mapping`: pixel-centre inverse/negative-origin cases,
+event-time points, stationary press point, drag release point, existing fill
+cases, and ASR edge cases (stretch corner mapping/rejection, host region
+covers image + unions source, edge clicks map inside client/forward, bars and
+cropped bands rejected). `--probe-mouse-dispatcher`: stalled target up posted/ordered/held
+cleared, timed-out down dropped with matching up suppressed, post-fallback
+ordering, timeout counted/warned once, existing queue/move cases. Other
+headless probes stay green: `--probe-command-parser`, `--probe-log-timestamp`,
+`--probe-presenter-selection`, `--probe-present-cadence`,
+`--probe-capture-pacing`, `--probe-newest-frame`, `--probe-dda-cadence`,
+`--probe-fsr-shader`. `--probe-dwm-fill` was not run (display takeover; needs
+separate approval and no game/helper foreground).
+
+### Route split and open live gate
+
+The DWM-thumbnail route is exercised only for ASR-only (`ASR <pid>
+<creation>`, host `ArcPowerThumbnailAsrHostV1`, no helper swap chain). With
+AIS on (or sharpness > 0) the same ASR selection uses `SCALE <pid> <creation>
+1 <pct>` and the WGC overlay `ArcPowerScreenSharpenOverlayV1`; SCALE keeps its
+enlarged-position restore and `WM_SETCURSOR` post, and its click-through
+policy is unchanged. Packaged 1.4.x helpers predate these fixes and this task
+did not rebuild them. The rebuilt helper is probe-verified only: live E33
+acceptance of the new build (Sprite arrow/blank alignment in menus, Hidden
+blank/no-sprite in gameplay, held transitions, clicks/wheel/Alt-Tab/STOP,
+perf/PresentMon discovery) remains **pending**; no live pass is claimed here.
+
+
+## Tranche 1 helper CPU/latency refinements — 29 December 2026
+
+Low-risk CPU/latency cleanup for the ASR/AIS helper. No environment default,
+capture route, presenter, overlay style, DWM registration or shader change; AIS
+pacing/border and ASR cursor/edge policies are unchanged.
+
+1. **Deadline message wait.** `messageAwareDelay` now uses one
+   `MsgWaitForMultipleObjectsEx(0, nullptr, remaining, QS_ALLINPUT,
+   MWMO_INPUTAVAILABLE)` plus a pump per wake until the deadline or stop,
+   instead of 2 ms slices. `requestStop()` posts a thread message so
+   STOP/EOF/Ctrl-C still wakes immediately; cursor/LL-hook redraw and input
+   still wake immediately and all queued messages are pumped. The ASR 10 ms
+   tick drops from ~5 waits to one per tick (~500 to ~100 idle wait wakeups per
+   second); this is a helper wait count, not a game frame-time measurement.
+2. **Cursor ask target cache and single cursor read.**
+   `ThumbnailAsrRuntime::syncPointerMode` caches the WM_SETCURSOR ask
+   target/detail and recomputes only when the pointer moved, hidden
+   signal/gesture/foreground/source/warp mode changed, or the 50 ms fallback
+   elapsed. `cursorRecipient` passes its single `GetCursorPos` into
+   `mappedEvent`, removing the duplicate read. Stationary ticks skip the
+   child/DPI/recipient chain (~20-30 User32/cross-process calls per 10 ms tick);
+   sprite/visual/input coordinates are never cached.
+3. **Output eligibility recheck.** The ASR output check interval is 1000 ms
+   (was 250 ms), invalidated immediately by
+   WM_DISPLAYCHANGE/WM_DPICHANGED and WM_SETTINGCHANGE. `IDXGIFactory1` is
+   cached and the DISPLAYCONFIG path/mode vectors are reused; a failed query
+   still tears the host down (fail-closed).
+4. **Notified cursor asker.** `ThumbnailCursorAsker` waits on a condition
+   variable until its next due/eligible time and is notified by
+   `requestAsk()`/`stop()` instead of 5 ms polling. The 110 ms minimum ask
+   interval and 200 ms poll are preserved; the pure schedule never waits less
+   than 1 ms.
+5. **Mouse dispatcher prune.** `pruneInvalidHeldTargetsLocked` runs on button,
+   wheel, clear and stop paths, not every WM_MOUSEMOVE; the worker still
+   revalidates each target and invalid targets are still rejected.
+6. **WGC drain.** The frame-pool drain keeps raw frames to the newest survivor
+   (bounded to pool capacity + 1 = 4) and extracts surface/texture/timestamp
+   only for that survivor; older frames are closed without surface access.
+
+Reviewed edge fixes (same day): the cached `IDXGIFactory1` is recreated when
+`!IsCurrent()` and reset in `destroyHost`/`clearTarget` (and on
+display/DPI/settings broadcasts), so topology/rotation/resolution/adapter
+changes while the ASR host is absent get a fresh enumeration without per-tick
+churn while current. The WGC raw drain closes its candidate and any held
+survivor BEFORE `Recreate` on a content-size change and returns no survivor
+for that tick, so no old-pool frame is extracted after `Recreate`;
+`makeHost`'s duplicate initial cursor set/request was removed and
+`waitForMessages` checks `WAIT_FAILED` defensively.
+
+Probe build (`ArcPower.ScreenSharpen.probe.exe` SHA256 `325F18BD743102846F83F25B5BC727A9F1C63A21711BF7321DD4A3D7E37EFB90`)
+passed all twelve headless probes with exit 0: `--probe-command-parser`,
+`--probe-log-timestamp`, `--probe-cursor-transform`,
+`--probe-mouse-mapping`, `--probe-mouse-dispatcher`,
+`--probe-capture-pacing`, `--probe-wgc-release`, `--probe-newest-frame`,
+`--probe-present-cadence`, `--probe-fsr-shader`, `--probe-fsr-compute`,
+`--probe-presenter-selection`. New assertions pin the asker wait plan
+(min 110 ms/poll 200 ms/wait >= 1 ms), cursor-cache invalidation
+(pointer/state/50 ms fallback), output recheck interval/messages/factory
+invalidation/IsCurrent, non-move prune gate, bounded drain and raw-drain
+close-before-Recreate ordering; `--probe-dwm-fill` was not run. The rebuilt
+committed helper is
+`24DE6833460834E7695F9721F20D446E58073BFC909B504C1E37C80E5C28449A`
+(807,424 B; sources: ScreenSharpen.cpp `793DA752…`, ThumbnailAsr.h
+`61E39372…`, WindowCapture.h `A5C9D4A0…`, CursorTransform.h
+`66DBE34D…`, FSR shader `B5DAFD90…`), pinned in
+`src-tauri/src/backend/postprocess_sharpening.rs`, and the release host was
+rebuilt from this tree. No live run, game probe, hardware probe or
+distribution staging was performed, and no game-FPS/frame-time improvement is
+claimed.
+
+## Combined ASR+AIS cursor/input parity fix - 30 December 2026
+
+The combined route (`SCALE <pid> <creation> 1 <pct>`, WGC overlay
+`ArcPowerScreenSharpenOverlayV1`, interactive with no `WS_EX_TRANSPARENT`)
+previously did not run the ASR-only three-mode cursor policy: its
+`WM_SETCURSOR` called `SetCursor(nullptr)` while the cursor transform was
+active, it armed once after first present with `RestoreMode::Scale`, drew no
+sprite in SCALE, used only `asrMap.hitRegion()` (leaving the warped pointer
+outside the overlay for off-center fit), and let `mapOverlayPoint` skip bounds
+while active. The AIS-only route (`SCALE <pid> <creation> 0 <pct>`) remains
+click-through and unchanged; the ASR-only DWM route (`ASR <pid> <creation>`,
+`ArcPowerThumbnailAsrHostV1`) is unchanged.
+
+What changed (combined route only):
+
+- Reuses the existing `ArcPower.ThumbnailAsr.h` helpers unchanged: three-mode
+  `ThumbnailCursorAuthority`/`ThumbnailCursorDisplay`, arm snapshot
+  (`thumbnailCaptureArmSnapshot`, visible+copyable else explicit `IDC_ARROW`),
+  `thumbnailHostCommit`/`thumbnailHostSample`, `ThumbnailHiddenDetector`,
+  `ThumbnailCursorAsker`, and `thumbnailApplyHostCursor` /
+  `thumbnailReleaseArmSnapshot` release ordering. `ArcPower.ThumbnailAsr.h`,
+  `ArcPower.CursorTransform.h`, `ArcPower.WindowCapture.h` and the FSR shader
+  are byte-identical to the Tranche 1 baseline.
+- Combined `CombinedAsrCursor` captures the arm snapshot before overlay
+  creation/show, starts the off-thread `ThumbnailCursorAsker` (50 ms bounded
+  ask, 200 ms poll, >=110 ms coalesced min interval; never a synchronous ask on
+  `WM_SETCURSOR`, mouse forwarding or the input thread; the ask target keeps a
+  held gesture's original child recipient while a button is down). The asker's
+  initial synthetic null-target FALSE publication is absorbed as a baseline and
+  never resolves the combined authority: no real target is established until
+  that baseline is consumed, so the initial state stays VisibleFallback and a
+  timeout before the first real target answer also retains VisibleFallback (not
+  Sprite(snapshot)). Observations while `askTarget_` is null are dropped and
+  their revision is advanced so they cannot replay later. The hidden signal is
+  polled at a 50 ms scheduled cadence (wall-clock interval also includes the
+  SCALE loop wait) with two consecutive samples (primary
+  `GetGUIThreadInfo(gameThread).hwndCapture == game`; secondary
+  `GetClipCursor != full screen`), and the authority table is reused unchanged:
+  TRUE+Shape -> Sprite(shape); TRUE+Hidden -> Hidden; timeout retains previous;
+  first no-observation -> VisibleFallback; FALSE+hidden -> Hidden; FALSE
+  otherwise -> Sprite(snapshot/arrow); displayed frame latched during held
+  buttons/gestures.
+- A per-tick scope guard in the WGC SCALE branch runs on every loop iteration
+  while the combined overlay is visible, including all `continue` paths (not
+  only after capture/present). Each tick updates the display frame, arms the
+  transform with `captureCursorWithoutShape` when no sprite shape is needed
+  (`RestoreMode::Asr`), draws/updates the sprite, and commits the 1x1
+  transparent blank via `thumbnailApplyHostCursor` iff Sprite was drawn or
+  Hidden, else the snapshot/explicit arrow (never nullptr). Sprite draw failure
+  is non-fatal: rate-limited warn, VisibleFallback, routing/warp kept, no
+  overlay teardown; only capture/arm/hook failure stops the overlay.
+- `WM_SETCURSOR` HTCLIENT re-asserts the displayed frame through
+  `thumbnailApplyHostCursor` (never `SetCursor(nullptr)` on combined);
+  non-HTCLIENT releases our blank/snapshot and calls `DefWindowProcW`.
+  `hideOverlay` releases blank/snapshot and stops the asker before stopping
+  the transform/destroying the overlay (stop, Alt-Tab, foreground loss, hide,
+  failure exits). Release restores the captured snapshot source or explicit
+  arrow and leaves an unrelated game cursor untouched.
+- Hit region is `outputLocalRect(asrMap.asrHostRegion(clientBounds),
+  runtime.outputBounds)` (visible image union source client) so an off-center
+  fit warped pointer stays inside the overlay; unwarped mapping rejects
+  bar/cropped points outside the visible band (matching ASR `toClient`) and
+  maps edges with the same pixel-centre formula; warped mapping uses
+  `GetCursorPos` + `ScreenToClient` and rejects a pointer escaped outside the
+  source client union arm; captured releases clamp. Cover on WGC still keeps
+  fit geometry and warns once. The unreachable legacy-DDA combined arm path
+  (SCALE is always WGC) keeps an aligned RestoreMode::Asr arm and asrHostRegion
+  region for consistency; the combined per-tick host runs in the WGC branch.
+
+Validation: probe build `ArcPower.ScreenSharpen.probe.exe` SHA256
+`9CAA4AB820D9A34DFEBABF57F5DB98AEF5BE03D5E198186C30306E63C92CC6CD`
+(from `ArcPower.ScreenSharpen.cpp` SHA256
+`B3C98BA2644202E55F2F351AE8D70E3562AE4725722AFBAE29947C888E0E5C5B`) passed all
+fifteen headless probes with exit 0 (the thirteen existing non-DWM-fill
+probes, including `--probe-dda-cadence`, plus `--probe-combined-cursor`
+and `--probe-combined-hit-region`); `--probe-dwm-fill` was not run. The
+combined-cursor probe now drives `CombinedAsrCursor::tick()`/`tickForProbe`
+wiring (not only helpers): initial no-observation VisibleFallback (not
+Sprite(snapshot)), real-answer timeout before first answer retains
+VisibleFallback, arm-without-shape, FALSE menu resolves Sprite(snapshot)+blank,
+draw failure falls back with routing kept, non-HTCLIENT `handleSetCursor`
+release/restore, and no `SetCursor(nullptr)` on the combined path; alongside
+the pure policy assertions (blank iff Sprite drawn or Hidden, VisibleFallback
+snapshot/arrow, snapshot fallback to arrow, FALSE+no-hidden -> Sprite(arrow),
+FALSE+hidden -> Hidden, TRUE+hidden -> Hidden, timeout retains, held latch,
+release blank+restore arrow) and the hit-region/mapping behavior (stretch+fit
+union, overlay-local conversion, edge clicks inside client, bar/cropped
+rejection, off-center fit pointer retained, warped escape rejection, captured
+clamp, WGC cover keeps fit geometry). The final committed helper was rebuilt
+from the same source:
+`054E3175519925D40BC10BD3FF2F225BEBB575DA38EA947821C2EBD79BBA8BBB`
+(833,024 B), `HELPER_SHA256` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`, and the release host was
+rebuilt from this tree. No live E33/game run, hardware probe, distribution
+staging or commit was performed. Live acceptance for the combined route
+(menus, gameplay hidden, off-center/stretch edges, click/wheel/Alt-Tab/STOP,
+perf/PresentMon) remains pending; no live pass is claimed.
+
+
+## Combined ASR+AIS click delivery and dispatcher timeout policy — 30 December 2026
+
+Follow-up to the combined ASR+AIS cursor/input parity fix. Scope is the combined
+click path and mouse dispatcher timing/observability only; ASR-only, AIS-only,
+DWM thumbnail, FSR shader/compute, capture pacing, presenter selection and RTSS
+behaviour are unchanged. Host helper-stderr persistence (T5) is not part of
+this task, and no live game run is claimed.
+
+1. **Combined overlay gesture state machine.** `ArcPower.ThumbnailAsr.h` is
+   unchanged and its existing `ThumbnailGesture` is reused as-is through a
+   small `CombinedOverlayMouse` wrapper in `ArcPower.ScreenSharpen.cpp` that
+   owns the gesture and mirrors held button bits / `inputTarget` into
+   `MouseForwardState`. The wrapper is gated on the combined geometry
+   (`g_mouse.game`, populated only for `command.asr` overlay paths); AIS-only
+   leaves it null and keeps its click-through path unchanged. Overlay button
+   messages are recorded with `wantsDouble=false` (the overlay class has no
+   `CS_DBLCLKS`). Stationary up uses the latched press point, drag up keeps its
+   release point, and a held gesture keeps its original child recipient.
+   Before a button message while a gesture is held, an ASR-style pre-reconcile
+   uses that message's button state (an up marks its key present, a new down
+   marks it absent) to flush a missed earlier up. If a held button's up cannot
+   be mapped, its latched (press or last drag) up is still emitted to the held
+   target. A per-tick reconcile runs once per main-loop iteration at the top of
+   the main loop (before any early-return branch) whenever combined geometry is
+   active, sampling physical keys with the same `SM_SWAPBUTTON` left/right rule
+   as ASR; a second reconcile with the same state emits nothing. Each emitted
+   up is enqueued directly, clears its mirrored button bit, clears `inputTarget`
+   when no gesture remains, and releases overlay capture if still owned.
+2. **Capture loss and geometry retention.** `WM_CAPTURECHANGED` on the combined
+   path now calls a capture-lost helper instead of `clearMouseForwarding`: it
+   emits one matching up per held gesture at its latched press/last-drag point
+   and clears only gesture/button/`inputTarget` state. `g_mouse.game`,
+   `viewport`, `visible`, `source`, `sourceWidth/Height` and `gamePid` are
+   retained until `destroyOverlay`; `clearMouseForwarding` remains teardown-only
+   and resets gesture state along with the existing `clearAndRelease` release.
+   The E33 `SetCapture` unknown is addressed by the same combined change (no
+   SetCapture instrumentation was added).
+3. **Dispatcher timeout policy.** Button and other non-move sends use a 200 ms
+   single attempt (`kButtonSendTimeoutMs=200`); moves remain 50 ms. A timed-out
+   down is not dropped or re-posted: it may still be processed by the game if
+   its window procedure has begun handling it, so it is treated as possibly
+   delivered, recorded as held with its last point, and the target enters the
+   existing sticky `postedTargets_` mode. Its matching up is posted behind it
+   and is never suppressed; `droppedDowns`/`suppressedUps` are unchanged by a
+   timeout. Pre-send failures (non-move queue overflow or definite failures
+   such as access denied/invalid identity) keep the existing drop+suppress
+   semantics. Timeout warnings no longer claim a retry.
+4. **Mapping unchanged / injected input limitation.** The combined mapping is
+   unchanged: unwarped overlay `(368,227)` maps to stretch client `(307,189)`
+   and warped/native client `(208,161)` stays `(208,161)`. In the warped branch
+   the overlay lParam is ignored and the game client position comes from
+   `GetCursorPos` + `ScreenToClient`. Injected `mouse_event` does not move the
+   real OS pointer, so it is not a valid live gate for this route; live
+   acceptance must use a real OS pointer.
+5. **Bounded observability.** `MouseDispatcher::aggregateStats()` exposes
+   aggregate totals without changing `statsFor`. Alongside periodic
+   `INFO CAPTURE_SUMMARY` and the teardown summary, the helper emits
+   `INFO MOUSE_FORWARD timeouts=<n> timeoutWarnings=<n> droppedDowns=<n>
+   suppressedUps=<n> postedTargets=<n> heldButtons=<n>` only when any value is
+   non-zero; with all zero the existing output stays byte-identical.
+
+Validation: probe build (`ArcPower.ScreenSharpen.probe.exe` SHA256
+`BF24BB5BDABB50DD3ACD7F21BFA7C0086137F550DCD322B460F3B8DEB0DF76E8`) passed all
+seventeen headless probes with exit 0: `--probe-command-parser`,
+`--probe-log-timestamp`, `--probe-dda-cadence`, `--probe-capture-pacing`,
+`--probe-capture-timing`, `--probe-wgc-release`, `--probe-newest-frame`,
+`--probe-present-cadence`, `--probe-mouse-mapping`, `--probe-cursor-transform`
+(cursor-intent probe), `--probe-combined-cursor`, `--probe-combined-hit-region`,
+`--probe-combined-gesture` (new), `--probe-mouse-dispatcher`, `--probe-fsr-shader`,
+`--probe-fsr-compute` and `--probe-presenter-selection`; `--probe-dwm-fill` was
+not run. New assertions pin the dispatcher semantics (timed-out down
+possibly-delivered + held + sticky posted + matching up posted in order exactly
+once, up not suppressed, `droppedDowns` unchanged, `suppressedUps=0`, held
+clears, warning counted once across multiple timeouts; timed-out up posted;
+queue-overflow drop+suppress), the combined mapping values, and the new
+combined-gesture probe (stationary up press point, drag release point, per-tick
+reconcile one up then none, new down flushes missed up first, unmappable up
+emits latched held target, capture-lost one up with sentinel geometry
+retained). The final committed helper was rebuilt from the same source:
+`55E69429C48FD97012CBB4FE09858EF7B3C7E9418F3B99425FCED2D4CF8A9D23`
+(856,064 B; ScreenSharpen.cpp `9BF554D7…`; ThumbnailAsr.h `61E39372…`,
+CursorTransform.h `66DBE34D…`, WindowCapture.h `A5C9D4A0…`, FSR shader
+`B5DAFD90…`), `HELPER_SHA256` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`, and the release host was
+rebuilt from this tree (SHA256 `4C5716BCD3FA3F3257695617257C2B4B9A3447FC5D66F68A148CF765A52CEE1E`). No live E33/game run,
+hardware probe, packaging or commit was performed. Live acceptance of the
+combined click path (real OS pointer click/drag/wheel/Alt-Tab/STOP, timeout
+warning visibility, perf) remains pending; no live pass is claimed.
+
+## Track B P1 tick-quantized presenter experiment — 30 December 2026
+
+Flag-gated diagnostic experiment in `ArcPower.ScreenSharpen.cpp`; the default
+remains `--present-cadence=source` (behaviour and reporting byte-identical).
+Added `--present-cadence=tick` and `--present-min-ticks=<1|2>`
+(`ARC_POWER_PRESENT_CADENCE` / `ARC_POWER_PRESENT_MIN_TICKS`; CLI > env >
+default; invalid warns and falls back to source / 2; tick default `minTicks=2`).
+Tick mode uses Windows 11 (build 22000+) `DCompositionWaitForCompositorClock`
+dynamically loaded from `dcomp.dll`; Windows 10, a missing export or a failed
+clock wait falls back to source with a report line. It drains/stages the newest
+capture before waiting (admit-after-drain in tick mode), renders and flushes ONE
+ready frame ahead of the tick, requires a GPU render-completion event query,
+presents at most one new frame per compositor tick, never re-presents the same
+sharpened frame (`duplicatePresents=0`), enforces `--present-min-ticks`, handles
+`STATUS_GRAPHICS_PRESENT_OCCLUDED` without busy-spinning, and pumps messages in
+<=2 ms slices while waiting. `INFO PRESENTER` / `INFO CAPTURE_SUMMARY` report
+`cadence=tick minTicks=<n> clock=<compositor|unavailable>` and
+`fallback=<reason>` when present; source/display lines are unchanged. New
+headless probe `--probe-tick-plan` pins no new frame -> hold, at most one
+present per tick, `minTicks` 1 and 2, same frame never twice, incomplete render
+hold, occlusion skip, stop/teardown skip, and clock-unavailable / Win10 /
+missing-API fallback. Updated `--probe-command-parser` and
+`--probe-presenter-selection` pin CLI/env/invalid precedence, defaults, warning
+text and exact tick `INFO PRESENTER` lines.
+
+P1 live partial data (helper `4D5ED610...`, FG ON `FGON_tick_g`) confirmed
+the pre-registered tick-edge ordering failure: the inner wait loop and tick edge
+unconditionally drained/rendered; `tickRenderAhead` rendered over a held ready
+frame, `tickRenderPrepared` replaced the pending frame and reset the GPU
+completion query, and `tickDecision` required `!tickStaged`. Result: renders
+3585 vs presents 883, `pendingReplaced=2701`, `ringFullTimeouts=8`,
+`droppedStaged=8`, helper presents 27.50/s vs 95.28/s source, four sub-2T
+intervals (see `artifacts/track-b-p1-live-20261230/P1-PARTIAL-ANALYSIS.md`).
+Fix in `ArcPower.ScreenSharpen.cpp`: ready-frame state
+(`tickReadyFrameHeld`) is independent of the staged slot; render-ahead runs
+only through `tickMayRenderAhead` when no ready frame (complete or in flight) is
+held, a staged capture exists and the display is not occluded; the tick edge
+plans without draining/rendering; `tickRenderPrepared`/`tickRenderSynthetic`
+refuse to overwrite a held ready frame; newer captures only replace the staged
+slot (superseded) and never touch the ready frame or ring lifetimes; the WGC
+release ring is polled before staging. `--probe-tick-plan` now also runs a
+stateful tick-repeat model (180 Hz ticks, ~90/s captures, minTicks 2; asserts no
+ready-frame overwrite, presents 540/540, renders 541 ~= presents, no sub-2T
+intervals, no duplicates, and incomplete-render skips without overwrite).
+
+`--probe-tick-plan` still exercises only pure planner/ordering logic and a
+pure stateful model; dynamic `dcomp.dll` load, real compositor wait/occlusion,
+GPU event-query completion, live tick-loop wiring and message pumping are
+live-gate-only evidence. Remaining live risks: source/game cadence phase against
+the 2T tick grid can still miss an eligible tick and yield occasional 3T
+intervals; the fixed helper needs a fresh overlay-only calibration + full live
+A/B before any promotion decision (tick stays diagnostic-only, default
+`source`).
+
+Validation: probe build `ArcPower.ScreenSharpen.probe.exe` SHA256
+`E6ABBB1E954CA530B408BAE00AFBE1CC04D6375F0808FB96E5191DB897F1E331` (883,712 B)
+passed all 18 headless probes exit 0 (17 existing + `--probe-tick-plan`;
+`--probe-dwm-fill` not run). Committed helper rebuilt from the same source
+(`ArcPower.ScreenSharpen.cpp` `A6ACEADD41A89F03FA94160E799E5B0A65D97D70173CD605E9FBB9E573BC7747`):
+`6B327C93640D84FFDDE6F5C83250164B8880A45158DBFBA2017AC344578DCD6E`
+(883,712 B; ThumbnailAsr.h `61E39372`, CursorTransform.h `66DBE34D`,
+WindowCapture.h `A5C9D4A0`, FSR `B5DAFD90` unchanged), `HELPER_SHA256`
+updated in `src-tauri/src/backend/postprocess_sharpening.rs`, and the release
+host rebuilt (SHA256 `5C57E102DB1D664C840D41C1E2AB759B1F125D5E25E27C78B89C2A5550EB3979`).
+No live game/PresentMon/tick run, hardware probe, packaging or commit was
+performed. Pre-registered live A/B metrics and rules are in
+`docs/sharpening-present-clock-2026-12-30.md`; fresh live A/B is pending a
+separate live run and failure keeps tick diagnostic-only.
+
+### Track B P1 r4 follow-up (2026-12-30): instrumentation, root cause, calibration fail
+
+The r3 overlay-only calibration (helper `6B327C93...`) presented 67.16/s
+(2015 presents/30 s, mean interval 14.888 ms = 2.68 T) with clean counters.
+r4 added env-gated `INFO TICK_STATS` instrumentation (tick rate/gaps, per-edge
+plan reasons, present outcomes, present gaps, exact flush -> GPU-ready latency
+from wait-slice query polling, outside-wait work, missed-tick inference) and
+hardened the tick loop; it also extended `--probe-tick-plan` with spacing
+grant/hold/no-bypass planner cases and a phase-timed model (post-present work
+> one tick hides every other tick edge; still 2T presents ~90/s, no sub-2T
+gap, occlusion skip/recovery, skip reasons).
+
+**Root cause:** the loss is the GPU render-completion event-query latency under
+the live game's GPU load, not tick counting, minTicks, loop order or missed
+waits. r4 calibration against the already-running E33 (PID 10336, gameplay,
+FG ON, foreground) observed `ticks=5374` at `tickRate=179.16/s`,
+`tickGapMean=5.582 ms`, `outsideWaitMean=0.111 ms`, `missedTicks=27`, with
+`planPresent=1991`, `holdMinTicks=132`, `holdRenderIncomplete=3251`, every
+other plan reason 0, and **`flushToReadyMean=14.066 ms` (max 38.722 ms,
+n=1991) = 2.52 T** (E33 read-only GPU Engine counters at the same time:
+~90.9% 3D + 26.0% compute). With one ready frame in flight and the
+completed-query gate, present spacing is at least render -> GPU-ready latency
+quantised to ticks: `presentGapMean=15.058 ms` (2.70 T),
+`presentGapMin=10.585 ms`, `subMinTickPresents=0`, `renders=1992
+presents=1991`, `abandoned=1`, `duplicatePresents=0`,
+`presentStillDrawing=0`, `presentFailures=0`, `presentOccluded=0`,
+`ringFullTimeouts=0`, `admissionTimeouts=0`, `presentedFps=66.36`.
+Diagnostics on the same E33: `--present-min-ticks=1` = 68.32/s with
+`holdMinTicks=0`, `holdRenderIncomplete=3340`; `--present-buffers=3` =
+69.49/s (`flushToReadyMean=12.52 ms`); the r1 helper `4D5ED610...`
+re-measured today = 67.26/s (2018 presents/30 s) vs its r1 calibration
+86.62/s at 06:28. So A6ACEADD did not regress pacing: the r1 calibration ran
+under lighter game GPU load.
+
+Fix/hardening kept in the tick loops (strict completed-query gate preserved;
+no threshold change): phase-timed `planTickPresent` eligibility
+(`tickSpacingKnown`/`tickSpacingOk`, wall-clock spacing from
+`DwmGetCompositionTimingInfo` period with first-gap fallback, pure counter
+path default) so an unobserved tick edge does not stretch the 2T grid;
+present-completion-anchored min-ticks spacing (`presentGapMin=10.585 ms`,
+`subMinTickPresents=0`); overlay-only probe render-ahead admission retries
+moved into the wait-slice loop (no blocking retry outside the clock wait);
+wait-slice GPU-query polling with exact `flushToReady*`; matching tick-edge/
+wait/decision bookkeeping in probe-both and product SCALE loops.
+
+**Result: r4 overlay-only calibration FAILS Rule 4** (66.36/s vs floor
+76.50/s; -26.3% vs 89.9995/s target; all other calibration checks pass:
+`cadence=tick buffers=2 minTicks=2 clock=compositor`, no fallback, `complete=1
+cancelled=0`, `duplicatePresents=0`, `presentStillDrawing=0`). Live A/B
+matrix NOT RUN; `tick` stays diagnostic-only and `source` remains the
+default. E33 left open (PID 10336, responding, foreground, FG ON) and
+`%APPDATA%\ArcPower\postprocess-sharpening.json` unchanged `6A8A813C...`.
+With one frame in flight and the completed-query gate the rate is bounded by
+`1/mean(render->GPU-ready)` (~71/s, 66.4/s after tick quantisation) under this
+load; reaching ~90/s requires a pre-registration/design amendment (e.g. two
+rendered frames in flight or an amended completion definition) for the lead to
+decide.
+
+Validation (r4): probe build `ArcPower.ScreenSharpen.probe.exe`
+`5849BC80A82EE49557425AD5AFB47F19D8C83C4E9C8F75FB376821DB44761D50` (902,656 B)
+passed 17 of 18 probes including `--probe-tick-plan`; `--probe-combined-cursor`
+failed identically (`spriteSeen=0`) on the pre-change committed helper
+`6B327C93...` in this desktop/E33 session (environmental, not caused by this
+change); `--probe-dwm-fill` not run. Committed helper rebuilt from
+`ArcPower.ScreenSharpen.cpp`
+`D0DFC2EFF88665522A87E5C463C1D672B6631C0D49455A0B00AB9B95D02F0480`:
+`F6E8EE963C7E3C0412F2B0C08E46259D3D4194B6095A83BA1BCB51FC983C3E5B` (902,656 B;
+headers ThumbnailAsr `61E39372`, CursorTransform `66DBE34D`, WindowCapture
+`A5C9D4A0`, FSR `B5DAFD90` unchanged), `HELPER_SHA256` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`, release host rebuilt
+(`D0D4E54105AACFE63B8584C87EB4E6FE1A093F1143BFDDD65E8795E3C0634937`,
+40,267,264 B). `npx tsc --noEmit` pass; `node --test src` 520 pass/0 fail;
+repo `node --test` 1536 pass / 2 fail only in `artifacts/option-i-clean-*`
+scratch copies (pre-existing) / 3 skipped; Rust tests: lib 2365 passed / 0
+failed / 35 ignored, `mock_smoke` 1 passed, bin 249 passed / 1 failed
+pre-existing `tests::every_deliberate_exit_has_exactly_one_stable_reason_tag`
+(`main.rs` branch WIP "production_source must include the late exit sites",
+unrelated to this change).
+Calibration outputs under `artifacts/track-b-p1-live-20261230-r4/`
+(`live/CAL_overlay_only_tick.*` cycle 2 helper `F6E8EE96...`,
+`live/CAL_overlay_only_tick.cycle1.*` helper `F523460E...`, diagnostic logs
+under `out/`). No E33 restart/settings/config change, no PresentMon cell, no
+Sysman/IGCL, no packaging, no commit.
+
+### Track B P1 r5 (2026-12-30): GPU-submitted ordering completion rule, calibration pass
+
+**Pre-registration amendment (before live A/B; thresholds unchanged):** r4
+root-caused the tick calibration cap to the completed GPU event query
+(`flushToReadyMean=14.066 ms ≈ 2.52 T`, one ready frame, all other reasons
+zero). Tick mode now uses **GPU-submitted ordering**: a frame rendered and
+flushed on the same immediate context before Present is presentable at the next
+eligible compositor tick without CPU-waiting for the render event query; DXGI
+flip/DComp queue ordering guarantees submitted GPU work completes before
+display, and the waitable token/buffer-availability still gates backbuffer
+reuse (unavailable token skips/holds the render). The event query is kept
+diagnostic-only (`INFO TICK_STATS` adds `presentQueryReady`,
+`presentQueryPending`, `presentQueryAgeMean`, `presentQueryAgeMax`). Guards
+unchanged: one new frame per tick, submitted render required
+(`render-incomplete` hold otherwise), serial duplicate guard, no overwrite of
+a held ready frame, 100 ms stale discard, min-ticks/phase spacing (never
+sub-2T), occlusion/STOP/pump, source/display untouched, default `source`.
+`planTickPresent` gates on `renderSubmitted` and treats
+`renderQueryComplete` as diagnostic; `--probe-tick-plan` pins submitted+
+query-pending presentation and stateful 14 ms-query-latency models (~540/540
+presents, zero incomplete holds, no duplicates/overwrites, occlusion
+skip/recovery) plus the unchanged guards.
+
+**Calibration result (PASS Rule 4):** helper
+`4681BEF79569BFACEE01FD28F23B3DA19E8375DB54704B6B63C6C650FD2CB1F8` (904,704 B)
+against already-running E33 PID 10336 (gameplay FG ON, foreground; config
+unchanged `6A8A813C...`):
+- 30 s run 1: **87.69/s** (2631 presents, 2632 renders, `abandoned=1`), within
+  76.50–103.50/s; `holdRenderIncomplete=0`, `holdMinTicks=2313`,
+  `holdNoFrame=426`, `duplicatePresents=0`, `subMinTickPresents=0`,
+  `ringFullTimeouts=0`, `presentGapMean=11.402 ms` (min 10.510, max 44.600),
+  `presentQueryPending=1717`, `presentQueryAgeMean=10.006 ms`,
+  `flushToReadyMean=9.106 ms`, `ticks=5370` (~179.03/s),
+  `admissionTimeouts=535`.
+- 30 s repeat: **88.06/s** (2642 presents, 2643 renders, `abandoned=1`),
+  `holdRenderIncomplete=0`, `holdMinTicks=2301`, `holdNoFrame=432`,
+  `duplicatePresents=0`, `subMinTickPresents=0`, `ringFullTimeouts=0`,
+  `presentGapMean=11.352 ms` (min 10.529, max 22.423),
+  `presentQueryPending=1762`, `presentQueryAgeMean=9.950 ms`,
+  `flushToReadyMean=9.117 ms`, `ticks=5375` (~179.20/s),
+  `admissionTimeouts=543`.
+Both runs: `cadence=tick buffers=2 minTicks=2 clock=compositor`, no fallback,
+`complete=1 cancelled=0`, `presentStillDrawing=0`, `presentFailures=0`,
+`presentOccluded=0`, `droppedStaged=0`, `maxRingHeld=0`,
+`pendingReplaced=0`, `staleTimeouts=0`, ring counters clean,
+`renders≈presents`. `admissionTimeouts` now counts non-blocking waitable-token
+retry slices (not present failures); rate and gaps stay within target. Full
+live A/B matrix not run (separate live gate); `tick` stays diagnostic-only,
+default remains `source`.
+
+Validation (r5): probe build `4DB1EA18...` (904,704 B) passed 17 of 18
+headless probes including `--probe-tick-plan`; `--probe-combined-cursor`
+failed identically (`spriteSeen=0 drawFail=1`) on the r4 helper
+`F6E8EE96...` in this desktop/E33 session (environmental, not caused by this
+change); `--probe-dwm-fill` not run. Committed helper rebuilt from
+`ArcPower.ScreenSharpen.cpp`
+`B4F99E22D2C94AD2B091B4D9140358EE4005BB686680E057798823548C7E9EC4`:
+`4681BEF7...` (904,704 B; headers unchanged ThumbnailAsr `61E39372`,
+CursorTransform `66DBE34D`, WindowCapture `A5C9D4A0`, FSR `B5DAFD90`),
+`HELPER_SHA256` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`, release host rebuilt
+(`1529FD2F96CAC0DA332471816CAFDE0B008C4F0BA4D9258EF4DCB6B1BC85D24B`, `40,267,264` B). Tests:
+``npx tsc --noEmit` pass`; ``node --test src` 520 pass / 0 fail`; `Rust lib 2365 passed / 0 failed / 35 ignored`.
+Calibration outputs under `artifacts/track-b-p1-live-20261230-r5/`
+(`live/CAL_overlay_only_tick.*`, `live/CAL_overlay_only_tick_repeat.*`,
+`out/probes-r5.log`). E33 left open/untouched (PID 10336, foreground,
+FG ON); no E33 restart/settings/config change, no PresentMon cell, no
+Sysman/IGCL, no packaging, no commit.
+
+### Track B helper GPU scheduling priority diagnostic (r6, 2026-12-30)
+
+r6 live A/B attributed the helper display loss to GPU scheduling contention
+rather than pipeline work: helper presented 72.56/s but displayed only 44.68/s
+(coverage 61.58%, display p50 22.216 / p95 44.445 / p99 55.569 ms, holds >3x
+276, gaps >20 ms 780; `MsRenderPresentLatency` p50 19.01 / p95 36.51 ms,
+`MsGPUBusy` p50 11.81 ms vs 0.2–0.5 ms uncontended helper work; FG OFF
+presented 83.79/s, displayed 49.17/s, coverage 58.69%, p50 16.722 / p95
+38.919 / p99 50.019 ms). A new flag-gated diagnostic lever,
+`--gpu-priority=<spec>` / `ARC_POWER_GPU_PRIORITY` (default/empty **off**),
+applies helper GPU scheduling priority right after device creation (including
+recreated devices): `rel:<n>` (-7..7) via `IDXGIDevice::SetGPUThreadPriority`;
+`abs:<n>` (16..29 soft realtime) encoded as `0x40000000 | n` (bit 30
+absolute-priority flag, `D3DKMT_SETCONTEXTSCHEDULINGPRIORITY_ABSOLUTE`,
+Windows 10+; 30 = hard realtime and 31 = internal use, both rejected);
+`proc:high` / `proc:realtime` via `SetPriorityClass` (raises the helper
+process CPU scheduling class, no explicit `SetThreadPriority`; realtime may
+fail without privilege -> warn/no-op). Tokens are comma-separated; rel/abs are
+mutually exclusive; unknown/duplicate/out-of-range warns and uses off, never
+fatal; CLI > env > default, with an exact empty `--gpu-priority=` present as
+off/source=cli and overriding the environment. Every device init logs
+`INFO GPU_PRIORITY requested=... applied=... hr=... gpuThreadPriority=<readback>
+processPriorityClass=<readback> source=... processHr=...` including
+`requested=off`; API failure warns once and leaves the affected priority
+unchanged (a QueryInterface failure leaves GPU priority unchanged while
+process tokens may still apply). Capture/render/present/swapchain code is
+untouched; `off` scheduling is unchanged and the always-logged
+`INFO GPU_PRIORITY` line is the only new output. `--probe-gpu-priority` is a
+CPU-only probe pinning parsing/precedence/ranges/encoding/report format and the
+actual argv matching path for empty `--gpu-priority=`.
+
+Validation (r7 diagnostic): `ArcPower.ScreenSharpen.cpp`
+`B2CAE4809E0067701DD88C11204EC24E70892B0D034A6DB92F5FEB6F29976C96`; probe build
+`CBC4A0A6...` (935,424 B) passed all 18 run probe modes including the updated
+`--probe-gpu-priority` (`empty-cli-argv=off-over-env`: actual
+`--gpu-priority=` argv path resolves to off/source=cli over a non-empty
+environment); `--probe-combined-cursor` exits 1 in this desktop/E33 session
+with the same pre-existing sprite-draw/`spriteSeen=0` environmental failure
+as the baseline (no assertion change); `--probe-dwm-fill` not run. Committed
+helper `478122DAB60A16609B897CA59021A1A5EEF03128D18FBE244E4E0304B95EEB14`
+(935,424 B), `HELPER_SHA256` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`. **No live sweep/promotion
+was run**; the flag is diagnostic-only and `off` remains the default until a
+separate live A/B passes the pre-registered gates in
+`docs/sharpening-gpu-priority-2026-12-30.md`.
+
+### Track B direct-sample RCAS diagnostic (2026-12-30)
+
+The research-deferred `--direct-sample=<0|1>` / `ARC_POWER_DIRECT_SAMPLE`
+(default off; bare `--direct-sample` = 1; CLI > env > default; invalid warns
+and uses off) flag-gated experiment adds a WGC AIS-only DirectRcasPs path that
+binds the WGC capture texture directly as the RCAS SRV with the client crop
+origin/size in `outputViewportOrigin` (new `RcasDirectPS` entry in
+`fsr1/ArcPower.Fsr1.hlsl`; `FsrRcasLoadF` offsets in-crop loads and returns zero
+outside the crop so edge pixels match the pre-cropped copy path) and skips the
+full-frame WGC-to-`cropTexture` `CopySubresourceRegion`. The WGC frame is held
+in the existing 2-slot release ring as a staged direct slot until an event query
+ended after the RCAS draw completes (flushed before Present); a newer capture
+replacing an unrendered staged frame releases it immediately. Compute
+EASU/RCAS upscale, SET/DDA, ASR and combined cursor routes are unchanged;
+SRV/crop/geometry failures warn once and fall back to the existing copy path;
+flag-off output and render path are byte-identical except for no new fields.
+`INFO PRESENTER` appends `directSample=1` and `INFO CAPTURE_SUMMARY` appends
+`directSample=1 directSampleRenders=<n> directSampleFallbacks=<n>` only when
+enabled. `--probe-direct-sample` is a new headless WARP probe pinning parser
+precedence/warnings/argv/env, 11 synthetic crop-parity cases
+(`maxDirectCropDelta=0`), hold/release ordering, SRV/crop fallbacks and the
+flag-off copy path; `--probe-fsr-shader` entries include `RcasDirectPS`.
+
+Validation (diagnostic): `ArcPower.ScreenSharpen.cpp`
+`CDC3A2E6AA0B482CD947F690D17BE9602D080CB48C63C70CD27DCF19C7B637F1`,
+`ArcPower.Fsr1.hlsl`
+`7A8B85A272B3A773903D44E2ABADF549B58DFCF1083584855E5AD7925AFCCCA4`;
+probe build `C746E7CB...` (973,312 B) passed 19 of the 20 run probe modes
+including `--probe-direct-sample` and the updated `--probe-fsr-shader`;
+`--probe-combined-cursor` exits 1 in this desktop/E33 session with the same
+pre-existing sprite-draw/`spriteSeen=0` environmental failure as the baseline
+(no assertion change); `--probe-dwm-fill` not run. Committed helper
+`59EC376DE4471D920CB50C1886DC835ED58C9B7736FA451788B25E2F374CC75D`
+(973,312 B), `HELPER_SHA256` and `FSR_ASSETS` updated in
+`src-tauri/src/backend/postprocess_sharpening.rs`; release host rebuilt
+(`3A149CD1AC5CC2F7A1D41CC2B5F69AC1312E32675E4C7A931E3FB4B3EB48F026`, `40,267,264` B). Tests:
+`npx tsc --noEmit` pass; tracked node tests 520 pass / 0 fail;
+focused pin test `bundled_helper_resolves_from_the_source_checkout_and_matches_the_pin`
+1 passed; `Rust lib 2365 passed / 0 failed / 35 ignored`. **No live sweep/promotion was run** (no E33/Arc
+Power launch, no PresentMon cell, no Sysman/IGCL, no packaging, no commit);
+the flag is diagnostic-only and `off` remains the default until a separate
+live A/B passes the pre-registered gates in
+`docs/sharpening-direct-sample-2026-12-30.md` (cells `off`, `direct`,
+`abs:24`, `abs:24+direct` with adjacent AIS-OFF brackets in FG ON/OFF).
+
+Render-scoped GPU priority diagnostic (2026-12-30, r8): `--gpu-priority-scope=
+<all|render>` / `ARC_POWER_GPU_PRIORITY_SCOPE` (default `all`, CLI > env >
+default, invalid warns and uses `all`). `all` keeps the existing init-once
+GPU priority; `render` defers only the `rel`/`abs` GPU token to the shared
+`renderPreparedFrame` path (WGC source/display/tick and SCALE; process tokens
+stay init-once; legacy SET `render()`/`renderASR()` stay baseline): boost
+before the first render command, end+flush an event query and wait at most
+50 ms while boosted, then restore the init baseline priority before Present /
+next capture; timeout/failure/exception always restores and proceeds (never
+fatal), warning once and counting boosts/restores/failures/timeouts in `INFO
+CAPTURE_SUMMARY` only when `scope=render` with a non-off spec. `INFO
+GPU_PRIORITY` now always appends `scope=<all|render>` (off scheduling and
+earlier fields unchanged; under `scope=render` `applied=` lists init
+components only, so a GPU-only cell logs `applied=none`, deferred).
+`--probe-gpu-priority` extended for scope parsing/precedence/argv/env/invalid
+fallback, init plan, fallback decision and pure boost-render-wait-restore-
+present ordering; 19 of 20 headless probes exit 0 (`--probe-combined-cursor`
+environmental exit 1 unchanged, `--probe-dwm-fill` not run). Source
+`ArcPower.ScreenSharpen.cpp`
+`DD6AA3E7C26AC7E5351665915CE44574051E4B5A90984EFFD54DFD3E5DB278E0`; probe
+build `4E9B78D7...` (992,768 B); committed helper
+`62ACAB4B3889D2CC4AE0D658802968295EC03FCAC53019DC0AF5E08DB781A0AC` (992,768 B),
+pin updated in `src-tauri/src/backend/postprocess_sharpening.rs`; release
+host rebuilt (6CC577C5F00A37C45CE73A3A70F4918AE1AFA05AFC66F3E36067069A79154486, 40,267,264 B). `npx tsc --noEmit`, focused pin test,
+Rust lib and tracked node tests pass; **no live game/helper/PresentMon/E33
+run, Sysman/IGCL, packaging or commit**; priority default remains `off` and
+scope default `all` until the render-scoped live cells pass
+`docs/sharpening-gpu-priority-2026-12-30.md`.
+
